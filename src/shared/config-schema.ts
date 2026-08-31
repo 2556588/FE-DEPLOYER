@@ -28,6 +28,8 @@ const sourceSchema = z.object({
   autoStash: z.boolean().default(false),
   restoreOriginalBranch: z.boolean().default(true),
   restoreDependencies: z.boolean().default(true),
+  artifactPolicy: z.enum(['preserve', 'clean']).default('preserve'),
+  dependencyInstallPolicy: z.enum(['always', 'ifMissing', 'ifLockChanged']).default('always'),
   allowTemporaryChange: z.boolean().default(true),
   includeUncommittedChanges: z.boolean().default(false),
   submodules: z.boolean().default(false),
@@ -79,7 +81,7 @@ const healthCheckSchema = z.object({
 }).passthrough();
 
 const deploymentSchema = z.object({
-  strategy: z.enum(['replace', 'atomic', 'merge']).default('replace'),
+  strategy: z.enum(['replace', 'atomic', 'merge', 'inplace']).default('replace'),
   archiveFormat: z.literal('tar.gz').default('tar.gz'),
   keepReleases: z.number().int().min(0).default(5),
   healthCheck: healthCheckSchema.default({
@@ -120,6 +122,8 @@ export const DEFAULT_CONFIG: StoredDeployConfig = {
     autoStash: false,
     restoreOriginalBranch: true,
     restoreDependencies: true,
+    artifactPolicy: 'preserve',
+    dependencyInstallPolicy: 'always',
     allowTemporaryChange: true,
     includeUncommittedChanges: false,
     submodules: false,
@@ -183,7 +187,7 @@ export function cloneConfig(config: StoredDeployConfig): StoredDeployConfig {
 export function isSupportedDeploymentStrategy(
   strategy: string,
 ): strategy is DeploymentStrategy {
-  return ['replace', 'atomic', 'merge'].includes(strategy);
+  return ['replace', 'atomic', 'merge', 'inplace'].includes(strategy);
 }
 
 export function isCommandSpec(value: unknown): value is CommandSpec {

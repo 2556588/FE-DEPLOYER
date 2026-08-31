@@ -53,6 +53,8 @@ npm run make
     "autoStash": false,
     "restoreOriginalBranch": true,
     "restoreDependencies": true,
+    "artifactPolicy": "preserve",
+    "dependencyInstallPolicy": "always",
     "allowTemporaryChange": true,
     "includeUncommittedChanges": false,
     "submodules": false
@@ -83,6 +85,10 @@ npm run make
 }
 ```
 
+对于只包含 `build`/`dist` 生成目录的项目，可以将 `artifactPolicy` 设置为 `clean`，构建前直接清理旧产物，避免跨磁盘暂存；代价是构建失败时不会保留旧的本地生成目录。`dependencyInstallPolicy` 设置为 `ifMissing` 或 `ifLockChanged` 后，已有可复用依赖时会跳过重复安装；切换不同分支且锁文件变化时仍会重新安装。需要保留原工作区完整状态的项目继续使用默认的 `preserve` 和 `always`。
+
+当 `keepReleases > 0` 且远端策略不是 `merge` 时，远端会把版本解压到隐藏的版本目录，再用符号链接原子切换到发布目录；同一干净 Git 提交会复用已有版本并跳过重复上传。工作区有未提交变更时会使用带时间戳的发布 ID，避免误复用。将 `keepReleases` 设为 `0` 或选择 `merge` 会保留传统的 stage → 目录替换流程。
+
 密码和私钥不会以明文写入配置。只有勾选“保存凭据”并点击“保存配置”时，才使用操作系统安全存储（Windows DPAPI/macOS Keychain/Linux Secret Service）加密。临时修改、临时密码和临时主机指纹只用于当前任务。
 
 ## Codeup 和云效的两种用法
@@ -112,7 +118,7 @@ npm run make
 
 - SSH 用户至少拥有远程发布目录的读写和重命名权限。
 - 服务器需要 `tar`，以及 `sha256sum` 或 `shasum`；工具会在测试连接时探测。
-- 工具会在远程目录同级创建临时上传目录、stage 目录和 backup 目录，不直接覆盖正在运行的目录。
+- 工具会在远程目录同级创建临时上传目录、版本目录、stage 目录和 backup 目录，不直接覆盖正在运行的目录；版本化策略通过符号链接原子切换。
 - 健康检查失败时会把新目录移到失败保留目录，并将 backup 恢复为当前版本。
 
 ## 安全和恢复设计
@@ -120,5 +126,5 @@ npm run make
 - Electron renderer 不接触 Node 文件系统和 SSH 密钥，只通过受限 preload IPC 调用主进程。
 - 命令使用 `spawn(..., shell:false)`，路径通过相对路径/绝对路径校验和 shell 引号处理。
 - 默认阻止脏工作区切换、禁止强制 reset，分支更新使用 `merge --ff-only`。
-- 每次任务在用户数据目录写入恢复日志。应用中断后，重新打开工具会显示“未完成的本地恢复任务”，可恢复原分支和原产物。
+- 每次任务在用户数据目录写入恢复日志；大型 session 临时目录优先放在项目所在磁盘，避免 Windows 跨盘复制。应用中断后，重新打开工具会显示“未完成的本地恢复任务”，可恢复原分支和原产物，已结束任务的日志和临时目录会在启动时回收。
 - 远端按 SHA-256 校验包内容，只有校验通过并确认必需文件存在后才切换目录。

@@ -1,7 +1,20 @@
 import { assertSafeRelativePath, assertSafeRemotePath } from '../src/shared/path-utils';
-import { buildDeployScript, buildRollbackScript, shellQuote } from '../src/main/services/remote-deploy-service';
+import { resolveSessionRoot } from '../src/main/services/deployment-orchestrator';
+import { buildDeployScript, buildRetentionScript, buildRollbackScript, shellQuote } from '../src/main/services/remote-deploy-service';
 
 describe('path validation and remote scripts', () => {
+  it('chooses a project-local session root when the fallback is on another drive', () => {
+    if (process.platform !== 'win32') {
+      expect(resolveSessionRoot('/work/project', '/tmp/sessions')).toBe('/tmp/sessions');
+      return;
+    }
+
+    expect(resolveSessionRoot('D:\\work\\project', 'C:\\Users\\tester\\sessions'))
+      .toBe('D:\\work\\.fe-deployer-sessions');
+    expect(resolveSessionRoot('C:\\work\\project', 'C:\\Users\\tester\\sessions'))
+      .toBe('C:\\Users\\tester\\sessions');
+  });
+
   it('blocks traversal and accepts the requested absolute remote form', () => {
     expect(() => assertSafeRelativePath('../build', '产物目录')).toThrow();
     expect(assertSafeRemotePath('/home/mes-sass/mes.bc')).toBe('/home/mes-sass/mes.bc');
@@ -23,5 +36,10 @@ describe('path validation and remote scripts', () => {
     expect(script).toContain('mv --');
     expect(script).toContain('FE_DEPLOYER_DEPLOYED');
     expect(buildRollbackScript('/home/mes-sass/mes.bc', '/home/mes-sass/.backup', '/tmp/a', '/tmp/a.sha256')).toContain('FE_DEPLOYER_ROLLED_BACK');
+    const versionedRollback = buildRollbackScript('/home/mes-sass/mes.bc', '/home/mes-sass/.backup', '/tmp/a', '/tmp/a.sha256', '/home/mes-sass/.releases/new');
+    expect(versionedRollback).toContain('failed');
+    expect(versionedRollback).toContain('else');
+    expect(buildRetentionScript('/home/mes-sass/mes.bc', '/home/mes-sass/.mes.bc.fe-deployer-releases', 5)).toContain('count');
+    expect(buildRetentionScript('/home/mes-sass/mes.bc', '/home/mes-sass/.mes.bc.fe-deployer-releases', 5)).toContain('readlink');
   });
 });

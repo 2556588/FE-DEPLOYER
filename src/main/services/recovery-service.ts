@@ -69,6 +69,7 @@ export class RecoveryService {
         if (session.status === 'completed' || session.status === 'recovered') {
           // Remove terminal journal files.
           await fs.unlink(path.join(this.directory, entry.name)).catch(() => undefined);
+          if (session.state.sessionDirectory) await removeTree(session.state.sessionDirectory).catch(() => undefined);
         } else {
           journalIds.add(session.sessionId);
         }

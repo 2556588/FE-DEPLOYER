@@ -1,5 +1,5 @@
-import { createHash } from 'node:crypto';
-import { createReadStream, createWriteStream, promises as fs } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import { createWriteStream, promises as fs } from 'node:fs';
 import path from 'node:path';
 import * as tar from 'tar';
 import type { ArtifactInfo } from '../../shared/config-types';
@@ -7,7 +7,8 @@ import { UserFacingError } from '../../shared/errors';
 
 export interface ArchiveOptions {
   outputDirectory: string;
-  stagingDirectory: string;
+  /** @deprecated Archives are now created directly from outputDirectory. */
+  stagingDirectory?: string;
   archiveDirectory: string;
   archiveName: string;
   releaseId: string;
@@ -20,25 +21,16 @@ export interface ArchiveOptions {
 export class ArchiveService {
   async create(options: ArchiveOptions): Promise<ArtifactInfo> {
     throwIfCancelled(options.signal);
-    await fs.rm(options.stagingDirectory, { recursive: true, force: true });
-    await fs.mkdir(options.stagingDirectory, { recursive: true });
-    await fs.cp(options.outputDirectory, options.stagingDirectory, { recursive: true, dereference: false });
-    throwIfCancelled(options.signal);
-    if (options.metadata) {
-      await fs.writeFile(path.join(options.stagingDirectory, 'release.json'), `${JSON.stringify(options.metadata, null, 2)}\n`, 'utf8');
-    }
     await fs.mkdir(options.archiveDirectory, { recursive: true });
     const archivePath = path.join(options.archiveDirectory, options.archiveName);
     await fs.rm(archivePath, { force: true });
-    await createTarArchive(options.stagingDirectory, archivePath, options.signal);
+    const archiveResult = await createTarArchive(options.outputDirectory, archivePath, options.metadata, options.signal);
     throwIfCancelled(options.signal);
-    const stat = await fs.stat(archivePath);
-    const sha256 = await hashFile(archivePath, options.signal);
     return {
       archivePath,
       archiveName: options.archiveName,
-      sha256,
-      sizeBytes: stat.size,
+      sha256: archiveResult.sha256,
+      sizeBytes: archiveResult.sizeBytes,
       outputDirectory: options.outputDirectory,
       releaseId: options.releaseId,
       branch: options.branch,
@@ -47,65 +39,81 @@ export class ArchiveService {
   }
 }
 
-async function createTarArchive(stagingDirectory: string, archivePath: string, signal?: AbortSignal): Promise<void> {
-  throwIfCancelled(signal);
-  const pack = tar.create({
-    cwd: stagingDirectory,
-    gzip: true,
-    portable: true,
-    preservePaths: false,
-    strict: true,
-  }, ['.']);
-  const output = createWriteStream(archivePath);
-  await new Promise<void>((resolve, reject) => {
-    let settled = false;
-    const settle = (callback: () => void): void => {
-      if (settled) return;
-      settled = true;
-      signal?.removeEventListener('abort', abort);
-      callback();
-    };
-    const abort = (): void => {
-      if (settled) return;
-      settle(() => reject(new UserFacingError('cancelled', '操作已取消')));
-      pack.destroy();
-      output.destroy();
-    };
-    signal?.addEventListener('abort', abort, { once: true });
-    pack.once('error', (error: Error) => settle(() => reject(error)));
-    output.once('error', (error: Error) => settle(() => reject(error)));
-    output.once('finish', () => settle(resolve));
-    if (signal?.aborted) {
-      abort();
-      return;
-    }
-    pack.pipe(output);
-  });
+interface ArchiveStreamResult {
+  sizeBytes: number;
+  sha256: string;
 }
 
-async function hashFile(filePath: string, signal?: AbortSignal): Promise<string> {
+async function createTarArchive(
+  outputDirectory: string,
+  archivePath: string,
+  metadata: Record<string, unknown> | undefined,
+  signal?: AbortSignal,
+): Promise<ArchiveStreamResult> {
   throwIfCancelled(signal);
-  return new Promise<string>((resolve, reject) => {
+  let metadataPath: string | undefined;
+  try {
+    let metadataName: string | undefined;
+    if (metadata) {
+      const preferredName = 'release.json';
+      const preferredPath = path.join(outputDirectory, preferredName);
+      const preferredExists = await fs.stat(preferredPath).then(() => true).catch(() => false);
+      metadataName = preferredExists ? `.fe-deployer-release-${randomUUID()}.json` : preferredName;
+      metadataPath = path.join(outputDirectory, metadataName);
+      await fs.writeFile(metadataPath, `${JSON.stringify(metadata, null, 2)}\n`, 'utf8');
+    }
+
+    const pack = tar.create({
+      cwd: outputDirectory,
+      gzip: true,
+      portable: true,
+      preservePaths: false,
+      strict: true,
+      onWriteEntry: metadataName
+        ? (entry) => {
+          const entryPath = entry.path.replaceAll('\\', '/').replace(/^\.\//u, '');
+          if (entryPath === metadataName) entry.path = 'release.json';
+        }
+        : undefined,
+    }, ['.']);
+    const output = createWriteStream(archivePath);
     const hash = createHash('sha256');
-    const stream = createReadStream(filePath);
-    let settled = false;
-    const settle = (callback: () => void): void => {
-      if (settled) return;
-      settled = true;
-      signal?.removeEventListener('abort', abort);
-      callback();
-    };
-    const abort = (): void => {
-      if (settled) return;
-      settle(() => reject(new UserFacingError('cancelled', '操作已取消')));
-      stream.destroy();
-    };
-    signal?.addEventListener('abort', abort, { once: true });
-    stream.on('data', (chunk) => hash.update(chunk));
-    stream.once('error', (error) => settle(() => reject(error)));
-    stream.once('end', () => settle(() => resolve(hash.digest('hex'))));
-    if (signal?.aborted) abort();
-  });
+    let sizeBytes = 0;
+    pack.on('data', (chunk: Buffer | string) => {
+      const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      sizeBytes += buffer.length;
+      hash.update(buffer);
+    });
+
+    await new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const settle = (callback: () => void): void => {
+        if (settled) return;
+        settled = true;
+        signal?.removeEventListener('abort', abort);
+        callback();
+      };
+      const abort = (): void => {
+        if (settled) return;
+        settle(() => reject(new UserFacingError('cancelled', '操作已取消')));
+        pack.destroy();
+        output.destroy();
+      };
+      signal?.addEventListener('abort', abort, { once: true });
+      pack.once('error', (error: Error) => settle(() => reject(error)));
+      output.once('error', (error: Error) => settle(() => reject(error)));
+      output.once('finish', () => settle(resolve));
+      if (signal?.aborted) {
+        abort();
+        return;
+      }
+      pack.pipe(output);
+    });
+
+    return { sizeBytes, sha256: hash.digest('hex') };
+  } finally {
+    if (metadataPath) await fs.rm(metadataPath, { force: true }).catch(() => undefined);
+  }
 }
 
 function throwIfCancelled(signal: AbortSignal | undefined): void {

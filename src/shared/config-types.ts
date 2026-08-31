@@ -7,7 +7,11 @@ export type CheckoutMode =
 
 export type PackageManager = 'auto' | 'npm' | 'pnpm' | 'yarn' | 'bun';
 
-export type DeploymentStrategy = 'replace' | 'atomic' | 'merge';
+export type ArtifactPolicy = 'preserve' | 'clean';
+
+export type DependencyInstallPolicy = 'always' | 'ifMissing' | 'ifLockChanged';
+
+export type DeploymentStrategy = 'replace' | 'atomic' | 'merge' | 'inplace';
 
 export interface CommandSpec {
   program: string;
@@ -27,6 +31,8 @@ export interface SourceConfig {
   autoStash: boolean;
   restoreOriginalBranch: boolean;
   restoreDependencies: boolean;
+  artifactPolicy: ArtifactPolicy;
+  dependencyInstallPolicy: DependencyInstallPolicy;
   allowTemporaryChange: boolean;
   includeUncommittedChanges: boolean;
   submodules: boolean;
@@ -168,6 +174,7 @@ export interface GitRef {
 
 export interface GitSessionState {
   projectDirectory: string;
+  sessionDirectory?: string;
   originalBranch?: string;
   originalCommit: string;
   originalDetached: boolean;
@@ -206,6 +213,13 @@ export interface DeployProgress {
   details?: Record<string, unknown>;
 }
 
+export interface DeploymentMetrics {
+  phaseMs: Partial<Record<DeployPhase, number>>;
+  artifactBytes?: number;
+  dependencyCacheHit?: boolean;
+  remoteReleaseReused?: boolean;
+}
+
 export interface ArtifactInfo {
   archivePath: string;
   archiveName: string;
@@ -225,6 +239,7 @@ export interface DeploymentResult {
   artifact?: ArtifactInfo;
   branch?: string;
   commit?: string;
+  metrics?: DeploymentMetrics;
 }
 
 export interface RecoverySession {

@@ -171,9 +171,10 @@ async function recoverSession(sessionId: string, dependencies: IpcDependencies):
     if (await dependencies.git.isRepository(state.projectDirectory)) await dependencies.git.restore(state);
     await dependencies.recovery.markRecovered(session);
     // Clean up the session directory after successful recovery.
-    if (dependencies.workDirectory) {
-      await removeTree(path.join(dependencies.workDirectory, session.sessionId)).catch(() => undefined);
-    }
+    const sessionDirectory = state.sessionDirectory || (dependencies.workDirectory
+      ? path.join(dependencies.workDirectory, session.sessionId)
+      : undefined);
+    if (sessionDirectory) await removeTree(sessionDirectory).catch(() => undefined);
     if (state.artifactBackupDirectory) await removeTree(path.dirname(state.artifactBackupDirectory));
     return { ok: true, message: '本地项目和产物已恢复' };
   } catch (error) {

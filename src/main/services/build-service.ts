@@ -1,7 +1,13 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
-import type { CommandSpec, GitSessionState, ProjectConfig } from '../../shared/config-types';
+import { createHash, randomUUID } from 'node:crypto';
+import type {
+  ArtifactPolicy,
+  CommandSpec,
+  DependencyInstallPolicy,
+  GitSessionState,
+  ProjectConfig,
+} from '../../shared/config-types';
 import { UserFacingError } from '../../shared/errors';
 import { resolveInside, safeFileName } from '../../shared/path-utils';
 import { CommandRunner, formatCommand } from './command-runner';
@@ -12,6 +18,8 @@ export interface BuildRunOptions {
   sessionDirectory: string;
   signal?: AbortSignal;
   onOutput?: (message: string) => void;
+  onBuildStart?: () => void;
+  dependencyInstallPolicy?: DependencyInstallPolicy;
 }
 
 export interface ArtifactPreparation {
@@ -21,6 +29,8 @@ export interface ArtifactPreparation {
   nodeModulesDirectory: string;
   hadNodeModules: boolean;
   dependenciesBackupDirectory?: string;
+  dependenciesReused: boolean;
+  dependencyFingerprint?: string;
 }
 
 export interface CrossDeviceRenameOptions {
@@ -37,6 +47,8 @@ export class BuildService {
     restoreDependencies: boolean,
     signal?: AbortSignal,
     onProgress?: (message: string) => void,
+    artifactPolicy: ArtifactPolicy = 'preserve',
+    dependencyInstallPolicy: DependencyInstallPolicy = 'always',
   ): Promise<ArtifactPreparation> {
     throwIfCancelled(signal);
     const projectDirectory = path.resolve(project.directory);
@@ -47,16 +59,27 @@ export class BuildService {
     const nodeModulesDirectory = path.join(projectDirectory, 'node_modules');
     const hadNodeModules = await exists(nodeModulesDirectory);
     const dependenciesBackupDirectory = path.join(sessionDirectory, `node-modules-original-${randomUUID().slice(0, 8)}`);
+    const dependencyFingerprint = dependencyInstallPolicy === 'ifLockChanged'
+      ? await calculateDependencyFingerprint(projectDirectory, project)
+      : undefined;
+    const dependenciesReused = hasPackageJson && hadNodeModules && (
+      dependencyInstallPolicy === 'ifMissing' ||
+      (dependencyInstallPolicy === 'ifLockChanged' && dependencyFingerprint !== undefined && await dependencyMarkerMatches(nodeModulesDirectory, dependencyFingerprint))
+    );
     let artifactMoved = false;
     let dependenciesMoved = false;
     try {
-      if (hasPackageJson && restoreDependencies && hadNodeModules) {
+      if (hasPackageJson && restoreDependencies && hadNodeModules && !dependenciesReused) {
         onProgress?.(`暂存依赖目录：${nodeModulesDirectory}`);
         await crossDeviceRename(nodeModulesDirectory, dependenciesBackupDirectory, { signal, onProgress });
         dependenciesMoved = true;
         throwIfCancelled(signal);
       }
-      if (hadOutput && hasPackageJson) {
+      if (hadOutput && artifactPolicy === 'clean' && hasPackageJson) {
+        onProgress?.(`清理旧产物目录：${outputDirectory}`);
+        await removeTree(outputDirectory, onProgress);
+        throwIfCancelled(signal);
+      } else if (hadOutput && hasPackageJson) {
         onProgress?.(`暂存产物目录：${outputDirectory}`);
         await crossDeviceRename(outputDirectory, backupDirectory, { signal, onProgress });
         artifactMoved = true;
@@ -74,6 +97,8 @@ export class BuildService {
       nodeModulesDirectory,
       hadNodeModules,
       dependenciesBackupDirectory: dependenciesMoved ? dependenciesBackupDirectory : undefined,
+      dependenciesReused,
+      dependencyFingerprint,
     };
   }
 
@@ -91,9 +116,26 @@ export class BuildService {
     const yarnInstallFlag = manager === 'yarn' ? await resolveYarnInstallFlag(projectDirectory) : undefined;
     const installSpec = normaliseCommand(options.project.install, manager, 'install', yarnInstallFlag);
     const buildSpec = normaliseCommand(options.project.build, manager, 'build');
-    options.onOutput?.(`执行依赖安装：${formatCommand(installSpec)}`);
-    throwIfCancelled(options.signal);
-    await this.run(installSpec, projectDirectory, options);
+    const dependencyPolicy = options.dependencyInstallPolicy || 'always';
+    const dependencyFingerprint = dependencyPolicy === 'ifLockChanged'
+      ? await calculateDependencyFingerprint(projectDirectory, options.project)
+      : undefined;
+    const canReuseDependencies = await shouldReuseDependencies(
+      path.join(projectDirectory, 'node_modules'),
+      dependencyPolicy,
+      dependencyFingerprint,
+    );
+    if (canReuseDependencies) {
+      options.onOutput?.('依赖指纹未变化，跳过依赖安装。');
+    } else {
+      options.onOutput?.(`执行依赖安装：${formatCommand(installSpec)}`);
+      throwIfCancelled(options.signal);
+      await this.run(installSpec, projectDirectory, options);
+      if (dependencyPolicy === 'ifLockChanged' && dependencyFingerprint) {
+        await writeDependencyMarker(path.join(projectDirectory, 'node_modules'), dependencyFingerprint);
+      }
+    }
+    options.onBuildStart?.();
     options.onOutput?.(`执行前端构建：${formatCommand(buildSpec)}`);
     throwIfCancelled(options.signal);
     await this.run(buildSpec, projectDirectory, options);
@@ -336,10 +378,68 @@ async function withProgressHeartbeat<T>(
   }
 }
 
-export function createReleaseId(branch: string | undefined, commit: string | undefined): string {
+export function createReleaseId(branch: string | undefined, commit: string | undefined, volatile = false): string {
   const branchPart = safeFileName(branch || 'workspace');
   const commitPart = safeFileName((commit || 'no-commit').slice(0, 12));
-  return `${branchPart}-${commitPart}-${Date.now()}`;
+  // A clean commit is immutable, so the same source revision can reuse an
+  // existing remote release and skip a second upload. Workspace builds and
+  // dirty repositories retain a timestamp to avoid reusing mutable output.
+  const suffix = !commit || volatile ? `-${Date.now()}` : '';
+  return `${branchPart}-${commitPart}${suffix}`;
+}
+
+const DEPENDENCY_MARKER = '.fe-deployer-dependency.json';
+
+async function shouldReuseDependencies(
+  nodeModulesDirectory: string,
+  policy: DependencyInstallPolicy,
+  fingerprint: string | undefined,
+): Promise<boolean> {
+  if (policy === 'always' || !(await exists(nodeModulesDirectory))) return false;
+  if (policy === 'ifMissing') return true;
+  return Boolean(fingerprint && await dependencyMarkerMatches(nodeModulesDirectory, fingerprint));
+}
+
+async function dependencyMarkerMatches(nodeModulesDirectory: string, fingerprint: string): Promise<boolean> {
+  try {
+    const marker = JSON.parse(await fs.readFile(path.join(nodeModulesDirectory, DEPENDENCY_MARKER), 'utf8')) as { fingerprint?: unknown };
+    return marker.fingerprint === fingerprint;
+  } catch {
+    return false;
+  }
+}
+
+async function writeDependencyMarker(nodeModulesDirectory: string, fingerprint: string): Promise<void> {
+  await fs.mkdir(nodeModulesDirectory, { recursive: true });
+  const markerPath = path.join(nodeModulesDirectory, DEPENDENCY_MARKER);
+  const temporaryPath = `${markerPath}.tmp-${randomUUID().slice(0, 8)}`;
+  await fs.writeFile(temporaryPath, `${JSON.stringify({ fingerprint, generatedAt: new Date().toISOString() })}\n`, 'utf8');
+  await fs.rename(temporaryPath, markerPath);
+}
+
+export async function calculateDependencyFingerprint(directory: string, project: ProjectConfig): Promise<string> {
+  const hash = createHash('sha256');
+  hash.update(`node=${process.version}\nplatform=${process.platform}\narch=${process.arch}\n`);
+  hash.update(`${JSON.stringify(project.install)}\n`);
+  const files = [
+    'package.json',
+    'package-lock.json',
+    'npm-shrinkwrap.json',
+    'pnpm-lock.yaml',
+    'yarn.lock',
+    'bun.lockb',
+    'bun.lock',
+  ];
+  for (const file of files) {
+    const filePath = path.join(directory, file);
+    try {
+      hash.update(`${file}\n`);
+      hash.update(await fs.readFile(filePath));
+    } catch {
+      hash.update(`${file}:missing\n`);
+    }
+  }
+  return hash.digest('hex');
 }
 
 function throwIfCancelled(signal: AbortSignal | undefined): void {

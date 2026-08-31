@@ -3,6 +3,8 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import type {
   DeployProgress,
+  DeployPhase,
+  DeploymentMetrics,
   DeploymentResult,
   GitSessionState,
   RuntimeDeployConfig,
@@ -54,9 +56,27 @@ export class DeploymentOrchestrator {
     const config = options.runtime.config;
     const sessionId = randomUUID();
     const releaseId = createReleaseId(config.source.defaultRef || undefined, undefined);
-    const sessionDirectory = path.join(this.dependencies.workDirectory, sessionId);
+    const sessionRoot = resolveSessionRoot(config.project.directory, this.dependencies.workDirectory);
+    const sessionDirectory = path.join(sessionRoot, sessionId);
     await fs.mkdir(sessionDirectory, { recursive: true });
+    const phaseMs: Partial<Record<DeployPhase, number>> = {};
+    let activePhase: DeployPhase | undefined;
+    let activePhaseStartedAt = Date.now();
+    let artifactBytes: number | undefined;
+    let dependencyCacheHit: boolean | undefined;
+    let remoteReleaseReused: boolean | undefined;
+    const metrics = (): DeploymentMetrics => {
+      const snapshot = { ...phaseMs };
+      if (activePhase) snapshot[activePhase] = (snapshot[activePhase] || 0) + Math.max(0, Date.now() - activePhaseStartedAt);
+      return { phaseMs: snapshot, artifactBytes, dependencyCacheHit, remoteReleaseReused };
+    };
     const progress = (phase: DeployProgress['phase'], message: string, percent?: number, details?: Record<string, unknown>): void => {
+      const now = Date.now();
+      if (activePhase !== phase) {
+        if (activePhase) phaseMs[activePhase] = (phaseMs[activePhase] || 0) + Math.max(0, now - activePhaseStartedAt);
+        activePhase = phase;
+        activePhaseStartedAt = now;
+      }
       options.onProgress?.({ sessionId, phase, message, percent, details });
     };
 
@@ -70,6 +90,8 @@ export class DeploymentOrchestrator {
     let artifactRestored = false;
     let dependenciesRestored = false;
     let remoteDeployed = false;
+    let remoteActivationStarted = false;
+    let remotePreparePromise: Promise<RemoteDeploymentState> | undefined;
     let resultStatus: DeploymentResult['status'] = 'failed';
     let failureMessage = '';
 
@@ -98,6 +120,7 @@ export class DeploymentOrchestrator {
       }
       state = {
         projectDirectory,
+        sessionDirectory,
         originalBranch: status.currentBranch,
         originalCommit: status.currentCommit,
         originalDetached: status.detached,
@@ -127,37 +150,51 @@ export class DeploymentOrchestrator {
       }
       throwIfCancelled(options.signal);
 
-      progress('backing-up-artifact', '暂存原有产物目录，避免不同分支产物混用', 20);
+      progress('backing-up-artifact', config.source.artifactPolicy === 'clean'
+        ? '清理旧产物目录，避免不同分支产物混用'
+        : '暂存原有产物目录，避免不同分支产物混用', 20);
       preparation = await this.build.prepareArtifact(
         config.project,
         sessionDirectory,
         config.source.restoreDependencies,
         options.signal,
         (message) => progress('backing-up-artifact', message, 20),
+        config.source.artifactPolicy,
+        config.source.dependencyInstallPolicy,
       );
+      dependencyCacheHit = preparation.dependenciesReused;
       state = { ...state, artifactBackupDirectory: preparation.backupDirectory, dependenciesBackupDirectory: preparation.dependenciesBackupDirectory, artifactDirectory: preparation.outputDirectory, phase: 'artifact-prepared' };
       journal = await this.dependencies.recovery.update(journal, { state });
 
       progress('installing', '安装项目依赖', 25);
+      let buildStarted = false;
       await this.build.installAndBuild({
         project: config.project,
         gitState: state,
         sessionDirectory,
         signal: options.signal,
-        onOutput: (message) => progress('installing', message, 28),
+        dependencyInstallPolicy: config.source.dependencyInstallPolicy,
+        onBuildStart: () => {
+          buildStarted = true;
+          progress('building', '构建前端项目', 42);
+        },
+        onOutput: (message) => progress(buildStarted ? 'building' : 'installing', message, buildStarted ? 42 : 28),
       });
       throwIfCancelled(options.signal);
-      progress('building', '构建前端项目', 42);
       const validation = await this.build.validateArtifact(config.project, config.deployment.maxArtifactBytes, options.signal);
+      artifactBytes = validation.sizeBytes;
       progress('packaging', '校验产物并生成 tar.gz 发布包', 55, { sizeBytes: validation.sizeBytes });
       const builtGitStatus = gitAvailable ? await this.git.getStatus(projectDirectory, options.signal) : undefined;
       const commit = builtGitStatus?.currentCommit || undefined;
       const branch = builtGitStatus?.currentBranch;
-      const actualReleaseId = createReleaseId(branch || config.source.defaultRef || undefined, commit);
+      const actualReleaseId = createReleaseId(
+        branch || config.source.defaultRef || undefined,
+        commit,
+        builtGitStatus?.dirty === true,
+      );
       const archiveDirectory = path.join(sessionDirectory, 'archives');
       artifact = await this.archive.create({
         outputDirectory: validation.outputDirectory,
-        stagingDirectory: path.join(sessionDirectory, 'staging'),
         archiveDirectory,
         archiveName: `${actualReleaseId}.tar.gz`,
         releaseId: actualReleaseId,
@@ -174,34 +211,52 @@ export class DeploymentOrchestrator {
         signal: options.signal,
       });
 
-      progress('restoring-local', '构建完成，先恢复本地项目和原有产物', 65);
-      await this.build.restoreArtifact(preparation, (message) => progress('restoring-local', message, 65));
-      artifactRestored = true;
-      await this.build.cleanupDependencies(preparation, config.source.restoreDependencies, (message) => progress('restoring-local', message, 65));
-      dependenciesRestored = true;
-      if (config.source.restoreOriginalBranch && state && gitAvailable) await this.git.restore(state);
-      localRestored = true;
-      journal = await this.dependencies.recovery.update(journal, { status: 'active', state: { ...state, phase: 'local-restored' } });
-
-      throwIfCancelled(options.signal);
       progress('connecting', '连接远程服务器并校验主机指纹', 70);
       connection = await this.ssh.connect(config.server, options.runtime.credentials || {}, {
         trustUnknownHost: options.trustUnknownHost,
         signal: options.signal,
       });
       progress('uploading', '通过 SSH/SFTP 上传发布包', 76);
-      remoteState = await this.remote.deploy({
+      const remoteOptions = {
         connection,
         server: config.server,
         deployment: config.deployment,
         artifact,
         releaseId: actualReleaseId,
         requiredFile: config.project.requiredFiles[0] || 'index.html',
-        onProgress: (transferred, total) => progress('uploading', `已上传 ${transferred}/${total} 字节`, 76 + Math.floor((transferred / Math.max(total, 1)) * 12)),
-        onMessage: (message) => progress('deploying', message, 90),
+        onProgress: (transferred: number, total: number) => progress('uploading', `已上传 ${transferred}/${total} 字节`, 76 + Math.floor((transferred / Math.max(total, 1)) * 12)),
+        onMessage: (message: string) => progress('deploying', message, 90),
         signal: options.signal,
-      });
-      remoteDeployed = true;
+      };
+      const restoreLocal = async (): Promise<void> => {
+        progress('restoring-local', config.source.artifactPolicy === 'clean'
+          ? '构建完成，清理本地临时状态'
+          : '构建完成，先恢复本地项目和原有产物', 65);
+        await this.build.restoreArtifact(preparation!, (message) => progress('restoring-local', message, 65));
+        artifactRestored = true;
+        await this.build.cleanupDependencies(preparation!, config.source.restoreDependencies, (message) => progress('restoring-local', message, 65));
+        dependenciesRestored = true;
+        if (config.source.restoreOriginalBranch && state && gitAvailable) await this.git.restore(state);
+        localRestored = true;
+        journal = await this.dependencies.recovery.update(journal!, { status: 'active', state: { ...state!, phase: 'local-restored' } });
+      };
+
+      const supportsPrepareActivate = typeof (this.remote as Partial<RemoteDeployService>).prepare === 'function'
+        && typeof (this.remote as Partial<RemoteDeployService>).activate === 'function';
+      if (supportsPrepareActivate) {
+        remotePreparePromise = this.remote.prepare(remoteOptions);
+        const [prepared] = await Promise.all([remotePreparePromise, restoreLocal()]);
+        remoteState = prepared;
+        throwIfCancelled(options.signal);
+        remoteActivationStarted = true;
+        remoteDeployed = true;
+        remoteState = await this.remote.activate(connection, prepared, options.signal, (message) => progress('deploying', message, 90));
+      } else {
+        await restoreLocal();
+        remoteDeployed = true;
+        remoteState = await this.remote.deploy(remoteOptions);
+      }
+      remoteReleaseReused = remoteState.releaseReused;
       throwIfCancelled(options.signal);
       progress('health-checking', '执行发布后健康检查', 94);
       await this.remote.healthCheck(config.deployment.healthCheck, options.signal);
@@ -213,21 +268,26 @@ export class DeploymentOrchestrator {
         progress('completed', `发布已成功，但远程临时文件清理失败：${errorMessage(cleanupError)}`, 98);
       }
       resultStatus = 'success';
-      progress('completed', '发布成功，本地分支和原有产物已恢复', 100, { releaseId: actualReleaseId });
+      progress('completed', config.source.artifactPolicy === 'clean'
+        ? '发布成功，本地分支已恢复，旧生成产物未暂存'
+        : '发布成功，本地分支和原有产物已恢复', 100, { releaseId: actualReleaseId });
       journal = await this.dependencies.recovery.update(journal, { status: 'completed', state: { ...state, phase: 'completed' } });
       return {
         sessionId,
         releaseId: actualReleaseId,
         status: resultStatus,
-        message: '构建、上传、解压和健康检查均已完成',
+        message: config.source.artifactPolicy === 'clean'
+          ? '构建、上传、解压和健康检查均已完成（未暂存旧本地产物）'
+          : '构建、上传、解压和健康检查均已完成',
         artifact,
         branch,
         commit,
+        metrics: metrics(),
       };
     } catch (error) {
       if (error instanceof RemoteDeploymentCancelledError) {
         remoteState = error.remoteState;
-        remoteDeployed = true;
+        remoteDeployed = remoteActivationStarted || Boolean(error.remoteState.activated);
       }
       const cancelled = options.signal?.aborted || (error instanceof UserFacingError && error.code === 'cancelled');
       failureMessage = cancelled ? '操作已取消' : errorMessage(error);
@@ -248,6 +308,20 @@ export class DeploymentOrchestrator {
         }
       } catch (restoreError) {
         failureMessage += `；本地恢复失败：${errorMessage(restoreError)}`;
+      }
+      if (remotePreparePromise && !remoteState) {
+        try {
+          remoteState = await remotePreparePromise;
+        } catch {
+          // The prepare operation already reported its own error and cleanup.
+        }
+      }
+      if (remoteState && connection && !remoteDeployed) {
+        try {
+          await this.remote.cleanup(connection, remoteState);
+        } catch (cleanupError) {
+          failureMessage += `；远程临时文件清理失败：${errorMessage(cleanupError)}`;
+        }
       }
       if (remoteDeployed && remoteState && connection) {
         try {
@@ -272,6 +346,7 @@ export class DeploymentOrchestrator {
         status: cancelled && resultStatus !== 'partialSuccess' ? 'cancelled' : resultStatus,
         message: failureMessage,
         artifact,
+        metrics: metrics(),
       };
     } finally {
       connection?.close();
@@ -284,6 +359,21 @@ export class DeploymentOrchestrator {
       }
     }
   }
+}
+
+/**
+ * Large temporary trees should stay on the project's volume. When the
+ * configured application work directory is on another volume (common on
+ * Windows with projects on D: and userData on C:), fs.rename() would fall
+ * back to a full copy/delete cycle.
+ */
+export function resolveSessionRoot(projectDirectory: string, fallbackWorkDirectory: string): string {
+  const projectPath = path.resolve(projectDirectory);
+  const fallbackPath = path.resolve(fallbackWorkDirectory);
+  const projectRoot = path.parse(projectPath).root;
+  const fallbackRoot = path.parse(fallbackPath).root;
+  if (projectRoot.toLowerCase() === fallbackRoot.toLowerCase()) return fallbackPath;
+  return path.join(path.dirname(projectPath), '.fe-deployer-sessions');
 }
 
 function validateConfig(config: StoredDeployConfig): void {

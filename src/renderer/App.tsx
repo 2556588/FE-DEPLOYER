@@ -435,8 +435,13 @@ export function App(): JSX.Element {
             <Toggle label="只允许 fast-forward 更新" checked={config.source.updateStrategy === 'fastForwardOnly'} onChange={(checked) => updateConfig((previous) => ({ ...previous, source: { ...previous.source, updateStrategy: checked ? 'fastForwardOnly' : 'none' } }))} />
             <Toggle label="工作区有修改时仍允许切换" checked={config.source.dirtyWorkspacePolicy === 'allow'} onChange={(checked) => updateConfig((previous) => ({ ...previous, source: { ...previous.source, dirtyWorkspacePolicy: checked ? 'allow' : 'block' } }))} />
             <Toggle label="发布后恢复原分支" checked={config.source.restoreOriginalBranch} onChange={(checked) => updateConfig((previous) => ({ ...previous, source: { ...previous.source, restoreOriginalBranch: checked } }))} />
+            <Toggle label="构建前暂存旧产物" checked={config.source.artifactPolicy === 'preserve'} onChange={(checked) => updateConfig((previous) => ({ ...previous, source: { ...previous.source, artifactPolicy: checked ? 'preserve' : 'clean' } }))} />
+            <Toggle label="构建后恢复原 node_modules" checked={config.source.restoreDependencies} onChange={(checked) => updateConfig((previous) => ({ ...previous, source: { ...previous.source, restoreDependencies: checked } }))} />
           </div>
-          <div className="mode-note"><span className="dot green" />当前默认模式：切换当前项目分支 → 构建 → 恢复原分支。检测到未提交修改时默认停止。</div>
+          <div className="two-columns compact-fields">
+            <Field label="依赖安装策略" hint="锁文件未变化时可跳过 npm ci；请确保 node_modules 可复用"><select value={config.source.dependencyInstallPolicy} onChange={(event) => updateConfig((previous) => ({ ...previous, source: { ...previous.source, dependencyInstallPolicy: event.target.value as PublicDeployConfig['source']['dependencyInstallPolicy'] } }))}><option value="always">每次安装（最严格）</option><option value="ifMissing">已有依赖即复用</option><option value="ifLockChanged">锁文件未变化时复用</option></select></Field>
+          </div>
+          <div className="mode-note"><span className="dot green" />关闭旧产物暂存可明显提速，但构建失败时不会保留旧的本地生成目录；生产环境建议配合隔离构建目录使用。</div>
         </section>
 
         <section className="card server-card">
@@ -460,7 +465,7 @@ export function App(): JSX.Element {
         <section className="card deploy-card">
           <SectionTitle number="04" title="发布策略与健康检查" subtitle="上传 tar.gz，远端校验后以临时目录切换，健康检查失败自动回滚。" />
           <div className="two-columns">
-            <Field label="替换策略"><select value={config.deployment.strategy} onChange={(event) => updateConfig((previous) => ({ ...previous, deployment: { ...previous.deployment, strategy: event.target.value as PublicDeployConfig['deployment']['strategy'] } }))}><option value="replace">安全替换（推荐）</option><option value="atomic">原子切换</option><option value="merge">合并到现有目录</option></select></Field>
+            <Field label="替换策略"><select value={config.deployment.strategy} onChange={(event) => updateConfig((previous) => ({ ...previous, deployment: { ...previous.deployment, strategy: event.target.value as PublicDeployConfig['deployment']['strategy'] } }))}><option value="replace">安全替换（推荐）</option><option value="atomic">原子切换</option><option value="merge">合并到现有目录</option><option value="inplace">原地解压（最快，不创建临时目录/不备份）</option></select></Field>
             <Field label="保留历史版本数"><input type="number" min="0" value={config.deployment.keepReleases} onChange={(event) => updateConfig((previous) => ({ ...previous, deployment: { ...previous.deployment, keepReleases: Number(event.target.value) } }))} /></Field>
           </div>
           <Toggle label="启用发布后健康检查" checked={config.deployment.healthCheck.enabled} onChange={(checked) => updateConfig((previous) => ({ ...previous, deployment: { ...previous.deployment, healthCheck: { ...previous.deployment.healthCheck, enabled: checked } } }))} />

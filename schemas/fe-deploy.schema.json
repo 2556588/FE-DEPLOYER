@@ -25,6 +25,8 @@
         "autoStash": { "type": "boolean" },
         "restoreOriginalBranch": { "type": "boolean" },
         "restoreDependencies": { "type": "boolean" },
+        "artifactPolicy": { "enum": ["preserve", "clean"] },
+        "dependencyInstallPolicy": { "enum": ["always", "ifMissing", "ifLockChanged"] },
         "allowTemporaryChange": { "type": "boolean" },
         "includeUncommittedChanges": { "type": "boolean" },
         "submodules": { "type": "boolean" },
@@ -63,7 +65,7 @@
       "type": "object",
       "required": ["strategy", "archiveFormat", "keepReleases", "healthCheck"],
       "properties": {
-        "strategy": { "enum": ["replace", "atomic", "merge"] },
+        "strategy": { "enum": ["replace", "atomic", "merge", "inplace"] },
         "archiveFormat": { "const": "tar.gz" },
         "keepReleases": { "type": "integer", "minimum": 0 },
         "healthCheck": { "type": "object" },
