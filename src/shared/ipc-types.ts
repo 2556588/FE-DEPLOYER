@@ -1,0 +1,60 @@
+import type {
+  ConfigSummary,
+  GitRef,
+  GitStatus,
+  ProjectInspection,
+  PublicDeployConfig,
+  RecoverySession,
+  RuntimeCredentials,
+} from './config-types';
+
+export interface SaveConfigRequest {
+  config: PublicDeployConfig;
+  credentials?: RuntimeCredentials;
+}
+
+export interface DeployRequest {
+  config: PublicDeployConfig;
+  credentials?: RuntimeCredentials;
+  trustUnknownHost?: boolean;
+}
+
+export interface FeDeployerApi {
+  config: {
+    list(): Promise<ConfigSummary[]>;
+    load(id: string): Promise<PublicDeployConfig>;
+    create(displayName?: string): Promise<PublicDeployConfig>;
+    duplicate(id: string, displayName?: string): Promise<PublicDeployConfig>;
+    delete(id: string): Promise<void>;
+    importFile(filePath: string, requestedId?: string): Promise<PublicDeployConfig>;
+    save(request: SaveConfigRequest): Promise<PublicDeployConfig>;
+  };
+  dialog: {
+    chooseDirectory(defaultPath?: string): Promise<string | undefined>;
+    chooseFile(): Promise<string | undefined>;
+  };
+  project: {
+    inspect(directory: string): Promise<ProjectInspection>;
+  };
+  git: {
+    status(directory: string): Promise<GitStatus>;
+    refs(directory: string, remote?: string): Promise<GitRef[]>;
+  };
+  ssh: {
+    test(config: PublicDeployConfig, credentials?: RuntimeCredentials, trustUnknownHost?: boolean): Promise<{
+      ok: boolean;
+      fingerprint?: string;
+      message: string;
+      capabilities: string[];
+    }>;
+  };
+  deploy: {
+    start(request: DeployRequest): Promise<import('./config-types').DeploymentResult>;
+    cancel(): Promise<void>;
+    onProgress(listener: (progress: import('./config-types').DeployProgress) => void): () => void;
+  };
+  recovery: {
+    list(): Promise<RecoverySession[]>;
+    restore(sessionId: string): Promise<{ ok: boolean; message: string }>;
+  };
+}

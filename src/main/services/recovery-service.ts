@@ -1,0 +1,102 @@
+import { promises as fs } from 'node:fs';
+import path from 'node:path';
+import type { GitSessionState, RecoverySession } from '../../shared/config-types';
+import { removeTree } from './build-service';
+
+export class RecoveryService {
+  constructor(private readonly directory: string) {}
+
+  async ensureDirectory(): Promise<void> {
+    await fs.mkdir(this.directory, { recursive: true });
+  }
+
+  async create(sessionId: string, state: GitSessionState): Promise<RecoverySession> {
+    await this.ensureDirectory();
+    const now = new Date().toISOString();
+    const session: RecoverySession = {
+      sessionId,
+      filePath: path.join(this.directory, `${sessionId}.json`),
+      state,
+      createdAt: now,
+      updatedAt: now,
+      status: 'active',
+    };
+    await this.write(session);
+    return session;
+  }
+
+  async update(session: RecoverySession, patch: Partial<Pick<RecoverySession, 'state' | 'status' | 'error'>>): Promise<RecoverySession> {
+    const updated: RecoverySession = { ...session, ...patch, updatedAt: new Date().toISOString() };
+    await this.write(updated);
+    return updated;
+  }
+
+  async listActive(): Promise<RecoverySession[]> {
+    await this.ensureDirectory();
+    const entries = await fs.readdir(this.directory, { withFileTypes: true });
+    const sessions: RecoverySession[] = [];
+    for (const entry of entries.filter((item) => item.isFile() && item.name.endsWith('.json'))) {
+      try {
+        const session = JSON.parse(await fs.readFile(path.join(this.directory, entry.name), 'utf8')) as RecoverySession;
+        if (session.status === 'active' || session.status === 'failed') sessions.push(session);
+      } catch {
+        // Ignore malformed journal files; they cannot be used for automatic recovery.
+      }
+    }
+    return sessions.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  }
+
+  async markCompleted(session: RecoverySession): Promise<RecoverySession> {
+    return this.update(session, { status: 'completed' });
+  }
+
+  async markRecovered(session: RecoverySession): Promise<RecoverySession> {
+    return this.update(session, { status: 'recovered' });
+  }
+
+  /**
+   * Clean up completed/recovered journal files and their associated session
+   * directories. Orphaned session directories without a journal are also
+   * removed. This is safe to call on application startup.
+   */
+  async cleanupStale(workDirectory: string): Promise<void> {
+    await this.ensureDirectory();
+    const journalEntries = await fs.readdir(this.directory, { withFileTypes: true });
+    const journalIds = new Set<string>();
+    for (const entry of journalEntries.filter((item) => item.isFile() && item.name.endsWith('.json'))) {
+      try {
+        const session = JSON.parse(await fs.readFile(path.join(this.directory, entry.name), 'utf8')) as RecoverySession;
+        if (session.status === 'completed' || session.status === 'recovered') {
+          // Remove terminal journal files.
+          await fs.unlink(path.join(this.directory, entry.name)).catch(() => undefined);
+        } else {
+          journalIds.add(session.sessionId);
+        }
+      } catch {
+        // Malformed journal – remove it.
+        await fs.unlink(path.join(this.directory, entry.name)).catch(() => undefined);
+      }
+    }
+
+    // Clean up session directories.
+    try {
+      await fs.mkdir(workDirectory, { recursive: true });
+      const sessionEntries = await fs.readdir(workDirectory, { withFileTypes: true });
+      for (const entry of sessionEntries.filter((item) => item.isDirectory())) {
+        const sessionId = entry.name;
+        if (!journalIds.has(sessionId)) {
+          await removeTree(path.join(workDirectory, sessionId)).catch(() => undefined);
+        }
+      }
+    } catch {
+      // Work directory may not exist yet; that is fine.
+    }
+  }
+
+  private async write(session: RecoverySession): Promise<void> {
+    await this.ensureDirectory();
+    const tempPath = `${session.filePath}.tmp`;
+    await fs.writeFile(tempPath, `${JSON.stringify(session, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
+    await fs.rename(tempPath, session.filePath);
+  }
+}

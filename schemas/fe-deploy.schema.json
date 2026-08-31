@@ -1,0 +1,89 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://loongin.local/schemas/fe-deploy.schema.json",
+  "title": "Frontend Deployer Configuration",
+  "type": "object",
+  "required": ["schemaVersion", "id", "displayName", "source", "project", "server", "deployment"],
+  "properties": {
+    "$schema": { "type": "string" },
+    "schemaVersion": { "type": "integer", "minimum": 1 },
+    "id": { "type": "string", "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._-]*$" },
+    "displayName": { "type": "string", "minLength": 1 },
+    "description": { "type": "string" },
+    "source": {
+      "type": "object",
+      "required": ["provider", "remote", "refType", "defaultRef", "checkoutMode"],
+      "properties": {
+        "provider": { "enum": ["localGit", "codeup"] },
+        "remote": { "type": "string" },
+        "refType": { "enum": ["branch", "tag", "commit", "workspace"] },
+        "defaultRef": { "type": "string" },
+        "checkoutMode": { "enum": ["switchCurrent", "temporaryWorktree", "currentWorkspace"] },
+        "fetchBeforeBuild": { "type": "boolean" },
+        "updateStrategy": { "enum": ["fastForwardOnly", "none"] },
+        "dirtyWorkspacePolicy": { "enum": ["block", "allow"] },
+        "autoStash": { "type": "boolean" },
+        "restoreOriginalBranch": { "type": "boolean" },
+        "restoreDependencies": { "type": "boolean" },
+        "allowTemporaryChange": { "type": "boolean" },
+        "includeUncommittedChanges": { "type": "boolean" },
+        "submodules": { "type": "boolean" },
+        "allowedRefs": { "type": "array", "items": { "type": "string" } }
+      },
+      "additionalProperties": true
+    },
+    "project": {
+      "type": "object",
+      "required": ["directory", "packageManager", "install", "build", "artifactDirectory", "requiredFiles"],
+      "properties": {
+        "directory": { "type": "string" },
+        "packageManager": { "enum": ["auto", "npm", "pnpm", "yarn", "bun"] },
+        "install": { "$ref": "#/definitions/command" },
+        "build": { "$ref": "#/definitions/command" },
+        "artifactDirectory": { "type": "string", "minLength": 1 },
+        "requiredFiles": { "type": "array", "items": { "type": "string" } },
+        "nodeVersion": { "type": "string" }
+      },
+      "additionalProperties": true
+    },
+    "server": {
+      "type": "object",
+      "required": ["host", "port", "username", "authentication", "remotePath"],
+      "properties": {
+        "host": { "type": "string" },
+        "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "username": { "type": "string" },
+        "authentication": { "type": "object" },
+        "remotePath": { "type": "string" },
+        "hostFingerprint": { "type": "string" }
+      },
+      "additionalProperties": true
+    },
+    "deployment": {
+      "type": "object",
+      "required": ["strategy", "archiveFormat", "keepReleases", "healthCheck"],
+      "properties": {
+        "strategy": { "enum": ["replace", "atomic", "merge"] },
+        "archiveFormat": { "const": "tar.gz" },
+        "keepReleases": { "type": "integer", "minimum": 0 },
+        "healthCheck": { "type": "object" },
+        "maxArtifactBytes": { "type": "integer", "minimum": 1 }
+      },
+      "additionalProperties": true
+    },
+    "extensions": { "type": "object" }
+  },
+  "definitions": {
+    "command": {
+      "type": "object",
+      "required": ["program", "args"],
+      "properties": {
+        "program": { "type": "string", "minLength": 1 },
+        "args": { "type": "array", "items": { "type": "string" } },
+        "env": { "type": "object", "additionalProperties": { "type": "string" } }
+      },
+      "additionalProperties": false
+    }
+  },
+  "additionalProperties": true
+}
