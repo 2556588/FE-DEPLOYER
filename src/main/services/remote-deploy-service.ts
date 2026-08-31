@@ -11,6 +11,7 @@ export interface RemoteDeploymentState {
   backupPath?: string;
   packagePath: string;
   checksumPath: string;
+  packageRootPath?: string;
   stagePath?: string;
   releaseRootPath?: string;
   releasePath?: string;
@@ -19,6 +20,7 @@ export interface RemoteDeploymentState {
   keepReleases?: number;
   strategy?: DeploymentConfig['strategy'];
   requiredFile?: string;
+  targetMutationStarted?: boolean;
   activated?: boolean;
   releaseId: string;
 }
@@ -41,6 +43,13 @@ export class RemoteDeploymentCancelledError extends UserFacingError {
   }
 }
 
+export class RemoteInplaceDeploymentError extends UserFacingError {
+  constructor(readonly remoteState: RemoteDeploymentState, cause: unknown) {
+    const detail = cause instanceof Error ? cause.message : String(cause);
+    super('inplace-deploy-partial', `原地解压已开始，远程发布目录可能包含新旧文件混合状态：${detail}`);
+  }
+}
+
 export class RemoteDeployService {
   async deploy(options: RemoteDeployOptions): Promise<RemoteDeploymentState> {
     const prepared = await this.prepare(options);
@@ -55,10 +64,14 @@ export class RemoteDeployService {
     const safeRelease = options.releaseId.replace(/[^a-zA-Z0-9._-]/g, '-');
     const inplace = options.deployment.strategy === 'inplace';
     const incomingDirectory = `${parent}/.fe-deployer-incoming-${baseName}`;
+    const packageRootPath = inplace ? `${targetPath}/.fe-deployer/packages` : undefined;
+    const packageId = inplace ? `${safeRelease}-${Date.now()}` : safeRelease;
     const packagePath = inplace
-      ? `${parent}/.${baseName}.fe-deployer-package-${safeRelease}.tar.gz`
+      ? `${packageRootPath}/fe-deployer-${packageId}.tar.gz`
       : `${incomingDirectory}/${safeRelease}.tar.gz`;
     const checksumPath = `${packagePath}.sha256`;
+    const uploadPackagePath = inplace ? `${packagePath}.part` : packagePath;
+    const uploadChecksumPath = inplace ? `${checksumPath}.part` : checksumPath;
     const versioned = !inplace && options.deployment.keepReleases > 0 && options.deployment.strategy !== 'merge';
     const releaseRootPath = versioned ? `${parent}/.${baseName}.fe-deployer-releases` : undefined;
     const releasePath = versioned ? `${releaseRootPath}/${safeRelease}` : undefined;
@@ -66,27 +79,35 @@ export class RemoteDeployService {
     const backupPath = `${parent}/.${baseName}.fe-deployer-backup-${safeRelease}`;
     const requiredFile = options.requiredFile || 'index.html';
 
-    options.onMessage?.(inplace ? '上传发布包，直接解压到发布目录' : '创建远程临时目录');
+    options.onMessage?.(inplace ? '上传发布包到发布目录，叠加解压并保留压缩包' : '创建远程临时目录');
     const state: RemoteDeploymentState = {
       targetPath,
       backupPath: inplace || options.deployment.strategy === 'merge' ? undefined : backupPath,
       packagePath,
       checksumPath,
+      packageRootPath,
       // The legacy activation path moves this directory into targetPath;
       // versioned releases move it into releasePath before activation.
       stagePath,
       releaseRootPath,
       releasePath,
       versioned,
-      keepReleases: versioned ? options.deployment.keepReleases : undefined,
+      keepReleases: inplace ? Math.max(2, options.deployment.keepReleases) : versioned ? options.deployment.keepReleases : undefined,
       strategy: options.deployment.strategy,
       requiredFile,
       releaseId: safeRelease,
     };
     let releaseReused = false;
+    let targetMutationStarted = false;
     try {
       if (inplace) {
-        // In-place mode reuses the existing publish directory; no remote directories are created.
+        const preflight = await options.connection.exec(buildInplacePreflightScript(targetPath, packageRootPath || ''), options.signal);
+        if (preflight.code !== 0) {
+          if (`${preflight.stdout}\n${preflight.stderr}`.includes('REMOTE_TARGET_IS_SYMLINK')) {
+            throw new UserFacingError('remote-target-symlink', '远程发布目录是符号链接；原地解压策略要求真实目录，请先完成一次性迁移后重试');
+          }
+          throw new Error(`远程发布目录检查失败：${preflight.stderr || preflight.stdout}`);
+        }
       } else if (versioned && releaseRootPath && releasePath) {
         const releaseMarkerPath = `${releasePath}/${RELEASE_MARKER}`;
         const preflight = await options.connection.exec(
@@ -100,26 +121,46 @@ export class RemoteDeployService {
       }
       throwIfCancelled(options.signal);
       if (!releaseReused) {
-        await options.connection.upload(options.artifact.archivePath, packagePath, options.onProgress, options.signal);
+        await options.connection.upload(options.artifact.archivePath, uploadPackagePath, options.onProgress, options.signal);
         throwIfCancelled(options.signal);
-        await options.connection.writeFile(checksumPath, `${options.artifact.sha256}  ${packagePath}\n`, options.signal);
+        await options.connection.writeFile(uploadChecksumPath, `${options.artifact.sha256}  ${uploadPackagePath}\n`, options.signal);
       }
-      options.onMessage?.(releaseReused ? '远端已有相同版本，跳过上传并准备切换' : '上传完成，校验并解压远程产物');
+      options.onMessage?.(releaseReused ? '远端已有相同版本，跳过上传并准备切换' : '上传完成，校验远程产物');
 
-      const script = inplace
-        ? buildInplacePrepareScript({ packagePath, checksumPath, targetPath, requiredFile })
-        : versioned && releaseRootPath && releasePath
+      if (inplace) {
+        const finalized = await options.connection.exec(buildInplaceFinalizeScript({
+          uploadPackagePath,
+          uploadChecksumPath,
+          packagePath,
+          checksumPath,
+        }), options.signal);
+        if (finalized.code !== 0) throw new Error(`远程发布包校验失败：${finalized.stderr || finalized.stdout}`);
+
+        options.onMessage?.('校验完成，正在叠加解压到发布目录');
+        targetMutationStarted = true;
+        const extracted = await options.connection.exec(buildInplaceExtractScript({ packagePath, targetPath, requiredFile }), options.signal);
+        if (extracted.code !== 0) throw new Error(`远程解压失败：${extracted.stderr || extracted.stdout}`);
+        return { ...state, releaseReused, targetMutationStarted };
+      }
+
+      const script = versioned && releaseRootPath && releasePath
           ? buildVersionedPrepareScript({ packagePath, checksumPath, stagePath: stagePath || '', releasePath, releaseId: safeRelease, requiredFile, releaseReused })
           : buildPrepareScript({ packagePath, checksumPath, stagePath: stagePath || '', requiredFile });
       const result = await options.connection.exec(script, options.signal);
       if (result.code !== 0) throw new Error(`远程校验或解压失败：${result.stderr || result.stdout}`);
       return { ...state, releaseReused };
     } catch (error) {
-      const cleanupPaths = [packagePath, checksumPath];
+      const cleanupPaths = inplace
+        ? targetMutationStarted
+          ? [uploadPackagePath, uploadChecksumPath]
+          : [uploadPackagePath, uploadChecksumPath, packagePath, checksumPath]
+        : [packagePath, checksumPath];
       if (stagePath) cleanupPaths.push(stagePath);
       if (versioned && releasePath && !releaseReused) cleanupPaths.push(releasePath);
       await cleanupIncoming(options.connection, cleanupPaths).catch(() => undefined);
-      if (options.signal?.aborted) throw new RemoteDeploymentCancelledError({ ...state, releaseReused });
+      const failedState = { ...state, releaseReused, targetMutationStarted };
+      if (options.signal?.aborted) throw new RemoteDeploymentCancelledError(failedState);
+      if (inplace && targetMutationStarted) throw new RemoteInplaceDeploymentError(failedState, error);
       throw error;
     }
   }
@@ -151,21 +192,28 @@ export class RemoteDeployService {
   }
 
   async rollback(connection: SshConnection, state: RemoteDeploymentState): Promise<void> {
+    if (state.strategy === 'inplace') {
+      throw new UserFacingError('inplace-rollback-unsupported', '原地解压策略不支持自动回滚；请确认目录状态后手工重新解压保留的发布包');
+    }
     const script = buildRollbackScript(state.targetPath, state.backupPath, state.packagePath, state.checksumPath, state.releasePath && !state.releaseReused ? state.releasePath : undefined);
     const result = await connection.exec(script);
     if (result.code !== 0) throw new Error(`远程回滚失败：${result.stderr || result.stdout}`);
   }
 
   async cleanup(connection: SshConnection, state: RemoteDeploymentState): Promise<void> {
-    const paths = [state.packagePath, state.checksumPath];
+    const paths: string[] = [];
+    if (state.strategy !== 'inplace') paths.push(state.packagePath, state.checksumPath);
     if (state.stagePath) paths.push(state.stagePath);
     if (state.backupPath) paths.push(state.backupPath);
     if (state.releasePath && state.versioned && !state.activated && !state.releaseReused) paths.push(state.releasePath);
-    const cleanup = `for p in ${paths.map(shellQuote).join(' ')}; do if [ -e "$p" ] || [ -L "$p" ]; then rm -rf -- "$p"; fi; done`;
-    const retention = state.versioned && state.releaseRootPath && state.keepReleases !== undefined
-      ? buildRetentionScript(state.targetPath, state.releaseRootPath, state.keepReleases)
-      : '';
+    const cleanup = paths.length > 0 ? `for p in ${paths.map(shellQuote).join(' ')}; do if [ -e "$p" ] || [ -L "$p" ]; then rm -rf -- "$p"; fi; done` : '';
+    const retention = state.strategy === 'inplace' && state.activated && state.packageRootPath && state.keepReleases !== undefined
+      ? buildInplaceRetentionScript(state.packageRootPath, state.keepReleases)
+      : state.versioned && state.releaseRootPath && state.keepReleases !== undefined
+        ? buildRetentionScript(state.targetPath, state.releaseRootPath, state.keepReleases)
+        : '';
     const command = `${cleanup}${retention}`;
+    if (!command.trim()) return;
     const result = await connection.exec(command);
     if (result.code !== 0) throw new Error(`远程临时文件清理失败：${result.stderr || result.stdout}`);
   }
@@ -224,25 +272,76 @@ test -f ${required}
 printf 'FE_DEPLOYER_PREPARED\\n'`;
 }
 
-function buildInplacePrepareScript(options: {
+function buildInplacePreflightScript(targetPath: string, packageRootPath: string): string {
+  const target = shellQuote(targetPath);
+  const packageRoot = shellQuote(packageRootPath);
+  return `set -eu
+target=${target}
+package_root=${packageRoot}
+if [ -L "$target" ]; then printf '%s\\n' 'REMOTE_TARGET_IS_SYMLINK' >&2; exit 2; fi
+mkdir -p -- "$target" "$package_root"
+if [ -L "$package_root" ]; then printf '%s\\n' 'REMOTE_TARGET_IS_SYMLINK' >&2; exit 2; fi
+test -d "$target"
+test -d "$package_root"
+printf 'FE_DEPLOYER_INPLACE_READY\\n'`;
+}
+
+function buildInplaceFinalizeScript(options: {
+  uploadPackagePath: string;
+  uploadChecksumPath: string;
   packagePath: string;
   checksumPath: string;
+}): string {
+  const packagePart = shellQuote(options.uploadPackagePath);
+  const checksumPart = shellQuote(options.uploadChecksumPath);
+  const packagePath = shellQuote(options.packagePath);
+  const checksumPath = shellQuote(options.checksumPath);
+  return `set -eu
+package_part=${packagePart}
+checksum_part=${checksumPart}
+package=${packagePath}
+checksum=${checksumPath}
+if command -v sha256sum >/dev/null 2>&1; then actual=$(sha256sum "$package_part" | cut -d ' ' -f1); else actual=$(shasum -a 256 "$package_part" | cut -d ' ' -f1); fi
+expected=$(cut -d ' ' -f1 "$checksum_part")
+test "$actual" = "$expected"
+tar -tzf "$package_part" >/dev/null
+mv -- "$checksum_part" "$checksum"
+mv -- "$package_part" "$package"
+printf 'FE_DEPLOYER_PACKAGE_READY\\n'`;
+}
+
+function buildInplaceExtractScript(options: {
+  packagePath: string;
   targetPath: string;
   requiredFile: string;
 }): string {
   const packagePath = shellQuote(options.packagePath);
-  const checksum = shellQuote(options.checksumPath);
   const target = shellQuote(options.targetPath);
   const required = shellQuote(`${options.targetPath}/${options.requiredFile}`);
   return `set -eu
-mkdir -p -- ${target}
-if command -v sha256sum >/dev/null 2>&1; then actual=$(sha256sum ${packagePath} | cut -d ' ' -f1); else actual=$(shasum -a 256 ${packagePath} | cut -d ' ' -f1); fi
-expected=$(cut -d ' ' -f1 ${checksum})
-test "$actual" = "$expected"
-tar -xzf ${packagePath} -C ${target}
+package=${packagePath}
+target=${target}
+test -f "$package"
+test -d "$target"
+tar -xzf "$package" -C "$target"
 test -f ${required}
-rm -f -- ${packagePath} ${checksum}
 printf 'FE_DEPLOYER_PREPARED\\n'`;
+}
+
+function buildInplaceRetentionScript(packageRootPath: string, keepPackages: number): string {
+  const packageRoot = shellQuote(packageRootPath);
+  return `set -eu
+package_root=${packageRoot}
+if [ -d "$package_root" ]; then
+  cd "$package_root"
+  count=0
+  for name in $(LC_ALL=C ls -1t fe-deployer-*.tar.gz 2>/dev/null || true); do
+    if [ ! -f "$name.sha256" ]; then continue; fi
+    count=$((count + 1))
+    if [ "$count" -gt ${keepPackages} ]; then rm -f -- "$name" "$name.sha256"; fi
+  done
+fi
+printf 'FE_DEPLOYER_PACKAGES_PRUNED\\n'`;
 }
 
 function buildVersionedPrepareScript(options: {

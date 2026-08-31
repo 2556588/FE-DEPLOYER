@@ -90,7 +90,11 @@ const deploymentSchema = z.object({
     expectedStatus: 200,
   }),
   maxArtifactBytes: z.number().int().positive().default(1024 * 1024 * 1024),
-}).passthrough();
+}).passthrough().transform((deployment) => (
+  deployment.strategy === 'inplace'
+    ? { ...deployment, keepReleases: Math.max(2, deployment.keepReleases) }
+    : deployment
+));
 
 export const deployConfigSchema = z.object({
   $schema: z.string().optional(),

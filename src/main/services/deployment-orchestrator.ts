@@ -17,7 +17,12 @@ import { ArchiveService } from './archive-service';
 import { BuildService, createReleaseId, removeTree, type ArtifactPreparation } from './build-service';
 import { GitService } from './git-service';
 import { RecoveryService } from './recovery-service';
-import { RemoteDeployService, RemoteDeploymentCancelledError, type RemoteDeploymentState } from './remote-deploy-service';
+import {
+  RemoteDeployService,
+  RemoteDeploymentCancelledError,
+  RemoteInplaceDeploymentError,
+  type RemoteDeploymentState,
+} from './remote-deploy-service';
 import { SshService, type SshConnection } from './ssh-service';
 
 export interface OrchestratorDependencies {
@@ -285,9 +290,9 @@ export class DeploymentOrchestrator {
         metrics: metrics(),
       };
     } catch (error) {
-      if (error instanceof RemoteDeploymentCancelledError) {
+      if (error instanceof RemoteDeploymentCancelledError || error instanceof RemoteInplaceDeploymentError) {
         remoteState = error.remoteState;
-        remoteDeployed = remoteActivationStarted || Boolean(error.remoteState.activated);
+        remoteDeployed = remoteActivationStarted || Boolean(error.remoteState.activated) || Boolean(error.remoteState.targetMutationStarted);
       }
       const cancelled = options.signal?.aborted || (error instanceof UserFacingError && error.code === 'cancelled');
       failureMessage = cancelled ? '操作已取消' : errorMessage(error);
@@ -324,13 +329,18 @@ export class DeploymentOrchestrator {
         }
       }
       if (remoteDeployed && remoteState && connection) {
-        try {
-          progress('rolling-back', cancelled ? '任务已取消，正在远程回滚' : '健康检查失败，正在远程回滚', undefined);
-          await this.remote.rollback(connection, remoteState);
-          resultStatus = 'rolledBack';
-        } catch (rollbackError) {
-          failureMessage += `；远程回滚失败：${errorMessage(rollbackError)}`;
+        if (remoteState.strategy === 'inplace') {
+          failureMessage += '；原地解压策略不会替换整个发布目录，无法自动回滚已覆盖的文件，请确认目录状态后手工重新解压保留的发布包';
           resultStatus = 'partialSuccess';
+        } else {
+          try {
+            progress('rolling-back', cancelled ? '任务已取消，正在远程回滚' : '健康检查失败，正在远程回滚', undefined);
+            await this.remote.rollback(connection, remoteState);
+            resultStatus = 'rolledBack';
+          } catch (rollbackError) {
+            failureMessage += `；远程回滚失败：${errorMessage(rollbackError)}`;
+            resultStatus = 'partialSuccess';
+          }
         }
       }
       if (journal) {

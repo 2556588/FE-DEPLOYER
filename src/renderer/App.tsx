@@ -362,6 +362,7 @@ export function App(): JSX.Element {
   };
 
   if (!config) return <div className="loading">正在读取发布配置…</div>;
+  const inplaceDeployment = config.deployment.strategy === 'inplace';
 
   const auth = config.server.authentication;
   return (
@@ -463,10 +464,10 @@ export function App(): JSX.Element {
         </section>
 
         <section className="card deploy-card">
-          <SectionTitle number="04" title="发布策略与健康检查" subtitle="上传 tar.gz，远端校验后以临时目录切换，健康检查失败自动回滚。" />
+          <SectionTitle number="04" title="发布策略与健康检查" subtitle={inplaceDeployment ? '上传包到发布目录内，校验后叠加解压；同名文件会覆盖，旧文件和历史包会保留，健康检查失败无法精确自动回滚。' : '上传 tar.gz，远端校验后以临时目录切换，健康检查失败自动回滚。'} />
           <div className="two-columns">
-            <Field label="替换策略"><select value={config.deployment.strategy} onChange={(event) => updateConfig((previous) => ({ ...previous, deployment: { ...previous.deployment, strategy: event.target.value as PublicDeployConfig['deployment']['strategy'] } }))}><option value="replace">安全替换（推荐）</option><option value="atomic">原子切换</option><option value="merge">合并到现有目录</option><option value="inplace">原地解压（最快，不创建临时目录/不备份）</option></select></Field>
-            <Field label="保留历史版本数"><input type="number" min="0" value={config.deployment.keepReleases} onChange={(event) => updateConfig((previous) => ({ ...previous, deployment: { ...previous.deployment, keepReleases: Number(event.target.value) } }))} /></Field>
+            <Field label="替换策略"><select value={config.deployment.strategy} onChange={(event) => { const strategy = event.target.value as PublicDeployConfig['deployment']['strategy']; updateConfig((previous) => ({ ...previous, deployment: { ...previous.deployment, strategy, keepReleases: strategy === 'inplace' ? Math.max(2, previous.deployment.keepReleases) : previous.deployment.keepReleases } })); }}><option value="replace">安全替换（推荐）</option><option value="atomic">原子切换</option><option value="merge">合并到现有目录</option><option value="inplace">原地解压（叠加解压、保留压缩包）</option></select></Field>
+            <Field label={inplaceDeployment ? '保留压缩包个数（含本次）' : '保留历史版本数'}><input type="number" min={inplaceDeployment ? 2 : 0} value={inplaceDeployment ? Math.max(2, config.deployment.keepReleases) : config.deployment.keepReleases} onChange={(event) => updateConfig((previous) => ({ ...previous, deployment: { ...previous.deployment, keepReleases: previous.deployment.strategy === 'inplace' ? Math.max(2, Number(event.target.value)) : Number(event.target.value) } }))} /></Field>
           </div>
           <Toggle label="启用发布后健康检查" checked={config.deployment.healthCheck.enabled} onChange={(checked) => updateConfig((previous) => ({ ...previous, deployment: { ...previous.deployment, healthCheck: { ...previous.deployment.healthCheck, enabled: checked } } }))} />
           {config.deployment.healthCheck.enabled && <div className="two-columns"><Field label="检查 URL"><input value={config.deployment.healthCheck.url || ''} placeholder="https://example.com/health" onChange={(event) => updateConfig((previous) => ({ ...previous, deployment: { ...previous.deployment, healthCheck: { ...previous.deployment.healthCheck, url: event.target.value } } }))} /></Field><Field label="预期 HTTP 状态"><input type="number" value={config.deployment.healthCheck.expectedStatus} onChange={(event) => updateConfig((previous) => ({ ...previous, deployment: { ...previous.deployment, healthCheck: { ...previous.deployment.healthCheck, expectedStatus: Number(event.target.value) } } }))} /></Field></div>}

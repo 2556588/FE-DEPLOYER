@@ -205,4 +205,89 @@ describe('DeploymentOrchestrator', () => {
       await fs.rm(root, { recursive: true, force: true });
     }
   });
+
+  it('reports a health-check failure after an in-place overlay as partial success without fake rollback', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'fe-deployer-orchestrator-inplace-'));
+    const projectDirectory = path.join(root, 'project');
+    await fs.mkdir(path.join(projectDirectory, 'build'), { recursive: true });
+    await fs.writeFile(path.join(projectDirectory, 'build', 'index.html'), '<h1>inplace</h1>');
+    const connection: SshConnection = {
+      fingerprint: 'SHA256:test',
+      exec: async () => ({ code: 0, stdout: 'ok', stderr: '' }),
+      upload: async () => undefined,
+      writeFile: async () => undefined,
+      close: () => undefined,
+    };
+    const remoteState: RemoteDeploymentState = {
+      targetPath: '/srv/site',
+      packagePath: '/srv/site/.fe-deployer/packages/fe-deployer-release.tar.gz',
+      checksumPath: '/srv/site/.fe-deployer/packages/fe-deployer-release.tar.gz.sha256',
+      packageRootPath: '/srv/site/.fe-deployer/packages',
+      keepReleases: 2,
+      strategy: 'inplace',
+      releaseId: 'release',
+      targetMutationStarted: true,
+    };
+    let rollbackCalled = false;
+    const fakeBuild = {
+      prepareArtifact: async () => ({
+        outputDirectory: path.join(projectDirectory, 'build'),
+        hadOutput: false,
+        nodeModulesDirectory: path.join(projectDirectory, 'node_modules'),
+        hadNodeModules: false,
+        dependenciesReused: false,
+      }),
+      installAndBuild: async () => undefined,
+      validateArtifact: async () => ({ outputDirectory: path.join(projectDirectory, 'build'), sizeBytes: 1 }),
+      restoreArtifact: async () => undefined,
+      cleanupDependencies: async () => undefined,
+    } as unknown as BuildService;
+    const fakeArchive = {
+      create: async () => ({
+        archivePath: path.join(root, 'release.tar.gz'),
+        archiveName: 'release.tar.gz',
+        sha256: 'checksum',
+        sizeBytes: 1,
+        outputDirectory: path.join(projectDirectory, 'build'),
+        releaseId: 'release',
+      }),
+    } as unknown as ArchiveService;
+    const fakeGit = {
+      isRepository: async () => false,
+      getStatus: async () => ({ currentCommit: '', detached: false, dirty: false, modifiedFiles: [], untrackedFiles: [], stagedFiles: [] }),
+    } as unknown as GitService;
+    const fakeRemote = {
+      prepare: async () => remoteState,
+      activate: async () => ({ ...remoteState, activated: true }),
+      healthCheck: async () => { throw new Error('health check failed'); },
+      cleanup: async () => undefined,
+      rollback: async () => { rollbackCalled = true; },
+    } as unknown as RemoteDeployService;
+    const config: StoredDeployConfig = {
+      ...structuredClone(DEFAULT_CONFIG),
+      id: 'inplace-health-check',
+      displayName: 'In-place health check',
+      project: { ...structuredClone(DEFAULT_CONFIG.project), directory: projectDirectory },
+      server: { ...structuredClone(DEFAULT_CONFIG.server), host: 'test', username: 'deploy', remotePath: '/srv/site' },
+      source: { ...structuredClone(DEFAULT_CONFIG.source), defaultRef: '', refType: 'branch' },
+      deployment: { ...structuredClone(DEFAULT_CONFIG.deployment), strategy: 'inplace', keepReleases: 2 },
+    };
+    try {
+      const result = await new DeploymentOrchestrator({
+        workDirectory: path.join(root, 'sessions'),
+        recovery: new RecoveryService(path.join(root, 'recovery')),
+        git: fakeGit,
+        build: fakeBuild,
+        archive: fakeArchive,
+        ssh: { connect: async () => connection } as unknown as SshService,
+        remote: fakeRemote,
+      }).execute({ runtime: { config, credentials: { password: 'not-used-by-fake' } } });
+
+      expect(result.status).toBe('partialSuccess');
+      expect(result.message).toContain('原地解压');
+      expect(rollbackCalled).toBe(false);
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
 });
