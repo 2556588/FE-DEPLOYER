@@ -60,7 +60,7 @@ export function App(): JSX.Element {
     return 0;
   };
 
-  const getStageStatus = (stage: number, currentPhase: DeployProgress['phase'] | undefined, progress: DeployProgress | undefined): 'pending' | 'active' | 'completed' | 'failed' => {
+  const getStageStatus = (stage: number, currentPhase: DeployProgress['phase'] | undefined): 'pending' | 'active' | 'completed' | 'failed' => {
     if (!currentPhase) return 'pending';
     const currentStage = getStageForPhase(currentPhase);
     if (currentPhase === 'failed' || currentPhase === 'cancelled') return stage === currentStage ? 'failed' : stage < currentStage ? 'completed' : 'pending';
@@ -534,7 +534,7 @@ export function App(): JSX.Element {
         <div className="stage-stepper">
           {[{ label: '构建' }, { label: '上传' }, { label: '部署' }, { label: '检查' }].map((stage, index) => {
             const stageNum = index + 1;
-            const status = getStageStatus(stageNum, progress?.phase, progress);
+            const status = getStageStatus(stageNum, progress?.phase);
             return (
               <div key={stage.label} style={{ display: 'flex', alignItems: 'center' }}>
                 <div className="stage-node">
