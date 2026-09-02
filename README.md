@@ -12,7 +12,7 @@
 
 ## 本地运行
 
-要求 Node.js 26.8.1（项目根目录的 `.nvmrc` 已固定版本）：
+要求 Node.js 20.19.4（项目根目录的 `.nvmrc` 已固定版本）：
 
 ```text
 npm install
