@@ -39,6 +39,7 @@ const sourceSchema = z.object({
 const projectSchema = z.object({
   directory: z.string().default(''),
   packageManager: z.enum(['auto', 'npm', 'pnpm', 'yarn', 'bun']).default('auto'),
+  installDependencies: z.boolean().default(true),
   install: commandSchema.default({ program: 'npm', args: ['ci'] }),
   build: commandSchema.default({ program: 'npm', args: ['run', 'build'] }),
   artifactDirectory: z.string().default('build'),
@@ -135,6 +136,7 @@ export const DEFAULT_CONFIG: StoredDeployConfig = {
   project: {
     directory: '',
     packageManager: 'auto',
+    installDependencies: true,
     install: { program: 'npm', args: ['ci'] },
     build: { program: 'npm', args: ['run', 'build'] },
     artifactDirectory: 'build',

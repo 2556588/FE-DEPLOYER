@@ -69,7 +69,7 @@ export class BuildService {
     let artifactMoved = false;
     let dependenciesMoved = false;
     try {
-      if (hasPackageJson && restoreDependencies && hadNodeModules && !dependenciesReused) {
+      if (hasPackageJson && project.installDependencies && restoreDependencies && hadNodeModules && !dependenciesReused) {
         onProgress?.(`暂存依赖目录：${nodeModulesDirectory}`);
         await crossDeviceRename(nodeModulesDirectory, dependenciesBackupDirectory, { signal, onProgress });
         dependenciesMoved = true;
@@ -113,26 +113,30 @@ export class BuildService {
     }
 
     const manager = await resolvePackageManager(projectDirectory, options.project.packageManager);
-    const yarnInstallFlag = manager === 'yarn' ? await resolveYarnInstallFlag(projectDirectory) : undefined;
-    const installSpec = normaliseCommand(options.project.install, manager, 'install', yarnInstallFlag);
     const buildSpec = normaliseCommand(options.project.build, manager, 'build');
-    const dependencyPolicy = options.dependencyInstallPolicy || 'always';
-    const dependencyFingerprint = dependencyPolicy === 'ifLockChanged'
-      ? await calculateDependencyFingerprint(projectDirectory, options.project)
-      : undefined;
-    const canReuseDependencies = await shouldReuseDependencies(
-      path.join(projectDirectory, 'node_modules'),
-      dependencyPolicy,
-      dependencyFingerprint,
-    );
-    if (canReuseDependencies) {
-      options.onOutput?.('依赖指纹未变化，跳过依赖安装。');
+    if (options.project.installDependencies === false) {
+      options.onOutput?.('已配置为不安装项目依赖，跳过依赖安装，直接使用现有 node_modules 构建。');
     } else {
-      options.onOutput?.(`执行依赖安装：${formatCommand(installSpec)}`);
-      throwIfCancelled(options.signal);
-      await this.run(installSpec, projectDirectory, options);
-      if (dependencyPolicy === 'ifLockChanged' && dependencyFingerprint) {
-        await writeDependencyMarker(path.join(projectDirectory, 'node_modules'), dependencyFingerprint);
+      const yarnInstallFlag = manager === 'yarn' ? await resolveYarnInstallFlag(projectDirectory) : undefined;
+      const installSpec = normaliseCommand(options.project.install, manager, 'install', yarnInstallFlag);
+      const dependencyPolicy = options.dependencyInstallPolicy || 'always';
+      const dependencyFingerprint = dependencyPolicy === 'ifLockChanged'
+        ? await calculateDependencyFingerprint(projectDirectory, options.project)
+        : undefined;
+      const canReuseDependencies = await shouldReuseDependencies(
+        path.join(projectDirectory, 'node_modules'),
+        dependencyPolicy,
+        dependencyFingerprint,
+      );
+      if (canReuseDependencies) {
+        options.onOutput?.('依赖指纹未变化，跳过依赖安装。');
+      } else {
+        options.onOutput?.(`执行依赖安装：${formatCommand(installSpec)}`);
+        throwIfCancelled(options.signal);
+        await this.run(installSpec, projectDirectory, options);
+        if (dependencyPolicy === 'ifLockChanged' && dependencyFingerprint) {
+          await writeDependencyMarker(path.join(projectDirectory, 'node_modules'), dependencyFingerprint);
+        }
       }
     }
     options.onBuildStart?.();

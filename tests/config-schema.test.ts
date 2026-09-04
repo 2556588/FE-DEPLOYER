@@ -6,6 +6,7 @@ describe('deploy config schema', () => {
 
     expect(config.source.artifactPolicy).toBe('preserve');
     expect(config.source.dependencyInstallPolicy).toBe('always');
+    expect(config.project.installDependencies).toBe(true);
   });
 
   it('provides the requested safe defaults', () => {

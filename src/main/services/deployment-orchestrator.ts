@@ -171,7 +171,7 @@ export class DeploymentOrchestrator {
       state = { ...state, artifactBackupDirectory: preparation.backupDirectory, dependenciesBackupDirectory: preparation.dependenciesBackupDirectory, artifactDirectory: preparation.outputDirectory, phase: 'artifact-prepared' };
       journal = await this.dependencies.recovery.update(journal, { state });
 
-      progress('installing', '安装项目依赖', 25);
+      progress('installing', config.project.installDependencies === false ? '跳过依赖安装（已配置为不安装项目依赖）' : '安装项目依赖', 25);
       let buildStarted = false;
       await this.build.installAndBuild({
         project: config.project,

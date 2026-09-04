@@ -36,6 +36,7 @@ describe('BuildService', () => {
         {
           directory: root,
           packageManager: 'npm',
+          installDependencies: true,
           install: { program: 'npm', args: ['ci'] },
           build: { program: 'npm', args: ['run', 'build'] },
           artifactDirectory: 'build',
@@ -65,6 +66,7 @@ describe('BuildService', () => {
         project: {
           directory,
           packageManager: 'npm',
+          installDependencies: true,
           install: { program: 'npm', args: ['ci'] },
           build: { program: 'npm', args: ['run', 'build'] },
           artifactDirectory: 'build',
@@ -93,6 +95,7 @@ describe('BuildService', () => {
       const project: ProjectConfig = {
         directory,
         packageManager: 'npm',
+        installDependencies: true,
         install: { program: 'npm', args: ['ci'] },
         build: { program: 'npm', args: ['run', 'build'] },
         artifactDirectory: 'build',
@@ -139,6 +142,7 @@ describe('BuildService', () => {
       const project: ProjectConfig = {
         directory,
         packageManager: 'auto',
+        installDependencies: true,
         install: { program: 'npm', args: ['ci'] },
         build: { program: 'npm', args: ['run', 'build'] },
         artifactDirectory: 'build',
@@ -176,6 +180,7 @@ describe('BuildService', () => {
         project: {
           directory,
           packageManager: 'auto',
+          installDependencies: true,
           install: { program: 'npm', args: ['ci'] },
           build: { program: 'npm', args: ['run', 'build'] },
           artifactDirectory: 'build',
@@ -192,6 +197,32 @@ describe('BuildService', () => {
       });
 
       expect(runner.calls[0]).toEqual({ program: 'yarn', args: ['install', '--immutable'] });
+    } finally {
+      await fs.rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it('skips dependency installation entirely when the project disables it', async () => {
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'fe-deployer-build-no-install-'));
+    try {
+      await fs.writeFile(path.join(directory, 'package.json'), JSON.stringify({ scripts: { build: 'webpack' } }));
+      const runner = new RecordingRunner();
+      await new BuildService(runner).installAndBuild({
+        project: {
+          directory,
+          packageManager: 'npm',
+          installDependencies: false,
+          install: { program: 'npm', args: ['ci'] },
+          build: { program: 'npm', args: ['run', 'build'] },
+          artifactDirectory: 'build',
+          requiredFiles: ['index.html'],
+        },
+        gitState: { projectDirectory: directory, originalCommit: '', originalDetached: false, targetRef: '', phase: 'switched' },
+        sessionDirectory: directory,
+        dependencyInstallPolicy: 'always',
+      });
+
+      expect(runner.calls).toEqual([{ program: 'npm', args: ['run', 'build'] }]);
     } finally {
       await fs.rm(directory, { recursive: true, force: true });
     }

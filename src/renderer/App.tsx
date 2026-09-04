@@ -457,8 +457,10 @@ export function App(): JSX.Element {
             <Field label="包管理器"><select value={config.project.packageManager} onChange={(event) => updateConfig((previous) => ({ ...previous, project: { ...previous.project, packageManager: event.target.value as PublicDeployConfig['project']['packageManager'] } }))}><option value="auto">自动检测</option><option value="npm">npm</option><option value="pnpm">pnpm</option><option value="yarn">Yarn</option><option value="bun">Bun</option></select></Field>
             <Field label="产物目录" hint="相对于项目目录，默认 build"><input value={config.project.artifactDirectory} onChange={(event) => updateConfig((previous) => ({ ...previous, project: { ...previous.project, artifactDirectory: event.target.value } }))} /></Field>
           </div>
+          <Toggle label="构建前安装项目依赖" checked={config.project.installDependencies} onChange={(checked) => updateConfig((previous) => ({ ...previous, project: { ...previous.project, installDependencies: checked } }))} />
+          <div className="hint">关闭后将跳过安装命令，直接使用项目现有的 node_modules 构建（“依赖安装策略”同时失效）。</div>
           <div className="two-columns">
-            <Field label="安装命令"><CommandEditor command={config.project.install} onChange={(command) => updateConfig((previous) => ({ ...previous, project: { ...previous.project, install: command } }))} /></Field>
+            <Field label="安装命令"><CommandEditor command={config.project.install} disabled={!config.project.installDependencies} onChange={(command) => updateConfig((previous) => ({ ...previous, project: { ...previous.project, install: command } }))} /></Field>
             <Field label="构建命令"><CommandEditor command={config.project.build} onChange={(command) => updateConfig((previous) => ({ ...previous, project: { ...previous.project, build: command } }))} /></Field>
           </div>
           <Field label="产物必需文件" hint="多个文件用英文逗号分隔，用于构建完成校验"><input value={config.project.requiredFiles.join(', ')} onChange={(event) => updateConfig((previous) => ({ ...previous, project: { ...previous.project, requiredFiles: event.target.value.split(',').map((item) => item.trim()).filter(Boolean) } }))} /></Field>
@@ -663,8 +665,8 @@ function Field({ label, hint, children }: { label: string; hint?: string; childr
   return <label className="field"><span className="field-label">{label}</span>{children}{hint && <span className="hint">{hint}</span>}</label>;
 }
 
-function CommandEditor({ command, onChange }: { command: { program: string; args: string[] }; onChange: (value: { program: string; args: string[] }) => void }): JSX.Element {
-  return <div className="command-editor"><input value={command.program} onChange={(event) => onChange({ ...command, program: event.target.value })} title="可执行程序，例如 npm" /><input value={command.args.join(' ')} placeholder="参数，例如 run build" onChange={(event) => onChange({ ...command, args: splitArgs(event.target.value) })} title="程序参数" /></div>;
+function CommandEditor({ command, onChange, disabled }: { command: { program: string; args: string[] }; onChange: (value: { program: string; args: string[] }) => void; disabled?: boolean }): JSX.Element {
+  return <div className="command-editor"><input value={command.program} disabled={disabled} onChange={(event) => onChange({ ...command, program: event.target.value })} title="可执行程序，例如 npm" /><input value={command.args.join(' ')} disabled={disabled} placeholder="参数，例如 run build" onChange={(event) => onChange({ ...command, args: splitArgs(event.target.value) })} title="程序参数" /></div>;
 }
 
 function Toggle({ label, checked, onChange }: { label: string; checked: boolean; onChange: (value: boolean) => void }): JSX.Element {

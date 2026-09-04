@@ -40,6 +40,7 @@
       "properties": {
         "directory": { "type": "string" },
         "packageManager": { "enum": ["auto", "npm", "pnpm", "yarn", "bun"] },
+        "installDependencies": { "type": "boolean" },
         "install": { "$ref": "#/definitions/command" },
         "build": { "$ref": "#/definitions/command" },
         "artifactDirectory": { "type": "string", "minLength": 1 },

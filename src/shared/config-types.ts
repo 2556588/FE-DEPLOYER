@@ -42,6 +42,7 @@ export interface SourceConfig {
 export interface ProjectConfig {
   directory: string;
   packageManager: PackageManager;
+  installDependencies: boolean;
   install: CommandSpec;
   build: CommandSpec;
   artifactDirectory: string;
