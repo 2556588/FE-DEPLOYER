@@ -8,6 +8,9 @@ import { GitService } from './main/services/git-service';
 import { ProjectInspector } from './main/services/project-inspector';
 import { RecoveryService } from './main/services/recovery-service';
 import { SshService } from './main/services/ssh-service';
+import { loadRendererEntry } from './main/renderer-entry';
+import { exitAfterStartupFailure } from './main/startup-failure';
+import { completeStartupSmoke, isStartupSmoke } from './main/startup-smoke';
 
 declare const MAIN_WINDOW_WEBPACK_ENTRY: string;
 declare const MAIN_WINDOW_PRELOAD_WEBPACK_ENTRY: string;
@@ -50,12 +53,12 @@ async function createWindow(): Promise<void> {
       sandbox: true,
     },
   });
-  await mainWindow.loadURL(MAIN_WINDOW_WEBPACK_ENTRY);
+  await loadRendererEntry(mainWindow, MAIN_WINDOW_WEBPACK_ENTRY);
+  if (isStartupSmoke(process.argv)) completeStartupSmoke(app, process.stdout);
 }
 
 app.whenReady().then(() => createWindow()).catch((error: unknown) => {
-  console.error('FE Deployer startup failed', error);
-  app.quit();
+  exitAfterStartupFailure(app, error);
 });
 
 app.on('window-all-closed', () => {
