@@ -55,10 +55,15 @@ export class CommandRunner {
     let terminationReason: CommandResult['termination'];
     const diagnostics: string[] = [];
     let termination: Promise<TerminationAttempt> | undefined;
+    let forceFailureResolution: ((terminationResult: TerminationAttempt) => void) | undefined;
 
+    const observeTermination = (attempt: Promise<TerminationAttempt>): void => {
+      void attempt.then((terminationResult) => forceFailureResolution?.(terminationResult));
+    };
     const requestTermination = (): Promise<TerminationAttempt> => {
       if (!termination) {
         termination = terminateProcessTree(child, diagnostics);
+        observeTermination(termination);
       }
       return termination;
     };
@@ -77,7 +82,6 @@ export class CommandRunner {
     }
 
     return new Promise<CommandResult>((resolve, reject) => {
-      let forceFailureResolution: ((terminationResult: TerminationAttempt) => void) | undefined;
       const finish = (callback: () => void): void => {
         if (settled) return;
         settled = true;
@@ -130,7 +134,7 @@ export class CommandRunner {
           diagnostics: diagnostics.length ? diagnostics : undefined,
         }));
       };
-      if (termination) void termination.then((terminationResult) => forceFailureResolution?.(terminationResult));
+      if (termination) observeTermination(termination);
     });
   }
 
@@ -218,6 +222,7 @@ function releaseOutputStreams(child: ChildProcessWithoutNullStreams): void {
   // These are only our local output handles. Releasing them after process exit
   // makes the wrapper close observable without treating an alive descendant as
   // successful; taskkillFailure remains the consumable tree-proof outcome.
+  child.stdin.destroy();
   child.stdout.destroy();
   child.stderr.destroy();
 }

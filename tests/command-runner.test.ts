@@ -143,7 +143,10 @@ describe('CommandRunner', () => {
     const startedAt = Date.now();
     try {
       await fs.writeFile(path.join(directory, 'package.json'), JSON.stringify({
-        scripts: { wait: 'node -e "setTimeout(() => {}, 1500)"' },
+        // Keep the descendant alive longer than the bounded direct-child
+        // fallback. This proves a failed tree termination resolves the
+        // command promise without waiting for inherited handles to close.
+        scripts: { wait: 'node -e "setTimeout(() => {}, 4000)"' },
       }));
       const result = await new CommandRunner().run({
         program: 'npm',
@@ -156,10 +159,10 @@ describe('CommandRunner', () => {
       expect(result.termination).toBe('timedOut');
       expect(result.terminationFailure).toBe('taskkillFailed');
       expect(result.diagnostics?.some((detail) => detail.includes('taskkill'))).toBe(true);
-      expect(Date.now() - startedAt).toBeLessThan(5000);
+      expect(Date.now() - startedAt).toBeLessThan(3500);
       // The deliberately surviving fixture is finite; wait for it before
       // removing its cwd so this test does not leave a process behind.
-      await new Promise<void>((resolve) => setTimeout(resolve, 1800));
+      await new Promise<void>((resolve) => setTimeout(resolve, 4300));
     } finally {
       if (previousTaskkillPath === undefined) delete process.env.FE_DEPLOYER_TASKKILL_PATH;
       else process.env.FE_DEPLOYER_TASKKILL_PATH = previousTaskkillPath;
