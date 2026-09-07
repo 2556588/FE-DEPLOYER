@@ -94,4 +94,52 @@ describe('CommandRunner', () => {
     expect(result.code).not.toBe(0);
     expect(result.termination).toBe('timedOut');
   });
+
+  it('rejects non-finite output limits before starting a command', async () => {
+    await expect(new CommandRunner().run({
+      program: process.execPath,
+      args: ['-e', 'process.exit(0)'],
+    }, {
+      cwd: process.cwd(),
+      maxOutputBytes: Number.POSITIVE_INFINITY,
+    })).rejects.toMatchObject({ code: 'invalid-command-output-limit' });
+  });
+
+  it('keeps the first termination reason when an abort precedes the timeout', async () => {
+    const controller = new AbortController();
+    const running = new CommandRunner().run({
+      program: process.execPath,
+      args: ['-e', 'setTimeout(() => {}, 10000)'],
+    }, {
+      cwd: process.cwd(),
+      signal: controller.signal,
+      timeoutMs: 100,
+    });
+    controller.abort();
+
+    const result = await running;
+    expect(result.termination).toBe('cancelled');
+  });
+
+  it('reports taskkill failure without claiming tree termination on Windows', async () => {
+    if (process.platform !== 'win32') return;
+    const previousTaskkillPath = process.env.FE_DEPLOYER_TASKKILL_PATH;
+    process.env.FE_DEPLOYER_TASKKILL_PATH = process.execPath;
+    try {
+      const result = await new CommandRunner().run({
+        program: process.execPath,
+        args: ['-e', 'setTimeout(() => {}, 10000)'],
+      }, {
+        cwd: process.cwd(),
+        timeoutMs: 100,
+      });
+
+      expect(result.termination).toBe('timedOut');
+      expect(result.terminationFailure).toBe('taskkillFailed');
+      expect(result.diagnostics?.some((detail) => detail.includes('taskkill'))).toBe(true);
+    } finally {
+      if (previousTaskkillPath === undefined) delete process.env.FE_DEPLOYER_TASKKILL_PATH;
+      else process.env.FE_DEPLOYER_TASKKILL_PATH = previousTaskkillPath;
+    }
+  });
 });
