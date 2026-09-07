@@ -1,4 +1,4 @@
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { platform } from 'node:os';
 import type { CommandSpec } from '../../shared/config-types';
 import { UserFacingError } from '../../shared/errors';
@@ -7,6 +7,7 @@ export interface CommandRunOptions {
   cwd: string;
   env?: Record<string, string>;
   timeoutMs?: number;
+  maxOutputBytes?: number;
   signal?: AbortSignal;
   onOutput?: (chunk: string, stream: 'stdout' | 'stderr') => void;
 }
@@ -16,7 +17,12 @@ export interface CommandResult {
   signal?: NodeJS.Signals;
   stdout: string;
   stderr: string;
+  termination?: 'cancelled' | 'timedOut';
+  diagnostics?: string[];
 }
+
+const DEFAULT_MAX_OUTPUT_BYTES = 262144;
+const TREE_TERMINATION_TIMEOUT_MS = 3000;
 
 export class CommandRunner {
   private active = new Set<ChildProcessWithoutNullStreams>();
@@ -39,17 +45,33 @@ export class CommandRunner {
     }
     this.active.add(child);
 
-    let stdout = '';
-    let stderr = '';
+    const maxOutputBytes = normalizeMaxOutputBytes(options.maxOutputBytes);
+    let stdout: Buffer<ArrayBufferLike> = Buffer.alloc(0);
+    let stderr: Buffer<ArrayBufferLike> = Buffer.alloc(0);
     let settled = false;
     let timer: NodeJS.Timeout | undefined;
+    let terminationReason: CommandResult['termination'];
+    const diagnostics: string[] = [];
+    let termination: Promise<void> | undefined;
 
+    const requestTermination = (): Promise<void> => {
+      if (!termination) {
+        termination = terminateProcessTree(child, diagnostics);
+      }
+      return termination;
+    };
     const abort = (): void => {
-      if (!settled) terminateProcessTree(child);
+      if (settled) return;
+      terminationReason = 'cancelled';
+      void requestTermination();
     };
     options.signal?.addEventListener('abort', abort, { once: true });
     if (options.timeoutMs && options.timeoutMs > 0) {
-      timer = setTimeout(() => terminateProcessTree(child), options.timeoutMs);
+      timer = setTimeout(() => {
+        if (settled) return;
+        terminationReason = 'timedOut';
+        void requestTermination();
+      }, options.timeoutMs);
     }
 
     return new Promise<CommandResult>((resolve, reject) => {
@@ -64,26 +86,33 @@ export class CommandRunner {
 
       child.stdout.on('data', (data: Buffer | string) => {
         const text = data.toString();
-        stdout += text;
+        stdout = retainNewestBytes(stdout, data, maxOutputBytes);
         options.onOutput?.(text, 'stdout');
       });
       child.stderr.on('data', (data: Buffer | string) => {
         const text = data.toString();
-        stderr += text;
+        stderr = retainNewestBytes(stderr, data, maxOutputBytes);
         options.onOutput?.(text, 'stderr');
       });
       child.once('error', (error) => finish(() => reject(commandStartError(spec, options.cwd, invocation.executable, error))));
-      child.once('close', (code, signal) => finish(() => resolve({
-        code: code ?? (signal ? 1 : 0),
-        signal: signal ?? undefined,
-        stdout,
-        stderr,
-      })));
+      child.once('close', (code, signal) => {
+        void (async () => {
+          await termination;
+          finish(() => resolve({
+            code: terminationReason && code === 0 ? 1 : (code ?? (signal ? 1 : 0)),
+            signal: signal ?? undefined,
+            stdout: stdout.toString(),
+            stderr: stderr.toString(),
+            termination: terminationReason,
+            diagnostics: diagnostics.length ? diagnostics : undefined,
+          }));
+        })();
+      });
     });
   }
 
   cancelAll(): void {
-    for (const child of this.active) terminateProcessTree(child);
+    for (const child of this.active) void terminateProcessTree(child, []);
   }
 }
 
@@ -96,23 +125,66 @@ function throwIfCancelled(signal: AbortSignal | undefined): void {
  * that wrapper alone leaves the Node process started by the .cmd file alive.
  * taskkill /T terminates the complete process tree rooted at the child PID.
  */
-function terminateProcessTree(child: ChildProcessWithoutNullStreams): void {
+async function terminateProcessTree(child: ChildProcessWithoutNullStreams, diagnostics: string[]): Promise<void> {
   if (platform() === 'win32' && child.pid) {
     try {
-      const killer = spawn('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'], {
-        stdio: 'ignore',
+      const taskkill = process.env.FE_DEPLOYER_TASKKILL_PATH
+        || `${process.env.SystemRoot || 'C:\\Windows'}\\System32\\taskkill.exe`;
+      const killer = spawn(taskkill, ['/PID', String(child.pid), '/T', '/F'], {
+        stdio: ['ignore', 'pipe', 'pipe'],
         windowsHide: true,
       });
-      killer.once('error', () => child.kill('SIGTERM'));
-      killer.once('close', () => {
-        if (!child.killed) child.kill('SIGTERM');
-      });
-      return;
-    } catch {
-      // Fall through to the direct child termination fallback.
+      const result = await waitForTaskkill(killer);
+      if (result.code !== 0) {
+        diagnostics.push(`taskkill 退出码：${result.code ?? 'unknown'}${result.stderr ? `；${result.stderr.trim()}` : ''}`);
+      }
+    } catch (error) {
+      diagnostics.push(`taskkill 调用失败：${error instanceof Error ? error.message : String(error)}`);
     }
   }
-  child.kill('SIGTERM');
+  try { child.kill('SIGTERM'); } catch (error) {
+    diagnostics.push(`终止直接子进程失败：${error instanceof Error ? error.message : String(error)}`);
+  }
+  // A killed Windows wrapper may leave its stdio handles open briefly while a
+  // descendant exits. Closing our copies makes the CommandRunner close event
+  // observable within the cancellation budget without retaining unbounded data.
+  child.stdout.destroy();
+  child.stderr.destroy();
+}
+
+async function waitForTaskkill(killer: ChildProcess): Promise<{ code: number | null; stderr: string }> {
+  return new Promise((resolve) => {
+    let settled = false;
+    let stderr = '';
+    const finish = (result: { code: number | null; stderr: string }): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(result);
+    };
+    const timer = setTimeout(() => {
+      try { killer.kill(); } catch { /* already exited */ }
+      finish({ code: null, stderr });
+    }, TREE_TERMINATION_TIMEOUT_MS);
+    killer.stdout?.resume();
+    killer.stderr?.on('data', (data: Buffer | string) => {
+      stderr = (stderr + data.toString()).slice(-4096);
+    });
+    killer.once('error', (error) => finish({ code: null, stderr: `${error.message}` }));
+    killer.once('close', (code) => finish({ code, stderr }));
+  });
+}
+
+function normalizeMaxOutputBytes(value: number | undefined): number {
+  if (value === undefined) return DEFAULT_MAX_OUTPUT_BYTES;
+  return Math.max(0, Math.floor(value));
+}
+
+function retainNewestBytes(existing: Buffer<ArrayBufferLike>, data: Buffer | string, maxBytes: number): Buffer<ArrayBufferLike> {
+  if (maxBytes === 0) return Buffer.alloc(0);
+  const chunk = Buffer.isBuffer(data) ? data : Buffer.from(data);
+  const combined = Buffer.concat([existing, chunk]);
+  return combined.length > maxBytes ? combined.subarray(combined.length - maxBytes) : combined;
 }
 
 export function resolveExecutable(program: string): string {

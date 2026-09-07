@@ -55,9 +55,43 @@ describe('CommandRunner', () => {
       controller.abort();
       const result = await running;
       expect(result.code).not.toBe(0);
+      expect(result.termination).toBe('cancelled');
       expect(Date.now() - startedAt).toBeLessThan(5000);
     } finally {
       await fs.rm(directory, { recursive: true, force: true });
     }
+  });
+
+  it('retains bounded output while forwarding every output chunk', async () => {
+    const received: Array<{ chunk: string; stream: 'stdout' | 'stderr' }> = [];
+    const size = 400 * 1024;
+    const result = await new CommandRunner().run({
+      program: process.execPath,
+      args: ['-e', `const value = 'x'.repeat(${size}); process.stdout.write(value); process.stderr.write(value);`],
+    }, {
+      cwd: process.cwd(),
+      onOutput: (chunk, stream) => received.push({ chunk, stream }),
+    });
+
+    expect(result.code).toBe(0);
+    expect(result.stdout.length).toBeLessThanOrEqual(262144);
+    expect(result.stderr.length).toBeLessThanOrEqual(262144);
+    expect(received.some(({ stream }) => stream === 'stdout')).toBe(true);
+    expect(received.some(({ stream }) => stream === 'stderr')).toBe(true);
+    expect(received.filter(({ stream }) => stream === 'stdout').map(({ chunk }) => chunk).join('').length).toBe(size);
+    expect(received.filter(({ stream }) => stream === 'stderr').map(({ chunk }) => chunk).join('').length).toBe(size);
+  });
+
+  it('reports timed-out commands separately from cancellation', async () => {
+    const result = await new CommandRunner().run({
+      program: process.execPath,
+      args: ['-e', 'setTimeout(() => {}, 10000)'],
+    }, {
+      cwd: process.cwd(),
+      timeoutMs: 100,
+    });
+
+    expect(result.code).not.toBe(0);
+    expect(result.termination).toBe('timedOut');
   });
 });
