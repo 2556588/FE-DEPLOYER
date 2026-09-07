@@ -121,6 +121,10 @@ async function smoke(options, userData) {
     child.once('error', reject);
     child.once('close', (code, signal) => resolve({ code, signal }));
   });
+  // A timeout may settle the smoke promise before the child emits a late
+  // spawn/close error. Consume that late rejection so the CLI reports the
+  // bounded timeout outcome instead of an unhandled promise rejection.
+  closed.catch(() => undefined);
   child.stdout.on('data', (chunk) => {
     const text = chunk.toString();
     stdout = (stdout + text).slice(-outputLimit);
