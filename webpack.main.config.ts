@@ -15,6 +15,7 @@ export const mainConfig: Configuration = {
   },
   plugins,
   resolve: {
+    alias: { 'cpu-features': false },
     extensions: ['.js', '.ts', '.jsx', '.tsx', '.css', '.json'],
   },
 };

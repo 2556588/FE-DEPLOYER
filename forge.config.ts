@@ -12,7 +12,9 @@ const config: ForgeConfig = {
   packagerConfig: {
     asar: true,
   },
-  rebuildConfig: {},
+  // ssh2 supports a JavaScript fallback. Do not require a compiler merely for
+  // its optional CPU/cipher-order probe on developer or CI machines.
+  rebuildConfig: { ignoreModules: ['cpu-features'] },
   makers: [
     new MakerSquirrel({}),
   ],
