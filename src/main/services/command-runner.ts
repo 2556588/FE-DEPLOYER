@@ -77,6 +77,7 @@ export class CommandRunner {
     }
 
     return new Promise<CommandResult>((resolve, reject) => {
+      let forceFailureResolution: ((terminationResult: TerminationAttempt) => void) | undefined;
       const finish = (callback: () => void): void => {
         if (settled) return;
         settled = true;
@@ -111,6 +112,25 @@ export class CommandRunner {
           }));
         })();
       });
+      forceFailureResolution = (terminationResult): void => {
+        if (!terminationResult.failure || settled) return;
+        // A failed taskkill cannot prove that descendants released inherited
+        // handles. Return a typed bounded failure after the direct-child
+        // attempt, and detach local handles so a stray descendant cannot keep
+        // this command promise pending forever.
+        releaseOutputStreams(child);
+        child.unref();
+        finish(() => resolve({
+          code: 1,
+          signal: undefined,
+          stdout: stdout.toString(),
+          stderr: stderr.toString(),
+          termination: terminationReason,
+          terminationFailure: terminationResult.failure,
+          diagnostics: diagnostics.length ? diagnostics : undefined,
+        }));
+      };
+      if (termination) void termination.then((terminationResult) => forceFailureResolution?.(terminationResult));
     });
   }
 

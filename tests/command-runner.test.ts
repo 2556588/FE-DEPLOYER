@@ -3,6 +3,20 @@ import os from 'node:os';
 import path from 'node:path';
 import { CommandRunner, formatCommand, quoteWindowsCmdArg, resolveExecutable } from '../src/main/services/command-runner';
 
+async function removeFixtureDirectory(directory: string): Promise<void> {
+  for (let attempt = 0; attempt < 12; attempt += 1) {
+    try {
+      await fs.rm(directory, { recursive: true, force: true });
+      return;
+    } catch (error) {
+      const code = error && typeof error === 'object' && 'code' in error ? (error as { code?: string }).code : undefined;
+      if (code !== 'EBUSY' && code !== 'EPERM') throw error;
+      await new Promise<void>((resolve) => setTimeout(resolve, 200));
+    }
+  }
+  await fs.rm(directory, { recursive: true, force: true });
+}
+
 describe('CommandRunner', () => {
   it('resolves package-manager shims on Windows', () => {
     if (process.platform !== 'win32') {
@@ -58,7 +72,7 @@ describe('CommandRunner', () => {
       expect(result.termination).toBe('cancelled');
       expect(Date.now() - startedAt).toBeLessThan(5000);
     } finally {
-      await fs.rm(directory, { recursive: true, force: true });
+      await removeFixtureDirectory(directory);
     }
   });
 
@@ -123,23 +137,33 @@ describe('CommandRunner', () => {
 
   it('reports taskkill failure without claiming tree termination on Windows', async () => {
     if (process.platform !== 'win32') return;
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'fe-deployer-command-taskkill-failure-'));
     const previousTaskkillPath = process.env.FE_DEPLOYER_TASKKILL_PATH;
     process.env.FE_DEPLOYER_TASKKILL_PATH = process.execPath;
+    const startedAt = Date.now();
     try {
+      await fs.writeFile(path.join(directory, 'package.json'), JSON.stringify({
+        scripts: { wait: 'node -e "setTimeout(() => {}, 1500)"' },
+      }));
       const result = await new CommandRunner().run({
-        program: process.execPath,
-        args: ['-e', 'setTimeout(() => {}, 10000)'],
+        program: 'npm',
+        args: ['run', 'wait'],
       }, {
-        cwd: process.cwd(),
+        cwd: directory,
         timeoutMs: 100,
       });
 
       expect(result.termination).toBe('timedOut');
       expect(result.terminationFailure).toBe('taskkillFailed');
       expect(result.diagnostics?.some((detail) => detail.includes('taskkill'))).toBe(true);
+      expect(Date.now() - startedAt).toBeLessThan(5000);
+      // The deliberately surviving fixture is finite; wait for it before
+      // removing its cwd so this test does not leave a process behind.
+      await new Promise<void>((resolve) => setTimeout(resolve, 1800));
     } finally {
       if (previousTaskkillPath === undefined) delete process.env.FE_DEPLOYER_TASKKILL_PATH;
       else process.env.FE_DEPLOYER_TASKKILL_PATH = previousTaskkillPath;
+      await removeFixtureDirectory(directory);
     }
   });
 });
