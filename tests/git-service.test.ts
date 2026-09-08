@@ -1,8 +1,22 @@
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { CommandRunner } from '../src/main/services/command-runner';
+import { CommandRunner, type CommandResult } from '../src/main/services/command-runner';
 import { GitService } from '../src/main/services/git-service';
+import type { CommandSpec } from '../src/shared/config-types';
+
+class ScriptedRunner extends CommandRunner {
+  readonly calls: CommandSpec[] = [];
+
+  constructor(private readonly respond: (spec: CommandSpec) => CommandResult) {
+    super();
+  }
+
+  override async run(spec: CommandSpec): Promise<CommandResult> {
+    this.calls.push({ program: spec.program, args: [...spec.args] });
+    return this.respond(spec);
+  }
+}
 
 describe('GitService', () => {
   it('switches a clean local branch and restores the original branch', async () => {
@@ -63,5 +77,58 @@ describe('GitService', () => {
     } finally {
       await fs.rm(directory, { recursive: true, force: true });
     }
+  });
+
+  it('rejects a failed fetch instead of treating a non-zero exit as success', async () => {
+    const runner = new ScriptedRunner((spec) => spec.args[0] === 'fetch'
+      ? { code: 128, stdout: '', stderr: 'fatal: unable to access remote' }
+      : { code: 0, stdout: '', stderr: '' });
+    const service = new GitService(runner);
+
+    await expect(service.fetch('C:\\projects\\demo')).rejects.toMatchObject({
+      code: 'git-command-failed',
+      command: 'git fetch --prune --tags origin',
+      cwd: 'C:\\projects\\demo',
+      exitCode: 128,
+      stderr: 'fatal: unable to access remote',
+    });
+  });
+
+  it('maps only the known missing-ref probe to ref-not-found', async () => {
+    const runner = new ScriptedRunner((spec) => spec.args[0] === 'rev-parse'
+      ? { code: 128, stdout: '', stderr: "fatal: ambiguous argument 'missing'" }
+      : { code: 0, stdout: '', stderr: '' });
+    const service = new GitService(runner);
+
+    await expect(service.resolveRef('C:\\projects\\demo', 'missing', 'branch')).rejects.toMatchObject({
+      code: 'ref-not-found',
+    });
+    expect(runner.calls).toHaveLength(2);
+  });
+
+  it('does not hide an unexpected Git failure while probing refs', async () => {
+    const runner = new ScriptedRunner((spec) => spec.args[0] === 'rev-parse'
+      ? { code: 129, stdout: '', stderr: 'fatal: invalid option' }
+      : { code: 0, stdout: '', stderr: '' });
+
+    await expect(new GitService(runner).resolveRef('C:\\projects\\demo', 'broken', 'branch'))
+      .rejects.toMatchObject({ code: 'git-command-failed', exitCode: 129 });
+  });
+
+  it('treats the Git outside-repository probe as false but propagates other failures', async () => {
+    const outside = new GitService(new ScriptedRunner(() => ({
+      code: 128,
+      stdout: '',
+      stderr: 'fatal: not a git repository',
+    })));
+    await expect(outside.isRepository('C:\\projects\\plain')).resolves.toBe(false);
+
+    const broken = new GitService(new ScriptedRunner(() => ({
+      code: 129,
+      stdout: '',
+      stderr: 'fatal: invalid option',
+    })));
+    await expect(broken.isRepository('C:\\projects\\plain'))
+      .rejects.toMatchObject({ code: 'git-command-failed', exitCode: 129 });
   });
 });

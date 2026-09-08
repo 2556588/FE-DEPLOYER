@@ -153,6 +153,99 @@ describe('DeploymentOrchestrator', () => {
     }
   });
 
+  it('does not archive when the selected source commit no longer matches', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'fe-deployer-orchestrator-source-mismatch-'));
+    const projectDirectory = path.join(root, 'project');
+    await fs.mkdir(projectDirectory, { recursive: true });
+    const connection: SshConnection = {
+      fingerprint: 'SHA256:test',
+      exec: async () => ({ code: 0, stdout: 'ok', stderr: '' }),
+      upload: async () => undefined,
+      writeFile: async () => undefined,
+      close: () => undefined,
+    };
+    const initialStatus = {
+      currentBranch: 'main',
+      currentCommit: 'original-commit',
+      detached: false,
+      dirty: false,
+      modifiedFiles: [],
+      untrackedFiles: [],
+      stagedFiles: [],
+    };
+    const fakeGit = {
+      isRepository: async () => true,
+      getStatus: async () => initialStatus,
+      switchAndRecord: async () => ({
+        projectDirectory,
+        originalBranch: 'main',
+        originalCommit: 'original-commit',
+        originalDetached: false,
+        targetRef: 'release',
+        targetCommit: 'expected-commit',
+        phase: 'switched',
+      }),
+      restore: async () => undefined,
+    } as unknown as GitService;
+    const assertSourceCommit = vi.fn(async () => {
+      throw new Error('source-mismatch');
+    });
+    const fakeBuild = {
+      prepareArtifact: async () => ({
+        outputDirectory: path.join(projectDirectory, 'build'),
+        hadOutput: false,
+        nodeModulesDirectory: path.join(projectDirectory, 'node_modules'),
+        hadNodeModules: false,
+        dependenciesReused: false,
+      }),
+      installAndBuild: async () => undefined,
+      validateArtifact: async () => ({ outputDirectory: path.join(projectDirectory, 'build'), sizeBytes: 1 }),
+      assertSourceCommit,
+      restoreArtifact: async () => undefined,
+      cleanupDependencies: async () => undefined,
+    } as unknown as BuildService;
+    const archiveCreate = vi.fn(async () => ({
+      archivePath: path.join(root, 'release.tar.gz'),
+      archiveName: 'release.tar.gz',
+      sha256: 'checksum',
+      sizeBytes: 1,
+      outputDirectory: path.join(projectDirectory, 'build'),
+      releaseId: 'release',
+    }));
+    const fakeArchive = { create: archiveCreate } as unknown as ArchiveService;
+    const config: StoredDeployConfig = {
+      ...structuredClone(DEFAULT_CONFIG),
+      id: 'source-mismatch',
+      displayName: 'Source mismatch',
+      project: { ...structuredClone(DEFAULT_CONFIG.project), directory: projectDirectory },
+      server: { ...structuredClone(DEFAULT_CONFIG.server), host: 'test', username: 'deploy', remotePath: '/srv/site' },
+      source: {
+        ...structuredClone(DEFAULT_CONFIG.source),
+        defaultRef: 'release',
+        refType: 'branch',
+        fetchBeforeBuild: false,
+      },
+    };
+    try {
+      const result = await new DeploymentOrchestrator({
+        workDirectory: path.join(root, 'sessions'),
+        recovery: new RecoveryService(path.join(root, 'recovery')),
+        git: fakeGit,
+        build: fakeBuild,
+        archive: fakeArchive,
+        ssh: { connect: async () => connection } as unknown as SshService,
+        remote: {} as unknown as RemoteDeployService,
+      }).execute({ runtime: { config, credentials: { password: 'not-used-by-fake' } } });
+
+      expect(result.status).toBe('failed');
+      expect(result.message).toContain('source-mismatch');
+      expect(assertSourceCommit).toHaveBeenCalledOnce();
+      expect(archiveCreate).not.toHaveBeenCalled();
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
   it('rolls back a remote deployment when cancellation arrives after the remote switch', async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'fe-deployer-orchestrator-cancel-'));
     const projectDirectory = path.join(root, 'project');

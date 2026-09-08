@@ -179,6 +179,7 @@ export class DeploymentOrchestrator {
         sessionDirectory,
         signal: options.signal,
         dependencyInstallPolicy: config.source.dependencyInstallPolicy,
+        dependencyRuntime: preparation.dependencyRuntime,
         onBuildStart: () => {
           buildStarted = true;
           progress('building', '构建前端项目', 42);
@@ -188,6 +189,9 @@ export class DeploymentOrchestrator {
       throwIfCancelled(options.signal);
       const validation = await this.build.validateArtifact(config.project, config.deployment.maxArtifactBytes, options.signal);
       artifactBytes = validation.sizeBytes;
+      if (gitAvailable && state?.targetCommit) {
+        await this.build.assertSourceCommit(this.git, state, options.signal);
+      }
       progress('packaging', '校验产物并生成 tar.gz 发布包', 55, { sizeBytes: validation.sizeBytes });
       const builtGitStatus = gitAvailable ? await this.git.getStatus(projectDirectory, options.signal) : undefined;
       const commit = builtGitStatus?.currentCommit || undefined;

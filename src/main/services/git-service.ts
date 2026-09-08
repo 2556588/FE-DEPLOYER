@@ -1,8 +1,13 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import type { CommandSpec, GitRef, GitSessionState, GitStatus } from '../../shared/config-types';
-import { UserFacingError } from '../../shared/errors';
-import { CommandRunner, type CommandResult } from './command-runner';
+import { GitCommandError, UserFacingError } from '../../shared/errors';
+import { CommandRunner, formatCommand, type CommandResult } from './command-runner';
+
+export interface GitRunOptions {
+  /** Exit codes that are documented as probe results for this invocation. */
+  acceptExitCodes?: readonly number[];
+}
 
 export interface GitSwitchOptions {
   targetRef: string;
@@ -24,7 +29,8 @@ export class GitService {
       return result.stdout.trim() === 'true';
     } catch (error) {
       rethrowIfCancelled(error);
-      return false;
+      if (isGitExitCode(error, 128)) return false;
+      throw error;
     }
   }
 
@@ -33,7 +39,8 @@ export class GitService {
       return await this.getStatus(directory, signal);
     } catch (error) {
       rethrowIfCancelled(error);
-      return undefined;
+      if (isGitExitCode(error, 128)) return undefined;
+      throw error;
     }
   }
 
@@ -75,8 +82,9 @@ export class GitService {
     try {
       const result = await this.run(directory, ['remote', 'get-url', remote]);
       return result.stdout.trim() || undefined;
-    } catch {
-      return undefined;
+    } catch (error) {
+      if (isGitExitCode(error, 2)) return undefined;
+      throw error;
     }
   }
 
@@ -172,8 +180,14 @@ export class GitService {
     const trimmed = ref.trim();
     if (!trimmed) throw new UserFacingError('missing-ref', '未选择要打包的分支或提交');
     if (refType === 'commit') {
-      const commit = (await this.run(directory, ['rev-parse', '--verify', `${trimmed}^{commit}`], signal)).stdout.trim();
-      return { commit, name: commit };
+      try {
+        const commit = (await this.run(directory, ['rev-parse', '--verify', `${trimmed}^{commit}`], signal)).stdout.trim();
+        return { commit, name: commit };
+      } catch (error) {
+        rethrowIfCancelled(error);
+        if (isGitExitCode(error, 128)) throw new UserFacingError('ref-not-found', `找不到 Git 引用：${trimmed}`);
+        throw error;
+      }
     }
     const candidates = refType === 'tag'
       ? [`refs/tags/${trimmed}`]
@@ -184,7 +198,8 @@ export class GitService {
         if (commit) return { commit, name: candidate };
       } catch (error) {
         rethrowIfCancelled(error);
-        // Try the next ref form.
+        if (isGitExitCode(error, 128)) continue;
+        throw error;
       }
     }
     throw new UserFacingError('ref-not-found', `找不到 Git 引用：${trimmed}`);
@@ -209,11 +224,12 @@ export class GitService {
 
   private async refExists(directory: string, ref: string, signal?: AbortSignal): Promise<boolean> {
     try {
-      await this.run(directory, ['show-ref', '--verify', '--quiet', ref], signal);
-      return true;
+      const result = await this.run(directory, ['show-ref', '--verify', '--quiet', ref], signal, { acceptExitCodes: [1] });
+      return result.code === 0;
     } catch (error) {
       rethrowIfCancelled(error);
-      return false;
+      if (isGitExitCode(error, 1)) return false;
+      throw error;
     }
   }
 
@@ -238,10 +254,23 @@ export class GitService {
     return undefined;
   }
 
-  private async run(directory: string, args: string[], signal?: AbortSignal): Promise<CommandResult> {
+  private async run(directory: string, args: string[], signal?: AbortSignal, options: GitRunOptions = {}): Promise<CommandResult> {
     const spec: CommandSpec = { program: 'git', args };
     const result = await this.runner.run(spec, { cwd: directory, timeoutMs: 120000, env: { GIT_TERMINAL_PROMPT: '0' }, signal });
     throwIfCancelled(signal);
+    const acceptedExitCodes = new Set([0, ...(options.acceptExitCodes || [])]);
+    if (!acceptedExitCodes.has(result.code) || result.termination || result.terminationFailure) {
+      throw new GitCommandError({
+        command: formatCommand(spec),
+        cwd: directory,
+        exitCode: result.code,
+        stdout: result.stdout,
+        stderr: result.stderr,
+        termination: result.termination,
+        terminationFailure: result.terminationFailure,
+        diagnostics: result.diagnostics,
+      });
+    }
     return result;
   }
 }
@@ -252,4 +281,8 @@ function throwIfCancelled(signal: AbortSignal | undefined): void {
 
 function rethrowIfCancelled(error: unknown): void {
   if (error instanceof UserFacingError && error.code === 'cancelled') throw error;
+}
+
+function isGitExitCode(error: unknown, exitCode: number): boolean {
+  return error instanceof GitCommandError && error.exitCode === exitCode;
 }

@@ -11,6 +11,7 @@ import type {
 import { UserFacingError } from '../../shared/errors';
 import { resolveInside, safeFileName } from '../../shared/path-utils';
 import { CommandRunner, formatCommand } from './command-runner';
+import type { GitService } from './git-service';
 
 export interface BuildRunOptions {
   project: ProjectConfig;
@@ -20,6 +21,15 @@ export interface BuildRunOptions {
   onOutput?: (message: string) => void;
   onBuildStart?: () => void;
   dependencyInstallPolicy?: DependencyInstallPolicy;
+  dependencyRuntime?: DependencyRuntime;
+}
+
+export interface DependencyRuntime {
+  nodeVersion: string;
+  packageManager: Exclude<ProjectConfig['packageManager'], 'auto'>;
+  packageManagerVersion: string;
+  platform: NodeJS.Platform;
+  arch: string;
 }
 
 export interface ArtifactPreparation {
@@ -31,6 +41,7 @@ export interface ArtifactPreparation {
   dependenciesBackupDirectory?: string;
   dependenciesReused: boolean;
   dependencyFingerprint?: string;
+  dependencyRuntime?: DependencyRuntime;
 }
 
 export interface CrossDeviceRenameOptions {
@@ -40,6 +51,26 @@ export interface CrossDeviceRenameOptions {
 
 export class BuildService {
   constructor(private readonly runner = new CommandRunner()) {}
+
+  /**
+   * Verify that the worktree still points at the immutable commit selected for
+   * this build. The check is intentionally made after build validation so a
+   * concurrent branch switch cannot be hidden by a later archive operation.
+   */
+  async assertSourceCommit(git: GitService, gitState: GitSessionState, signal?: AbortSignal): Promise<void> {
+    throwIfCancelled(signal);
+    if (!gitState.targetCommit) return;
+    const status = await git.getStatus(gitState.projectDirectory, signal);
+    throwIfCancelled(signal);
+    const actualCommit = status.currentCommit.trim();
+    const expectedCommit = gitState.targetCommit.trim();
+    if (actualCommit.toLowerCase() === expectedCommit.toLowerCase()) return;
+    throw new UserFacingError(
+      'source-mismatch',
+      `构建源码提交已变化：期望 ${expectedCommit || '未记录'}，实际 ${actualCommit || '未知'}`,
+      { expectedCommit, actualCommit, projectDirectory: gitState.projectDirectory },
+    );
+  }
 
   async prepareArtifact(
     project: ProjectConfig,
@@ -59,8 +90,11 @@ export class BuildService {
     const nodeModulesDirectory = path.join(projectDirectory, 'node_modules');
     const hadNodeModules = await exists(nodeModulesDirectory);
     const dependenciesBackupDirectory = path.join(sessionDirectory, `node-modules-original-${randomUUID().slice(0, 8)}`);
-    const dependencyFingerprint = dependencyInstallPolicy === 'ifLockChanged'
-      ? await calculateDependencyFingerprint(projectDirectory, project)
+    const dependencyRuntime = dependencyInstallPolicy === 'ifLockChanged' && hasPackageJson
+      ? await this.collectDependencyRuntime(projectDirectory, await resolvePackageManager(projectDirectory, project.packageManager), signal)
+      : undefined;
+    const dependencyFingerprint = dependencyRuntime
+      ? await calculateDependencyFingerprint(projectDirectory, project, dependencyRuntime)
       : undefined;
     const dependenciesReused = hasPackageJson && hadNodeModules && (
       dependencyInstallPolicy === 'ifMissing' ||
@@ -99,6 +133,7 @@ export class BuildService {
       dependenciesBackupDirectory: dependenciesMoved ? dependenciesBackupDirectory : undefined,
       dependenciesReused,
       dependencyFingerprint,
+      dependencyRuntime,
     };
   }
 
@@ -120,8 +155,11 @@ export class BuildService {
       const yarnInstallFlag = manager === 'yarn' ? await resolveYarnInstallFlag(projectDirectory) : undefined;
       const installSpec = normaliseCommand(options.project.install, manager, 'install', yarnInstallFlag);
       const dependencyPolicy = options.dependencyInstallPolicy || 'always';
-      const dependencyFingerprint = dependencyPolicy === 'ifLockChanged'
-        ? await calculateDependencyFingerprint(projectDirectory, options.project)
+      const dependencyRuntime = dependencyPolicy === 'ifLockChanged'
+        ? options.dependencyRuntime || await this.collectDependencyRuntime(projectDirectory, manager, options.signal)
+        : undefined;
+      const dependencyFingerprint = dependencyRuntime
+        ? await calculateDependencyFingerprint(projectDirectory, options.project, dependencyRuntime)
         : undefined;
       const canReuseDependencies = await shouldReuseDependencies(
         path.join(projectDirectory, 'node_modules'),
@@ -215,6 +253,37 @@ export class BuildService {
       const detail = result.stderr.trim() || result.stdout.trim() || `退出码 ${result.code}`;
       throw new Error(`命令执行失败：${formatCommand(spec)}\n${detail}${commandFailureHint(spec, result.code, detail)}`);
     }
+  }
+
+  private async collectDependencyRuntime(
+    directory: string,
+    manager: Exclude<ProjectConfig['packageManager'], 'auto'>,
+    signal?: AbortSignal,
+  ): Promise<DependencyRuntime> {
+    throwIfCancelled(signal);
+    const result = await this.runner.run({ program: manager, args: ['--version'] }, {
+      cwd: directory,
+      signal,
+      timeoutMs: 30000,
+      maxOutputBytes: 4096,
+    });
+    throwIfCancelled(signal);
+    if (result.code !== 0 || result.termination || result.terminationFailure) {
+      const detail = result.stderr.trim() || result.stdout.trim() || `退出码 ${result.code}`;
+      throw new UserFacingError(
+        'package-manager-version-failed',
+        `无法读取 ${manager} 版本，无法安全复用依赖：${detail}`,
+        { manager, code: result.code, termination: result.termination, terminationFailure: result.terminationFailure },
+      );
+    }
+    const packageManagerVersion = (result.stdout.trim() || result.stderr.trim()).split(/\r?\n/u)[0]?.trim() || 'unknown';
+    return {
+      nodeVersion: process.version,
+      packageManager: manager,
+      packageManagerVersion,
+      platform: process.platform,
+      arch: process.arch,
+    };
   }
 }
 
@@ -421,9 +490,16 @@ async function writeDependencyMarker(nodeModulesDirectory: string, fingerprint: 
   await fs.rename(temporaryPath, markerPath);
 }
 
-export async function calculateDependencyFingerprint(directory: string, project: ProjectConfig): Promise<string> {
+export async function calculateDependencyFingerprint(directory: string, project: ProjectConfig, runtime?: DependencyRuntime): Promise<string> {
+  const effectiveRuntime = runtime || {
+    nodeVersion: process.version,
+    packageManager: await resolvePackageManager(directory, project.packageManager),
+    packageManagerVersion: 'unknown',
+    platform: process.platform,
+    arch: process.arch,
+  } satisfies DependencyRuntime;
   const hash = createHash('sha256');
-  hash.update(`node=${process.version}\nplatform=${process.platform}\narch=${process.arch}\n`);
+  hash.update(`${JSON.stringify(effectiveRuntime)}\n`);
   hash.update(`${JSON.stringify(project.install)}\n`);
   const files = [
     'package.json',
@@ -433,6 +509,14 @@ export async function calculateDependencyFingerprint(directory: string, project:
     'yarn.lock',
     'bun.lockb',
     'bun.lock',
+    '.npmrc',
+    '.yarnrc',
+    '.yarnrc.yml',
+    '.pnpmfile.cjs',
+    '.pnpmfile.mjs',
+    'pnpm-workspace.yaml',
+    'bunfig.toml',
+    '.bunfig.toml',
   ];
   for (const file of files) {
     const filePath = path.join(directory, file);

@@ -3,8 +3,9 @@ import os from 'node:os';
 import path from 'node:path';
 import type { CommandResult } from '../src/main/services/command-runner';
 import { CommandRunner } from '../src/main/services/command-runner';
-import { BuildService, calculateDependencyFingerprint, createReleaseId } from '../src/main/services/build-service';
+import { BuildService, calculateDependencyFingerprint, createReleaseId, type DependencyRuntime } from '../src/main/services/build-service';
 import type { CommandSpec, ProjectConfig } from '../src/shared/config-types';
+import type { GitService } from '../src/main/services/git-service';
 
 class RecordingRunner extends CommandRunner {
   readonly calls: Array<{ program: string; args: string[] }> = [];
@@ -22,6 +23,53 @@ describe('BuildService', () => {
     expect(createReleaseId('main', '0123456789abcdef')).toBe(stable);
     expect(createReleaseId('main', '0123456789abcdef', true)).not.toBe(stable);
     expect(createReleaseId('main', undefined)).toMatch(/^main-no-commit-\d+$/u);
+  });
+
+  it('rejects a build when the selected source commit changed', async () => {
+    const git = {
+      getStatus: async () => ({
+        currentCommit: 'actual-commit',
+        detached: true,
+        dirty: false,
+        modifiedFiles: [],
+        untrackedFiles: [],
+        stagedFiles: [],
+      }),
+    } as unknown as GitService;
+
+    await expect(new BuildService().assertSourceCommit(git, {
+      projectDirectory: 'C:\\projects\\demo',
+      originalCommit: 'original-commit',
+      originalDetached: false,
+      targetRef: 'release',
+      targetCommit: 'expected-commit',
+      phase: 'switched',
+    })).rejects.toMatchObject({
+      code: 'source-mismatch',
+      details: { expectedCommit: 'expected-commit', actualCommit: 'actual-commit' },
+    });
+  });
+
+  it('accepts an unchanged selected source commit', async () => {
+    const git = {
+      getStatus: async () => ({
+        currentCommit: 'ABCDEF',
+        detached: true,
+        dirty: false,
+        modifiedFiles: [],
+        untrackedFiles: [],
+        stagedFiles: [],
+      }),
+    } as unknown as GitService;
+
+    await expect(new BuildService().assertSourceCommit(git, {
+      projectDirectory: 'C:\\projects\\demo',
+      originalCommit: 'original-commit',
+      originalDetached: false,
+      targetRef: 'release',
+      targetCommit: 'abcdef',
+      phase: 'switched',
+    })).resolves.toBeUndefined();
   });
 
   it('cleans generated artifacts without staging the previous output', async () => {
@@ -114,7 +162,10 @@ describe('BuildService', () => {
         sessionDirectory: directory,
         dependencyInstallPolicy: 'ifLockChanged',
       });
-      expect(runner.calls).toEqual([{ program: 'npm', args: ['run', 'build'] }]);
+      expect(runner.calls).toEqual([
+        { program: 'npm', args: ['--version'] },
+        { program: 'npm', args: ['run', 'build'] },
+      ]);
 
       await fs.writeFile(path.join(directory, 'package-lock.json'), JSON.stringify({ lockfileVersion: 3, packages: { extra: true } }));
       const changedRunner = new RecordingRunner();
@@ -125,6 +176,7 @@ describe('BuildService', () => {
         dependencyInstallPolicy: 'ifLockChanged',
       });
       expect(changedRunner.calls).toEqual([
+        { program: 'npm', args: ['--version'] },
         { program: 'npm', args: ['ci'] },
         { program: 'npm', args: ['run', 'build'] },
       ]);
@@ -223,6 +275,43 @@ describe('BuildService', () => {
       });
 
       expect(runner.calls).toEqual([{ program: 'npm', args: ['run', 'build'] }]);
+    } finally {
+      await fs.rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it('invalidates dependency reuse when project package-manager configuration changes', async () => {
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'fe-deployer-build-runtime-fingerprint-'));
+    const project: ProjectConfig = {
+      directory,
+      packageManager: 'npm',
+      installDependencies: true,
+      install: { program: 'npm', args: ['ci'] },
+      build: { program: 'npm', args: ['run', 'build'] },
+      artifactDirectory: 'build',
+      requiredFiles: ['index.html'],
+    };
+    const runtime: DependencyRuntime = {
+      nodeVersion: 'v24.19.0',
+      packageManager: 'npm',
+      packageManagerVersion: '10.9.0',
+      platform: 'win32',
+      arch: 'x64',
+    };
+    try {
+      await fs.writeFile(path.join(directory, 'package.json'), JSON.stringify({ dependencies: { react: '^18.3.1' } }));
+      await fs.writeFile(path.join(directory, 'package-lock.json'), JSON.stringify({ lockfileVersion: 3 }));
+      await fs.writeFile(path.join(directory, '.npmrc'), 'legacy-peer-deps=true\n');
+      const initial = await calculateDependencyFingerprint(directory, project, runtime);
+      await fs.writeFile(path.join(directory, '.npmrc'), 'legacy-peer-deps=false\n');
+      const changedConfig = await calculateDependencyFingerprint(directory, project, runtime);
+      expect(changedConfig).not.toBe(initial);
+
+      const changedManager = await calculateDependencyFingerprint(directory, project, {
+        ...runtime,
+        packageManagerVersion: '11.0.0',
+      });
+      expect(changedManager).not.toBe(changedConfig);
     } finally {
       await fs.rm(directory, { recursive: true, force: true });
     }
