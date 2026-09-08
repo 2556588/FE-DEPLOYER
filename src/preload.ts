@@ -38,6 +38,9 @@ const api: FeDeployerApi = {
     list: () => ipcRenderer.invoke('recovery:list'),
     restore: (sessionId) => ipcRenderer.invoke('recovery:restore', sessionId),
   },
+  history: {
+    list: () => ipcRenderer.invoke('history:list'),
+  },
 };
 
 contextBridge.exposeInMainWorld('feDeployer', api);

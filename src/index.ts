@@ -8,14 +8,17 @@ import { GitService } from './main/services/git-service';
 import { ProjectInspector } from './main/services/project-inspector';
 import { RecoveryService } from './main/services/recovery-service';
 import { SshService } from './main/services/ssh-service';
+import { DeploymentHistoryService } from './main/services/deployment-history';
+import { defaultResourceLockService } from './main/services/resource-lock';
 import { loadRendererEntry } from './main/renderer-entry';
+import { isAllowedRendererNavigation } from './main/navigation-policy';
 import { exitAfterStartupFailure } from './main/startup-failure';
 import { completeStartupSmoke, isStartupSmoke } from './main/startup-smoke';
 
 declare const MAIN_WINDOW_WEBPACK_ENTRY: string;
 declare const MAIN_WINDOW_PRELOAD_WEBPACK_ENTRY: string;
 
-if (started) app.quit();
+const ownsSingleInstance = !started && app.requestSingleInstanceLock();
 
 let handlersRegistered = false;
 
@@ -23,12 +26,13 @@ async function createWindow(): Promise<void> {
   const configDirectory = path.join(app.getPath('userData'), 'configs');
   const recoveryDirectory = path.join(app.getPath('userData'), 'recovery');
   const workDirectory = path.join(app.getPath('userData'), 'sessions');
+  const history = new DeploymentHistoryService(path.join(app.getPath('userData'), 'history', 'deployments.json'));
   const git = new GitService();
   const recovery = new RecoveryService(recoveryDirectory);
   const registry = new ConfigRegistry({ directory: configDirectory });
   const ssh = new SshService();
   const inspector = new ProjectInspector(git);
-  const orchestrator = new DeploymentOrchestrator({ recovery, workDirectory, git, ssh });
+  const orchestrator = new DeploymentOrchestrator({ recovery, workDirectory, git, ssh, history, resourceLocks: defaultResourceLockService });
 
   // Clean up orphaned session directories and stale recovery journals from
   // previous runs. This reclaims disk space from node_modules backups that
@@ -36,7 +40,18 @@ async function createWindow(): Promise<void> {
   await recovery.cleanupStale(workDirectory).catch(() => undefined);
 
   if (!handlersRegistered) {
-    registerIpcHandlers({ registry, inspector, git, ssh, recovery, orchestrator, workDirectory });
+    registerIpcHandlers({
+      registry,
+      inspector,
+      git,
+      ssh,
+      recovery,
+      orchestrator,
+      workDirectory,
+      history,
+      resourceLocks: defaultResourceLockService,
+      rendererEntry: MAIN_WINDOW_WEBPACK_ENTRY,
+    });
     handlersRegistered = true;
   }
 
@@ -53,18 +68,36 @@ async function createWindow(): Promise<void> {
       sandbox: true,
     },
   });
+  mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  mainWindow.webContents.on('will-navigate', (event, url) => {
+    if (!isAllowedRendererNavigation(url, MAIN_WINDOW_WEBPACK_ENTRY)) event.preventDefault();
+  });
+  mainWindow.webContents.on('will-attach-webview', (event) => {
+    event.preventDefault();
+  });
   await loadRendererEntry(mainWindow, MAIN_WINDOW_WEBPACK_ENTRY);
   if (isStartupSmoke(process.argv)) completeStartupSmoke(app, process.stdout);
 }
 
-app.whenReady().then(() => createWindow()).catch((error: unknown) => {
-  exitAfterStartupFailure(app, error);
-});
+if (!ownsSingleInstance) {
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    const window = BrowserWindow.getAllWindows()[0];
+    if (!window) return;
+    if (window.isMinimized()) window.restore();
+    window.focus();
+  });
 
-app.on('window-all-closed', () => {
-  if (process.platform !== 'darwin') app.quit();
-});
+  app.whenReady().then(() => createWindow()).catch((error: unknown) => {
+    exitAfterStartupFailure(app, error);
+  });
 
-app.on('activate', () => {
-  if (BrowserWindow.getAllWindows().length === 0) void createWindow();
-});
+  app.on('window-all-closed', () => {
+    if (process.platform !== 'darwin') app.quit();
+  });
+
+  app.on('activate', () => {
+    if (BrowserWindow.getAllWindows().length === 0) void createWindow();
+  });
+}

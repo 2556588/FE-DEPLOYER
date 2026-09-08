@@ -17,6 +17,7 @@ export interface GitSwitchOptions {
   updateStrategy?: 'fastForwardOnly' | 'none';
   dirtyWorkspacePolicy?: 'block' | 'allow';
   restoreOriginalBranch?: boolean;
+  submodules?: boolean;
   signal?: AbortSignal;
 }
 
@@ -142,13 +143,15 @@ export class GitService {
       phase: 'recorded',
     };
     if (options.refType === 'workspace' || !options.targetRef.trim()) {
+      if (options.submodules) await this.updateSubmodules(directory, options.signal);
       state.targetCommit = status.currentCommit;
       return state;
     }
     if (status.dirty && options.dirtyWorkspacePolicy !== 'allow') {
       throw new UserFacingError('dirty-worktree', '当前项目有未提交变更，默认禁止切换分支以避免覆盖本地修改');
     }
-    if (options.fetchBeforeBuild) await this.fetch(directory, options.remote || 'origin', false, options.signal);
+    if (options.fetchBeforeBuild) await this.fetch(directory, options.remote || 'origin', options.submodules === true, options.signal);
+    else if (options.submodules) await this.updateSubmodules(directory, options.signal);
     const target = await this.resolveRef(directory, options.targetRef, options.refType, options.remote || 'origin', options.signal);
     state.targetCommit = target.commit;
     if (options.refType === 'branch') {
@@ -160,6 +163,10 @@ export class GitService {
     }
     state.phase = 'switched';
     return state;
+  }
+
+  private async updateSubmodules(directory: string, signal?: AbortSignal): Promise<void> {
+    await this.run(directory, ['submodule', 'update', '--init', '--recursive'], signal);
   }
 
   async restore(state: GitSessionState): Promise<void> {
@@ -218,6 +225,14 @@ export class GitService {
       const current = (await this.run(directory, ['rev-parse', 'HEAD'], signal)).stdout.trim();
       if (current !== targetCommit) {
         await this.run(directory, ['merge', '--ff-only', targetCommit], signal);
+        const afterMerge = (await this.run(directory, ['rev-parse', 'HEAD'], signal)).stdout.trim();
+        if (afterMerge.toLowerCase() !== targetCommit.toLowerCase()) {
+          throw new UserFacingError(
+            'git-fast-forward-failed',
+            `本地分支未能 fast-forward 到目标提交：期望 ${targetCommit}，实际 ${afterMerge || '未知'}`,
+            { targetCommit, actualCommit: afterMerge, branch },
+          );
+        }
       }
     }
   }

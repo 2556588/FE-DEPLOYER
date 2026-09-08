@@ -1,7 +1,7 @@
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { DEFAULT_CONFIG } from '../src/shared/config-schema';
+import { CURRENT_CONFIG_SCHEMA_VERSION, DEFAULT_CONFIG } from '../src/shared/config-schema';
 import { ConfigRegistry } from '../src/main/services/config-registry';
 
 describe('ConfigRegistry', () => {
@@ -42,5 +42,69 @@ describe('ConfigRegistry', () => {
     await registry.delete(first.id);
     expect((await registry.list()).map((item) => item.id)).toEqual([second.id]);
     await expect(registry.delete(second.id)).rejects.toThrow('至少保留一个配置文件');
+  });
+
+  it('backs up and atomically migrates a v1 file on load', async () => {
+    const filePath = path.join(directory, 'legacy.fe-deploy.json');
+    const legacy = { ...structuredClone(DEFAULT_CONFIG), schemaVersion: 1, id: 'legacy', displayName: 'Legacy' };
+    await fs.writeFile(filePath, `${JSON.stringify(legacy, null, 2)}\n`, 'utf8');
+
+    const loaded = await registry.load(filePath);
+    expect(loaded.schemaVersion).toBe(2);
+    expect(JSON.parse(await fs.readFile(filePath, 'utf8')).schemaVersion).toBe(2);
+    const backups = (await fs.readdir(directory)).filter((name) => name.startsWith('legacy.fe-deploy.json.v1-') && name.endsWith('.bak'));
+    expect(backups).toHaveLength(1);
+    expect(JSON.parse(await fs.readFile(path.join(directory, backups[0]!), 'utf8')).schemaVersion).toBe(1);
+  });
+
+  it('reports an explicit warning when the removed source provider field is found', async () => {
+    const filePath = path.join(directory, 'legacy-provider.fe-deploy.json');
+    const legacyProvider = {
+      ...structuredClone(DEFAULT_CONFIG),
+      id: 'legacy-provider',
+      displayName: 'Legacy provider',
+      source: { ...structuredClone(DEFAULT_CONFIG.source), provider: 'codeup' },
+    };
+    await fs.writeFile(filePath, `${JSON.stringify(legacyProvider, null, 2)}\n`, 'utf8');
+
+    const [summary] = await registry.list();
+    expect(summary?.warnings).toContain('source.provider 已废弃并被忽略；所有来源统一使用本地 Git 仓库和 source.remote');
+    expect(await registry.load('legacy-provider')).not.toHaveProperty('source.provider');
+  });
+
+  it('rejects a future config without rewriting it', async () => {
+    const filePath = path.join(directory, 'future.fe-deploy.json');
+    const future = { ...structuredClone(DEFAULT_CONFIG), schemaVersion: 99, id: 'future', displayName: 'Future', futureField: { enabled: true } };
+    const content = `${JSON.stringify(future, null, 2)}\n`;
+    await fs.writeFile(filePath, content, 'utf8');
+
+    await expect(registry.load(filePath)).rejects.toMatchObject({ code: 'config-future-version' });
+    expect(await fs.readFile(filePath, 'utf8')).toBe(content);
+    expect((await fs.readdir(directory)).filter((name) => name.includes('future.fe-deploy.json.v1-'))).toHaveLength(0);
+  });
+
+  it('does not create a migration backup when the v1 payload is invalid', async () => {
+    const filePath = path.join(directory, 'invalid.fe-deploy.json');
+    const content = JSON.stringify({ schemaVersion: 1, id: '../invalid', displayName: 'Invalid' });
+    await fs.writeFile(filePath, content, 'utf8');
+    await expect(registry.load(filePath)).rejects.toThrow();
+    expect(await fs.readFile(filePath, 'utf8')).toBe(content);
+    expect((await fs.readdir(directory)).some((name) => name.startsWith('invalid.fe-deploy.json.v1-'))).toBe(false);
+  });
+
+  it('never downgrades a future object through save', async () => {
+    await expect(registry.save({ ...structuredClone(DEFAULT_CONFIG), schemaVersion: 99, id: 'future', displayName: 'Future' }))
+      .rejects.toMatchObject({ code: 'config-future-version' });
+  });
+
+  it('does not let a current-schema save overwrite an existing future-version file', async () => {
+    const filePath = path.join(directory, 'future.fe-deploy.json');
+    const future = { ...structuredClone(DEFAULT_CONFIG), schemaVersion: CURRENT_CONFIG_SCHEMA_VERSION + 1, id: 'future', displayName: 'Future' };
+    const content = `${JSON.stringify(future, null, 2)}\n`;
+    await fs.writeFile(filePath, content, 'utf8');
+
+    await expect(registry.save({ ...structuredClone(DEFAULT_CONFIG), id: 'future', displayName: 'Attempted overwrite' }))
+      .rejects.toMatchObject({ code: 'config-future-version' });
+    expect(await fs.readFile(filePath, 'utf8')).toBe(content);
   });
 });

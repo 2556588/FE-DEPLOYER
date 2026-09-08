@@ -4,14 +4,14 @@ import path from 'node:path';
 import { CommandRunner, formatCommand, quoteWindowsCmdArg, resolveExecutable } from '../src/main/services/command-runner';
 
 async function removeFixtureDirectory(directory: string): Promise<void> {
-  for (let attempt = 0; attempt < 12; attempt += 1) {
+  for (let attempt = 0; attempt < 30; attempt += 1) {
     try {
       await fs.rm(directory, { recursive: true, force: true });
       return;
     } catch (error) {
       const code = error && typeof error === 'object' && 'code' in error ? (error as { code?: string }).code : undefined;
       if (code !== 'EBUSY' && code !== 'EPERM') throw error;
-      await new Promise<void>((resolve) => setTimeout(resolve, 200));
+      await new Promise<void>((resolve) => setTimeout(resolve, 500));
     }
   }
   await fs.rm(directory, { recursive: true, force: true });

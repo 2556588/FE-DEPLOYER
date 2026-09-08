@@ -2,7 +2,7 @@ import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DEFAULT_CONFIG } from '../src/shared/config-schema';
-import { DeploymentOrchestrator } from '../src/main/services/deployment-orchestrator';
+import { DeploymentOrchestrator, matchesAllowedRef, nodeVersionMatchesRuntime, validateConfig } from '../src/main/services/deployment-orchestrator';
 import { RecoveryService } from '../src/main/services/recovery-service';
 import { RemoteDeployService, type RemoteDeploymentState } from '../src/main/services/remote-deploy-service';
 import type { BuildService } from '../src/main/services/build-service';
@@ -12,6 +12,28 @@ import type { SshConnection, SshService } from '../src/main/services/ssh-service
 import type { StoredDeployConfig } from '../src/shared/config-types';
 
 describe('DeploymentOrchestrator', () => {
+  it('enforces source option semantics before any deployment mutation', () => {
+    expect(matchesAllowedRef('release/2026', 'release/*')).toBe(true);
+    expect(matchesAllowedRef('feature/x', 'release/*')).toBe(false);
+    expect(nodeVersionMatchesRuntime('24.19', process.version)).toBe(true);
+    expect(nodeVersionMatchesRuntime('20.19.4', process.version)).toBe(false);
+    const config = {
+      ...structuredClone(DEFAULT_CONFIG),
+      project: { ...structuredClone(DEFAULT_CONFIG.project), directory: 'C:/projects/demo' },
+      server: { ...structuredClone(DEFAULT_CONFIG.server), host: 'host', username: 'deploy', remotePath: '/srv/app' },
+      source: { ...structuredClone(DEFAULT_CONFIG.source), defaultRef: 'release', allowedRefs: ['main'] },
+    };
+    expect(() => validateConfig(config)).toThrow('allowedRefs');
+    expect(() => validateConfig({
+      ...config,
+      source: { ...config.source, allowedRefs: ['release'] },
+    })).not.toThrow();
+    expect(() => validateConfig({
+      ...config,
+      source: { ...config.source, allowedRefs: ['release'], autoStash: true },
+    })).toThrow('autoStash');
+  });
+
   it('prepares the remote release while local restoration is still running', async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'fe-deployer-orchestrator-parallel-'));
     const projectDirectory = path.join(root, 'project');

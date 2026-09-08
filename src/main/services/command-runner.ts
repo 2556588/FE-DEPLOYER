@@ -105,8 +105,12 @@ export class CommandRunner {
       child.once('close', (code, signal) => {
         void (async () => {
           const terminationResult = await termination;
+          // Node normally supplies a signal when `code` is null. If neither
+          // value is available, the process boundary is still unknown and
+          // must never be interpreted as a successful exit.
+          const observedCode = code ?? 1;
           finish(() => resolve({
-            code: terminationReason && code === 0 ? 1 : (code ?? (signal ? 1 : 0)),
+            code: terminationReason && observedCode === 0 ? 1 : observedCode,
             signal: signal ?? undefined,
             stdout: stdout.toString(),
             stderr: stderr.toString(),

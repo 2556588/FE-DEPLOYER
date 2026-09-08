@@ -5,8 +5,18 @@ import {
   RemoteDeployService,
   RemoteDeploymentCancelledError,
   RemoteInplaceDeploymentError,
+  RemoteDeploymentUncertainError,
+  type RemoteDeploymentState,
 } from '../src/main/services/remote-deploy-service';
 import type { SshConnection } from '../src/main/services/ssh-service';
+
+describe('RemoteDeployService configuration', () => {
+  it('requires a valid URL whenever health checks are enabled', async () => {
+    const service = new RemoteDeployService();
+    await expect(service.healthCheck({ enabled: true, timeoutMs: 100, expectedStatus: 200 })).rejects.toMatchObject({ code: 'health-check-config' });
+    await expect(service.healthCheck({ enabled: true, url: 'file:///tmp/health', timeoutMs: 100, expectedStatus: 200 })).rejects.toMatchObject({ code: 'health-check-config' });
+  });
+});
 
 describe('RemoteDeployService cancellation', () => {
   it('cleans a prepared but not activated release without deleting active versions', async () => {
@@ -65,15 +75,16 @@ describe('RemoteDeployService cancellation', () => {
 
     const prepared = await service.prepare({ connection, server, deployment, artifact, releaseId: 'release' });
     expect(prepared.activated).toBeUndefined();
-    expect(commands).toHaveLength(2);
-    expect(commands[1]).toContain('tar -xzf');
-    expect(commands[0]).toContain('.fe-deployer-release-id');
-    expect(commands[1]).toContain('.fe-deployer-release-id');
-    expect(commands[1]).not.toContain('ln -s');
+    expect(commands).toHaveLength(3);
+    expect(commands[0]).toContain('.fe-deployer-release-sha256');
+    expect(commands[1]).toContain('tar -tzf');
+    expect(commands[2]).toContain('tar -xzf');
+    expect(commands[2]).toContain('.fe-deployer-release-sha256');
+    expect(commands[2]).not.toContain('ln -s');
 
     const activated = await service.activate(connection, prepared);
     expect(activated.activated).toBe(true);
-    expect(commands[2]).toContain('ln -s');
+    expect(commands[3]).toContain('ln -s');
   });
 
   it('reuses an existing versioned release without uploading the archive', async () => {
@@ -112,7 +123,7 @@ describe('RemoteDeployService cancellation', () => {
     });
 
     expect(uploaded).toBe(false);
-    expect(state.releasePath).toContain('fe-deployer-releases');
+    expect(state.releasePath).toContain('.site.fe-deployer/releases');
     expect(commands[0]).toContain('set -eu');
     expect(commands[0]).toContain('FE_DEPLOYER_RELEASE_EXISTS');
     expect(commands[commands.length - 1]).toContain('ln -s');
@@ -150,7 +161,7 @@ describe('RemoteDeployService cancellation', () => {
     });
 
     expect(state.versioned).toBe(false);
-    expect(state.stagePath).toContain('.site.fe-deployer-stage-release');
+    expect(state.stagePath).toContain('.site.fe-deployer/stages/release');
     expect(commands[commands.length - 1]).toContain('mv --');
     expect(commands[commands.length - 1]).not.toContain('ln -s');
   });
@@ -203,7 +214,97 @@ describe('RemoteDeployService cancellation', () => {
 
     await expect(pending).rejects.toBeInstanceOf(RemoteDeploymentCancelledError);
     expect(commands).toHaveLength(2);
-    expect(commands[1]).toContain('fe-deployer-incoming-site');
+    expect(commands[1]).toContain('.site.fe-deployer/incoming');
+  });
+
+  it('reports an uncertain outcome when activation loses the SSH connection', async () => {
+    let activation = false;
+    const connection: SshConnection = {
+      fingerprint: 'SHA256:test',
+      exec: async (command) => {
+        if (command.includes('target=') && command.includes('backup=')) {
+          activation = true;
+          throw new Error('socket closed');
+        }
+        return { code: 0, stdout: '', stderr: '' };
+      },
+      upload: async () => undefined,
+      writeFile: async () => undefined,
+      close: () => undefined,
+    };
+    const server = { ...structuredClone(DEFAULT_CONFIG.server), remotePath: '/srv/site' };
+    const deployment = structuredClone(DEFAULT_CONFIG.deployment);
+    const artifact: ArtifactInfo = {
+      archivePath: 'release.tar.gz',
+      archiveName: 'release.tar.gz',
+      sha256: 'checksum',
+      sizeBytes: 1,
+      outputDirectory: 'build',
+      releaseId: 'release',
+    };
+
+    await expect(new RemoteDeployService().deploy({ connection, server, deployment, artifact, releaseId: 'release' }))
+      .rejects.toBeInstanceOf(RemoteDeploymentUncertainError);
+    expect(activation).toBe(true);
+  });
+
+  it('reports an uncertain outcome when the rollback exit code is unknown', async () => {
+    const connection: SshConnection = {
+      fingerprint: 'SHA256:test',
+      exec: async () => ({ code: null, stdout: '', stderr: '' }),
+      upload: async () => undefined,
+      writeFile: async () => undefined,
+      close: () => undefined,
+    };
+    const state: RemoteDeploymentState = {
+      targetPath: '/srv/site',
+      backupPath: '/srv/.site.fe-deployer/backups/release',
+      packagePath: '/srv/.site.fe-deployer/incoming/release.tar.gz',
+      checksumPath: '/srv/.site.fe-deployer/incoming/release.tar.gz.sha256',
+      stagePath: '/srv/.site.fe-deployer/stages/release',
+      lockPath: '/srv/.site.fe-deployer/lock',
+      lockOwner: 'owner',
+      manifestPath: '/srv/.site.fe-deployer/manifests/release.json',
+      releaseId: 'release',
+      strategy: 'replace',
+      phase: 'activated',
+      targetMutationStarted: true,
+      activated: true,
+    };
+
+    await expect(new RemoteDeployService().rollback(connection, state))
+      .rejects.toBeInstanceOf(RemoteDeploymentUncertainError);
+  });
+
+  it('does not steal a remote target lock owned by another deployment', async () => {
+    let uploaded = false;
+    const commands: string[] = [];
+    const connection: SshConnection = {
+      fingerprint: 'SHA256:test',
+      exec: async (command) => {
+        commands.push(command);
+        return { code: 75, stdout: '', stderr: 'REMOTE_LOCK_HELD' };
+      },
+      upload: async () => { uploaded = true; },
+      writeFile: async () => undefined,
+      close: () => undefined,
+    };
+    const server = { ...structuredClone(DEFAULT_CONFIG.server), remotePath: '/srv/site' };
+    const deployment = structuredClone(DEFAULT_CONFIG.deployment);
+    const artifact: ArtifactInfo = {
+      archivePath: 'release.tar.gz',
+      archiveName: 'release.tar.gz',
+      sha256: 'checksum',
+      sizeBytes: 1,
+      outputDirectory: 'build',
+      releaseId: 'release',
+    };
+
+    await expect(new RemoteDeployService().deploy({ connection, server, deployment, artifact, releaseId: 'release' }))
+      .rejects.toMatchObject({ code: 'remote-lock-held' });
+    expect(uploaded).toBe(false);
+    expect(commands).toHaveLength(1);
+    expect(commands[0]).not.toContain('rm -rf --');
   });
 });
 
@@ -240,15 +341,19 @@ describe('RemoteDeployService inplace', () => {
 
     const state = await new RemoteDeployService().deploy({ connection, server, deployment, artifact, releaseId: 'release' });
 
-    expect(state.packageRootPath).toBe('/srv/site/.fe-deployer/packages');
-    expect(state.packagePath).toMatch(/^\/srv\/site\/\.fe-deployer\/packages\/fe-deployer-release-\d+\.tar\.gz$/u);
+    expect(state.packageRootPath).toBe('/srv/.site.fe-deployer/packages');
+    expect(state.packagePath).toMatch(/^\/srv\/\.site\.fe-deployer\/packages\/fe-deployer-release-\d+\.tar\.gz$/u);
     expect(uploads).toHaveLength(1);
     const uploadPath = uploads[0] || '';
-    expect(uploadPath).toMatch(/^\/srv\/site\/\.fe-deployer\/packages\/fe-deployer-release-\d+\.tar\.gz\.part$/u);
-    expect(writes).toEqual([{
+    expect(uploadPath).toMatch(/^\/srv\/\.site\.fe-deployer\/packages\/fe-deployer-release-\d+\.tar\.gz\.part$/u);
+    expect(writes[0]).toEqual({
       path: uploadPath.replace(/\.tar\.gz\.part$/u, '.tar.gz.sha256.part'),
       content: `checksum  ${uploadPath}\n`,
-    }]);
+    });
+    expect(writes[1]?.path).toContain('/manifests/');
+    expect(writes[1]?.content).toContain('"manifestVersion": 1');
+    expect(writes[1]?.content).not.toContain('projectDirectory');
+    expect(writes[1]?.content).not.toContain('privateKey');
     expect(commands).toHaveLength(3);
     expect(commands[0]).toContain('REMOTE_TARGET_IS_SYMLINK');
     expect(commands[1]).toContain('tar -tzf "$package_part"');
@@ -291,7 +396,7 @@ describe('RemoteDeployService inplace', () => {
 
     expect(commands).toHaveLength(commandsBeforeCleanup + 1);
     const retention = commands.at(-1) || '';
-    expect(retention).toContain("package_root='/srv/site/.fe-deployer/packages'");
+    expect(retention).toContain("package_root='/srv/.site.fe-deployer/packages'");
     expect(retention).toContain('fe-deployer-*.tar.gz');
     expect(retention).toContain('-gt 2');
     expect(retention).not.toContain("-name '*.tar.gz'");
@@ -334,7 +439,7 @@ describe('RemoteDeployService inplace', () => {
 
     let deploymentError: unknown;
     try {
-      await new RemoteDeployService().prepare({ connection, server, deployment, artifact, releaseId: 'release' });
+      await new RemoteDeployService().deploy({ connection, server, deployment, artifact, releaseId: 'release' });
     } catch (error) {
       deploymentError = error;
     }
@@ -342,11 +447,16 @@ describe('RemoteDeployService inplace', () => {
     expect(deploymentError).toBeInstanceOf(RemoteInplaceDeploymentError);
     const partial = deploymentError as RemoteInplaceDeploymentError;
     expect(partial.remoteState.targetMutationStarted).toBe(true);
-    expect(partial.remoteState.packagePath).toMatch(/^\/srv\/site\/\.fe-deployer\/packages\/fe-deployer-release-\d+\.tar\.gz$/u);
-    const cleanup = commands.at(-1) || '';
-    expect(cleanup).toContain('.part');
-    expect(cleanup).not.toContain(`'${partial.remoteState.packagePath}'`);
-    expect(cleanup).not.toContain(`'${partial.remoteState.checksumPath}'`);
+    expect(partial.remoteState.phase).toBe('partial');
+    expect(partial.remoteState.packagePath).toMatch(/^\/srv\/\.site\.fe-deployer\/packages\/fe-deployer-release-\d+\.tar\.gz$/u);
+    expect(JSON.parse(writes.at(-1)?.content || '{}')).toMatchObject({
+      phase: 'partial',
+      targetMutationStarted: true,
+      activated: false,
+    });
+    const extract = commands.at(-1) || '';
+    expect(extract).toContain('tar -xzf');
+    expect(extract).toContain(partial.remoteState.packagePath);
   });
 
   it('does not claim an in-place overlay can be rolled back automatically', async () => {
@@ -363,5 +473,82 @@ describe('RemoteDeployService inplace', () => {
       releaseId: 'release',
     })).rejects.toThrow('不支持自动回滚');
     expect(commands).toEqual([]);
+  });
+});
+
+describe('RemoteDeployService merge transaction', () => {
+  const artifact: ArtifactInfo = {
+    archivePath: 'release.tar.gz',
+    archiveName: 'release.tar.gz',
+    sha256: 'checksum',
+    sizeBytes: 1,
+    outputDirectory: 'build',
+    releaseId: 'release',
+  };
+
+  it('stages the live tree, keeps a sibling backup, and atomically renames the merge result', async () => {
+    const commands: string[] = [];
+    const connection: SshConnection = {
+      fingerprint: 'SHA256:test',
+      exec: async (command) => {
+        commands.push(command);
+        return { code: 0, stdout: '', stderr: '' };
+      },
+      upload: async () => undefined,
+      writeFile: async () => undefined,
+      close: () => undefined,
+    };
+    const server = { ...structuredClone(DEFAULT_CONFIG.server), remotePath: '/srv/site' };
+    const deployment = { ...structuredClone(DEFAULT_CONFIG.deployment), strategy: 'merge' as const, keepReleases: 0 };
+    const service = new RemoteDeployService();
+
+    const prepared = await service.prepare({ connection, server, deployment, artifact, releaseId: 'release' });
+    expect(prepared.controlRootPath).toBe('/srv/.site.fe-deployer');
+    expect(prepared.backupPath).toBe('/srv/.site.fe-deployer/backups/release');
+    expect(prepared.phase).toBe('prepared');
+    expect(commands.some((command) => command.includes('cp -a -- "$target"/. "$stage"/'))).toBe(true);
+    expect(commands.join('\n')).not.toContain('cp -a -- "$stage"/. "$target"/');
+
+    const activated = await service.activate(connection, prepared);
+    expect(activated.activated).toBe(true);
+    const activation = commands.at(-1) || '';
+    expect(activation).toContain('mv -- "$target" "$backup"');
+    expect(activation).toContain('mv -- "$stage" "$target"');
+    expect(activation).toContain('mv -- "$backup" "$target"');
+  });
+});
+
+describe('RemoteDeployService health checks', () => {
+  it('retries transient HTTP failures until the expected status arrives', async () => {
+    let attempts = 0;
+    vi.stubGlobal('fetch', vi.fn(async () => {
+      attempts += 1;
+      return { status: attempts < 3 ? 503 : 200 };
+    }));
+    try {
+      await expect(new RemoteDeployService().healthCheck({
+        enabled: true,
+        url: 'https://example.invalid/health',
+        timeoutMs: 1200,
+        expectedStatus: 200,
+      })).resolves.toBeUndefined();
+      expect(attempts).toBe(3);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('reports the final HTTP failure after the retry budget expires', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => ({ status: 503 })));
+    try {
+      await expect(new RemoteDeployService().healthCheck({
+        enabled: true,
+        url: 'https://example.invalid/health',
+        timeoutMs: 20,
+        expectedStatus: 200,
+      })).rejects.toThrow('HTTP 503');
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

@@ -206,6 +206,10 @@ export class BuildService {
   async restoreArtifact(preparation: ArtifactPreparation, onProgress?: (message: string) => void): Promise<void> {
     // Package-less static projects keep their existing artifact in place; it was never moved.
     if (preparation.hadOutput && !preparation.backupDirectory) return;
+    // A missing backup means the original output was already restored (or was
+    // never moved). Never move the current live output out of the way on a
+    // repeated compensation attempt.
+    if (preparation.backupDirectory && !(await exists(preparation.backupDirectory))) return;
     const generatedBackup = `${preparation.outputDirectory}.fe-deployer-generated-${Date.now()}`;
     if (await exists(preparation.outputDirectory)) {
       onProgress?.(`暂存新生成的产物目录：${preparation.outputDirectory}`);
@@ -459,6 +463,13 @@ export function createReleaseId(branch: string | undefined, commit: string | und
   // dirty repositories retain a timestamp to avoid reusing mutable output.
   const suffix = !commit || volatile ? `-${Date.now()}` : '';
   return `${branchPart}-${commitPart}${suffix}`;
+}
+
+/** Content-addressed identity used by remote release reuse and manifests. */
+export function createArtifactReleaseId(sha256: string): string {
+  const digest = sha256.trim().toLowerCase().replace(/[^a-f0-9]/gu, '');
+  if (!digest) throw new UserFacingError('artifact-identity', '发布包缺少有效的 SHA-256 摘要');
+  return `sha256-${digest.slice(0, 64)}`;
 }
 
 const DEPENDENCY_MARKER = '.fe-deployer-dependency.json';

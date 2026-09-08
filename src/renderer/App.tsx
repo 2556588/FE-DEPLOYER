@@ -8,6 +8,9 @@ import type {
   RecoverySession,
   RuntimeCredentials,
 } from '../shared/config-types';
+import { BranchPicker } from './components/BranchPicker';
+
+export { BranchPicker } from './components/BranchPicker';
 
 type Notice = { kind: 'success' | 'error' | 'warning' | 'info'; text: string };
 type NameDialogState = { mode: 'create' | 'duplicate'; value: string };
@@ -47,6 +50,7 @@ export function App(): JSX.Element {
   const [showPassword, setShowPassword] = useState(false);
   const [configMenuOpen, setConfigMenuOpen] = useState(false);
   const [isDirty, setIsDirty] = useState(false);
+  const loadRequestRef = useRef(0);
 
   const getStageForPhase = (phase: DeployProgress['phase']): number => {
     const buildPhases: DeployProgress['phase'][] = ['validating', 'recording-state', 'fetching', 'switching-branch', 'backing-up-artifact', 'installing', 'building', 'packaging', 'restoring-local'];
@@ -76,9 +80,11 @@ export function App(): JSX.Element {
     return result;
   }, []);
 
-  const loadConfig = useCallback(async (id: string): Promise<void> => {
+  const loadConfig = useCallback(async (id: string, clearDirty = false): Promise<void> => {
     if (!id) return;
+    const requestId = ++loadRequestRef.current;
     const loaded = await window.feDeployer.config.load(id);
+    if (requestId !== loadRequestRef.current) return;
     setConfig(loaded);
     setSelectedId(id);
     setCredentials({});
@@ -88,8 +94,13 @@ export function App(): JSX.Element {
     setInspection(emptyInspection);
     setLogs([]);
     setNotice(undefined);
+    if (clearDirty) setIsDirty(false);
     if (loaded.project.directory) {
-      void inspectProject(loaded.project.directory, setInspection, setNotice);
+      void inspectProject(loaded.project.directory, (next) => {
+        if (requestId === loadRequestRef.current) setInspection(next);
+      }, (next) => {
+        if (requestId === loadRequestRef.current) setNotice(next);
+      });
     }
   }, []);
 
@@ -107,7 +118,7 @@ export function App(): JSX.Element {
           }
         } else if (!disposed) {
           const first = result[0];
-          if (first) await loadConfig(first.id);
+          if (first) await loadConfig(first.id, true);
         }
         const recoveries = await window.feDeployer.recovery.list();
         if (!disposed) setRecoverySessions(recoveries);
@@ -197,19 +208,27 @@ export function App(): JSX.Element {
       setConfirmDialog({ mode: 'switch', nextId });
       return;
     }
-    setIsDirty(false);
-    void loadConfig(nextId);
+    void loadConfig(nextId, true).catch((error) => {
+      setNotice({ kind: 'error', text: getErrorMessage(error) });
+    });
   };
 
   const submitConfirmDialog = async (): Promise<void> => {
     const dialog = confirmDialog;
     if (!dialog || busy) return;
     setConfirmDialog(undefined);
-    setIsDirty(false);
     if (dialog.mode === 'discard') {
-      await loadConfig(selectedId);
+      try {
+        await loadConfig(selectedId, true);
+      } catch (error) {
+        setNotice({ kind: 'error', text: getErrorMessage(error) });
+      }
     } else if (dialog.mode === 'switch') {
-      await loadConfig(dialog.nextId);
+      try {
+        await loadConfig(dialog.nextId, true);
+      } catch (error) {
+        setNotice({ kind: 'error', text: getErrorMessage(error) });
+      }
     } else {
       await deleteConfig(dialog.configId, dialog.displayName);
     }
@@ -387,17 +406,22 @@ export function App(): JSX.Element {
   };
 
   const restoreRecovery = async (session: RecoverySession): Promise<void> => {
+    if (busy) return;
+    setBusy(true);
     try {
       const result = await window.feDeployer.recovery.restore(session.sessionId);
       setNotice({ kind: result.ok ? 'success' : 'error', text: result.message });
       setRecoverySessions(await window.feDeployer.recovery.list());
     } catch (error) {
       setNotice({ kind: 'error', text: getErrorMessage(error) });
+    } finally {
+      setBusy(false);
     }
   };
 
-  if (!config) return <div className="loading">正在读取发布配置…</div>;
+  if (!config) return <div className="loading">{notice ? <div className="notice error" role="alert">{notice.text}</div> : '正在读取发布配置…'}</div>;
   const inplaceDeployment = config.deployment.strategy === 'inplace';
+  const configWarnings = summaries.find((item) => item.id === selectedId)?.warnings ?? [];
 
   const auth = config.server.authentication;
   return (
@@ -411,7 +435,7 @@ export function App(): JSX.Element {
         <div className="top-actions">
           <label className="config-picker">
             <span>当前配置{isDirty && <span className="unsaved-dot" title="有未保存的修改" />}</span>
-            <select value={selectedId} onChange={(event) => {
+            <select value={selectedId} disabled={busy} onChange={(event) => {
               requestConfigSwitch(event.target.value);
             }}>
               {summaries.map((item) => <option key={item.id} value={item.id}>{item.displayName}</option>)}
@@ -434,11 +458,14 @@ export function App(): JSX.Element {
 
       {recoverySessions.length > 0 && <section className="recovery-banner">
         <div><strong>发现未完成的本地恢复任务</strong><span>上次发布可能在切换分支或构建期间中断，请先恢复本地状态。</span></div>
-        <div className="recovery-list">{recoverySessions.map((session) => <button key={session.sessionId} className="button warning" onClick={() => void restoreRecovery(session)}>恢复 {session.state.originalBranch || session.state.originalCommit.slice(0, 8)}</button>)}</div>
+        <div className="recovery-list">{recoverySessions.map((session) => <button key={session.sessionId} className="button warning" disabled={busy} onClick={() => void restoreRecovery(session)}>恢复 {session.state.originalBranch || session.state.originalCommit.slice(0, 8)}</button>)}</div>
       </section>}
+
+      {configWarnings.map((warning) => <div className="notice warning" role="status" key={warning}>{warning}</div>)}
 
       {notice && <div className={`notice ${notice.kind}`} role="status">{notice.text}</div>}
 
+      <fieldset disabled={busy} className="config-fields" style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}>
       <main className="content-grid">
         <section className="card project-card">
           <SectionTitle number="01" title="项目与构建" subtitle="任意本地前端项目；默认切换当前项目分支后再构建。" />
@@ -468,10 +495,7 @@ export function App(): JSX.Element {
 
         <section className="card source-card">
           <SectionTitle number="02" title="分支与 Codeup" subtitle="默认选择“当前项目分支”；选择目标分支时会安全切换并在完成后恢复。" />
-          <div className="two-columns">
-            <Field label="来源类型"><select value={config.source.provider} onChange={(event) => updateConfig((previous) => ({ ...previous, source: { ...previous.source, provider: event.target.value as PublicDeployConfig['source']['provider'] } }))}><option value="localGit">本地 Git 仓库</option><option value="codeup">Codeup 仓库（本地已克隆）</option></select></Field>
-            <Field label="远程名称"><input value={config.source.remote} placeholder="origin" onChange={(event) => updateConfig((previous) => ({ ...previous, source: { ...previous.source, remote: event.target.value } }))} /></Field>
-          </div>
+          <Field label="Git 远程名称" hint="Codeup、GitHub 等平台均通过本地 Git 仓库及其远程名称访问"><input value={config.source.remote} placeholder="origin" onChange={(event) => updateConfig((previous) => ({ ...previous, source: { ...previous.source, remote: event.target.value } }))} /></Field>
           <div className="two-columns">
             <Field label="打包引用类型"><select value={config.source.refType} onChange={(event) => updateConfig((previous) => ({ ...previous, source: { ...previous.source, refType: event.target.value as PublicDeployConfig['source']['refType'] } }))}><option value="branch">分支</option><option value="tag">标签</option><option value="commit">提交</option><option value="workspace">工作区当前状态</option></select></Field>
             <Field label="目标分支 / 标签 / 提交"><div className="input-with-button">{config.source.refType === 'workspace' ? <input value="当前工作区" disabled /> : config.source.refType === 'branch' ? <BranchPicker value={config.source.defaultRef} refs={branchRefs} currentBranch={inspection.currentBranch} onChange={(value) => updateConfig((previous) => ({ ...previous, source: { ...previous.source, defaultRef: value } }))} onRefresh={() => void refreshBranches()} /> : <input value={config.source.defaultRef} placeholder="请输入标签或提交号" onChange={(event) => updateConfig((previous) => ({ ...previous, source: { ...previous.source, defaultRef: event.target.value } }))} />} {config.source.refType !== 'branch' && config.source.refType !== 'workspace' && <button className="button secondary" onClick={() => void refreshBranches()}>读取分支</button>}</div></Field>
@@ -510,7 +534,7 @@ export function App(): JSX.Element {
           <Toggle label="保存凭据（使用系统安全存储加密）" checked={auth.savePassword} onChange={(checked) => updateConfig((previous) => ({ ...previous, server: { ...previous.server, authentication: { ...previous.server.authentication, savePassword: checked } } }))} />
           <Field label="远程发布目录" hint="必须是绝对路径，例如 /home/mes-sass/mes.bc"><input value={config.server.remotePath} placeholder="/home/mes-sass/mes.bc" onChange={(event) => updateConfig((previous) => ({ ...previous, server: { ...previous.server, remotePath: event.target.value } }))} /></Field>
           <Field label="服务器主机指纹" hint="首次测试连接后确认并保存，防止连接到伪装服务器"><div className="input-with-button"><input className="fingerprint-input" value={config.server.hostFingerprint || ''} placeholder="SHA256:..." onChange={(event) => updateConfig((previous) => ({ ...previous, server: { ...previous.server, hostFingerprint: event.target.value || undefined } }))} /><button className="button secondary" onClick={() => { if (config.server.hostFingerprint) { void navigator.clipboard.writeText(config.server.hostFingerprint); } else { void testSsh(); } }}>{config.server.hostFingerprint ? '复制' : '测试连接'}</button></div></Field>
-          {pendingFingerprint && <div className="fingerprint-confirm"><span>检测到指纹：{pendingFingerprint}</span><button className="button secondary" onClick={() => { updateConfig((previous) => ({ ...previous, server: { ...previous.server, hostFingerprint: pendingFingerprint } })); setTrustUnknownHost(false); setPendingFingerprint(''); }}>信任并保存此指纹</button></div>}
+          {pendingFingerprint && <div className="fingerprint-confirm"><span>检测到指纹：{pendingFingerprint}</span><button className="button secondary" disabled={busy} onClick={() => { updateConfig((previous) => ({ ...previous, server: { ...previous.server, hostFingerprint: pendingFingerprint } })); setTrustUnknownHost(false); setPendingFingerprint(''); setNotice({ kind: 'info', text: '指纹已加入当前临时配置，请点击“保存配置”后持久化。' }); }}>信任此指纹（待保存）</button></div>}
           <label className="checkbox-row"><input type="checkbox" checked={trustUnknownHost} onChange={(event) => setTrustUnknownHost(event.target.checked)} /><span>本次允许未保存的主机指纹（仅建议首次测试，确认后请保存指纹）</span></label>
         </section>
 
@@ -526,6 +550,7 @@ export function App(): JSX.Element {
           {isDirty && <div className="unsaved">● 当前有未保存的临时修改</div>}
         </section>
       </main>
+      </fieldset>
 
       <section className="bottom-grid">
         <div className="card progress-card"><div className="card-heading"><div><span className="eyebrow">LIVE</span><h2>执行进度</h2></div>{progress && <span className="phase-label">{phaseLabel(progress.phase)}{progress.percent !== undefined ? ` · ${progress.percent}%` : ''}</span>}</div><div className="progress-track"><div className="progress-value" style={{ width: `${progress?.percent || 0}%` }} /></div><div className="log-window">{logs.length ? logs.map((line, index) => <div key={`${index}-${line}`}>{line}</div>) : <span className="muted">任务日志会显示在这里</span>}</div></div>
@@ -593,72 +618,6 @@ export function App(): JSX.Element {
 
 function SectionTitle({ number, title, subtitle }: { number: string; title: string; subtitle: string }): JSX.Element {
   return <div className="section-title"><span className="section-number">{number}</span><div><h2>{title}</h2><p>{subtitle}</p></div></div>;
-}
-
-function BranchPicker({
-  value,
-  refs,
-  currentBranch,
-  onChange,
-  onRefresh,
-}: {
-  value: string;
-  refs: GitRef[];
-  currentBranch?: string;
-  onChange: (value: string) => void;
-  onRefresh: () => void;
-}): JSX.Element {
-  const [open, setOpen] = useState(false);
-  const [query, setQuery] = useState(value);
-  const pickerRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    if (!open) setQuery(value);
-  }, [value, open]);
-  useEffect(() => {
-    const closeOnOutsideClick = (event: MouseEvent): void => {
-      if (pickerRef.current && !pickerRef.current.contains(event.target as Node)) setOpen(false);
-    };
-    document.addEventListener('mousedown', closeOnOutsideClick);
-    return () => document.removeEventListener('mousedown', closeOnOutsideClick);
-  }, []);
-
-  const filteredRefs = refs.filter((item) => item.displayName.toLowerCase().includes(query.trim().toLowerCase()));
-  const selectRef = (nextValue: string): void => {
-    onChange(nextValue);
-    setQuery(nextValue);
-    setOpen(false);
-  };
-
-  return <div className="branch-picker" ref={pickerRef}>
-    <div className={`branch-input-shell ${open ? 'is-open' : ''}`}>
-      <input
-        value={open ? query : value}
-        placeholder={open ? '输入关键字筛选分支' : '留空 = 当前项目分支'}
-        aria-label="目标分支"
-        onFocus={() => { setQuery(''); setOpen(true); }}
-        onChange={(event) => { setQuery(event.target.value); onChange(event.target.value); setOpen(true); }}
-        onKeyDown={(event) => { if (event.key === 'Escape') setOpen(false); if (event.key === 'Enter' && filteredRefs[0]) selectRef(filteredRefs[0].displayName); }}
-      />
-      <button type="button" className="branch-toggle" aria-label={open ? '收起分支列表' : '展开分支列表'} aria-expanded={open} onMouseDown={(event) => event.preventDefault()} onClick={() => { if (open) setOpen(false); else { setQuery(''); setOpen(true); } }}>⌄</button>
-    </div>
-    {open && <div className="branch-menu" role="listbox" aria-label="分支列表">
-      <div className="branch-menu-head"><span>可用分支</span><button type="button" className="text-button" onClick={onRefresh}>刷新</button></div>
-      <button type="button" className={`branch-option current-choice ${value === '' ? 'selected' : ''}`} onClick={() => selectRef('')}>
-        <span className="branch-option-name">当前项目分支{currentBranch ? `（${currentBranch}）` : ''}</span><span className="branch-badge">默认</span>
-      </button>
-      <div className="branch-options-scroll">
-        {filteredRefs.length ? filteredRefs.map((item) => {
-          const isCurrent = item.type === 'localBranch' && item.displayName === currentBranch;
-          const isSelected = value === item.displayName;
-          return <button type="button" role="option" aria-selected={isSelected} className={`branch-option ${isSelected ? 'selected' : ''} ${isCurrent ? 'current-branch' : ''}`} key={`${item.type}-${item.name}`} onClick={() => selectRef(item.displayName)}>
-            <span className="branch-option-name"><span className="branch-kind">{item.type === 'remoteBranch' ? '远程' : '本地'}</span>{item.displayName}</span>{isCurrent && <span className="branch-badge current">当前</span>}
-          </button>;
-        }) : <div className="branch-empty">没有匹配的分支，可直接输入分支名。</div>}
-      </div>
-      <div className="branch-menu-foot">共 {refs.length} 个分支 · 列表可滚动</div>
-    </div>}
-  </div>;
 }
 
 function Field({ label, hint, children }: { label: string; hint?: string; children: React.ReactNode }): JSX.Element {

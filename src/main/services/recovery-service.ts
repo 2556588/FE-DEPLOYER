@@ -69,7 +69,13 @@ export class RecoveryService {
         if (session.status === 'completed' || session.status === 'recovered') {
           // Remove terminal journal files.
           await fs.unlink(path.join(this.directory, entry.name)).catch(() => undefined);
-          if (session.state.sessionDirectory) await removeTree(session.state.sessionDirectory).catch(() => undefined);
+          // Journal contents are persisted local input and may have been
+          // edited between runs. Only remove a session directory when it is
+          // one of the two roots this application can own; never trust an
+          // arbitrary recorded path during startup cleanup.
+          if (isManagedSessionDirectory(session, workDirectory)) {
+            await removeTree(path.resolve(session.state.sessionDirectory!)).catch(() => undefined);
+          }
         } else {
           journalIds.add(session.sessionId);
         }
@@ -100,4 +106,20 @@ export class RecoveryService {
     await fs.writeFile(tempPath, `${JSON.stringify(session, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
     await fs.rename(tempPath, session.filePath);
   }
+}
+
+function isManagedSessionDirectory(session: RecoverySession, workDirectory: string): boolean {
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/u.test(session.sessionId) || !session.state.sessionDirectory) return false;
+  const recorded = path.resolve(session.state.sessionDirectory);
+  const roots = [path.resolve(workDirectory)];
+  if (session.state.projectDirectory?.trim()) {
+    roots.push(path.join(path.dirname(path.resolve(session.state.projectDirectory)), '.fe-deployer-sessions'));
+  }
+  return roots.some((root) => samePath(path.join(root, session.sessionId), recorded));
+}
+
+function samePath(left: string, right: string): boolean {
+  return process.platform === 'win32'
+    ? left.toLowerCase() === right.toLowerCase()
+    : left === right;
 }

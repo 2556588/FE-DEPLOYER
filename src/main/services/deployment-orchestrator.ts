@@ -11,16 +11,19 @@ import type {
   RecoverySession,
   StoredDeployConfig,
 } from '../../shared/config-types';
-import { assertSafeRemotePath, resolveInside } from '../../shared/path-utils';
+import { assertSafeRelativePath, assertSafeRemotePath, resolveInside } from '../../shared/path-utils';
 import { errorMessage, UserFacingError } from '../../shared/errors';
 import { ArchiveService } from './archive-service';
-import { BuildService, createReleaseId, removeTree, type ArtifactPreparation } from './build-service';
+import { BuildService, createArtifactReleaseId, createReleaseId, removeTree, type ArtifactPreparation } from './build-service';
 import { GitService } from './git-service';
 import { RecoveryService } from './recovery-service';
+import { defaultResourceLockService, type ResourceLockService } from './resource-lock';
+import { DeploymentHistoryService } from './deployment-history';
 import {
   RemoteDeployService,
   RemoteDeploymentCancelledError,
   RemoteInplaceDeploymentError,
+  RemoteDeploymentUncertainError,
   type RemoteDeploymentState,
 } from './remote-deploy-service';
 import { SshService, type SshConnection } from './ssh-service';
@@ -33,6 +36,8 @@ export interface OrchestratorDependencies {
   remote?: RemoteDeployService;
   recovery: RecoveryService;
   workDirectory: string;
+  resourceLocks?: ResourceLockService;
+  history?: DeploymentHistoryService;
 }
 
 export interface DeployExecutionOptions {
@@ -48,6 +53,7 @@ export class DeploymentOrchestrator {
   private readonly archive: ArchiveService;
   private readonly ssh: SshService;
   private readonly remote: RemoteDeployService;
+  private readonly resourceLocks: ResourceLockService;
 
   constructor(private readonly dependencies: OrchestratorDependencies) {
     this.git = dependencies.git || new GitService();
@@ -55,9 +61,39 @@ export class DeploymentOrchestrator {
     this.archive = dependencies.archive || new ArchiveService();
     this.ssh = dependencies.ssh || new SshService();
     this.remote = dependencies.remote || new RemoteDeployService();
+    this.resourceLocks = dependencies.resourceLocks || defaultResourceLockService;
   }
 
   async execute(options: DeployExecutionOptions): Promise<DeploymentResult> {
+    const config = options.runtime.config;
+    const projectKey = `project:${path.resolve(config.project.directory)}`;
+    const remoteKey = `remote:${config.server.host.trim().toLowerCase()}:${config.server.port}:${config.server.remotePath}`;
+    const resourceLock = this.resourceLocks.acquire([projectKey, remoteKey]);
+    try {
+      const events: string[] = [];
+      let eventBytes = 0;
+      const result = await this.executeUnlocked({
+        ...options,
+        onProgress: (progress) => {
+          const event = `[${progress.phase}] ${progress.message}`.slice(-4096);
+          events.push(event);
+          eventBytes += Buffer.byteLength(event);
+          while (events.length > 300 || eventBytes > 256 * 1024) {
+            const removed = events.shift();
+            if (removed === undefined) break;
+            eventBytes -= Buffer.byteLength(removed);
+          }
+          options.onProgress?.(progress);
+        },
+      });
+      if (this.dependencies.history) await this.dependencies.history.record(result, new Date(), events).catch(() => undefined);
+      return result;
+    } finally {
+      resourceLock.release();
+    }
+  }
+
+  private async executeUnlocked(options: DeployExecutionOptions): Promise<DeploymentResult> {
     const config = options.runtime.config;
     const sessionId = randomUUID();
     const releaseId = createReleaseId(config.source.defaultRef || undefined, undefined);
@@ -96,6 +132,7 @@ export class DeploymentOrchestrator {
     let dependenciesRestored = false;
     let remoteDeployed = false;
     let remoteActivationStarted = false;
+    let remoteOutcomeUncertain = false;
     let remotePreparePromise: Promise<RemoteDeploymentState> | undefined;
     let resultStatus: DeploymentResult['status'] = 'failed';
     let failureMessage = '';
@@ -117,8 +154,12 @@ export class DeploymentOrchestrator {
           untrackedFiles: [],
           stagedFiles: [],
         };
-      if (config.source.checkoutMode === 'temporaryWorktree') {
-        throw new UserFacingError('unsupported-checkout-mode', '当前版本默认使用“切换当前项目分支”模式；临时 worktree 模式将在后续版本开放');
+      const usesCurrentWorkspace = config.source.refType === 'workspace' || !config.source.defaultRef.trim();
+      if (status.dirty && usesCurrentWorkspace && !config.source.includeUncommittedChanges) {
+        throw new UserFacingError('dirty-worktree', '当前配置禁止把未提交内容带入当前工作区发布，请提交变更或启用 includeUncommittedChanges');
+      }
+      if (status.dirty && config.source.defaultRef && config.source.dirtyWorkspacePolicy === 'allow' && !config.source.includeUncommittedChanges) {
+        throw new UserFacingError('dirty-worktree', '允许切换脏工作区时必须明确启用 includeUncommittedChanges');
       }
       if (status.dirty && config.source.dirtyWorkspacePolicy !== 'allow' && config.source.refType !== 'workspace' && config.source.defaultRef) {
         throw new UserFacingError('dirty-worktree', '当前项目有未提交变更，默认禁止切换分支；请先提交/清理后再发布');
@@ -147,6 +188,7 @@ export class DeploymentOrchestrator {
           fetchBeforeBuild: config.source.fetchBeforeBuild,
           updateStrategy: config.source.updateStrategy,
           dirtyWorkspacePolicy: config.source.dirtyWorkspacePolicy,
+          submodules: config.source.submodules,
           restoreOriginalBranch: config.source.restoreOriginalBranch,
           signal: options.signal,
         });
@@ -196,7 +238,10 @@ export class DeploymentOrchestrator {
       const builtGitStatus = gitAvailable ? await this.git.getStatus(projectDirectory, options.signal) : undefined;
       const commit = builtGitStatus?.currentCommit || undefined;
       const branch = builtGitStatus?.currentBranch;
-      const actualReleaseId = createReleaseId(
+      if (gitAvailable && builtGitStatus && !config.source.allowTemporaryChange && state) {
+        assertNoUnexpectedSourceChanges(status, builtGitStatus, config.project.artifactDirectory);
+      }
+      const archiveSourceId = createReleaseId(
         branch || config.source.defaultRef || undefined,
         commit,
         builtGitStatus?.dirty === true,
@@ -205,12 +250,12 @@ export class DeploymentOrchestrator {
       artifact = await this.archive.create({
         outputDirectory: validation.outputDirectory,
         archiveDirectory,
-        archiveName: `${actualReleaseId}.tar.gz`,
-        releaseId: actualReleaseId,
+        archiveName: `${archiveSourceId}.tar.gz`,
+        releaseId: archiveSourceId,
         branch,
         commit,
         metadata: {
-          releaseId: actualReleaseId,
+           releaseId: archiveSourceId,
           branch,
           commit,
           builtAt: new Date().toISOString(),
@@ -219,6 +264,8 @@ export class DeploymentOrchestrator {
         },
         signal: options.signal,
       });
+      const actualReleaseId = createArtifactReleaseId(artifact.sha256);
+      artifact = { ...artifact, releaseId: actualReleaseId };
 
       progress('connecting', '连接远程服务器并校验主机指纹', 70);
       connection = await this.ssh.connect(config.server, options.runtime.credentials || {}, {
@@ -233,6 +280,7 @@ export class DeploymentOrchestrator {
         artifact,
         releaseId: actualReleaseId,
         requiredFile: config.project.requiredFiles[0] || 'index.html',
+        requiredFiles: config.project.requiredFiles,
         onProgress: (transferred: number, total: number) => progress('uploading', `已上传 ${transferred}/${total} 字节`, 76 + Math.floor((transferred / Math.max(total, 1)) * 12)),
         onMessage: (message: string) => progress('deploying', message, 90),
         signal: options.signal,
@@ -254,8 +302,12 @@ export class DeploymentOrchestrator {
         && typeof (this.remote as Partial<RemoteDeployService>).activate === 'function';
       if (supportsPrepareActivate) {
         remotePreparePromise = this.remote.prepare(remoteOptions);
-        const [prepared] = await Promise.all([remotePreparePromise, restoreLocal()]);
-        remoteState = prepared;
+        const localRestorePromise = restoreLocal();
+        const [remotePrepared, localRestoredResult] = await Promise.allSettled([remotePreparePromise, localRestorePromise]);
+        if (remotePrepared.status === 'fulfilled') remoteState = remotePrepared.value;
+        if (localRestoredResult.status === 'rejected') throw localRestoredResult.reason;
+        if (remotePrepared.status === 'rejected') throw remotePrepared.reason;
+        const prepared = remotePrepared.value;
         throwIfCancelled(options.signal);
         remoteActivationStarted = true;
         remoteDeployed = true;
@@ -270,6 +322,7 @@ export class DeploymentOrchestrator {
       progress('health-checking', '执行发布后健康检查', 94);
       await this.remote.healthCheck(config.deployment.healthCheck, options.signal);
       throwIfCancelled(options.signal);
+      if (remoteState) remoteState = { ...remoteState, phase: 'verified' };
       try {
         await this.remote.cleanup(connection, remoteState);
       } catch (cleanupError) {
@@ -294,9 +347,10 @@ export class DeploymentOrchestrator {
         metrics: metrics(),
       };
     } catch (error) {
-      if (error instanceof RemoteDeploymentCancelledError || error instanceof RemoteInplaceDeploymentError) {
+      if (error instanceof RemoteDeploymentCancelledError || error instanceof RemoteInplaceDeploymentError || error instanceof RemoteDeploymentUncertainError) {
         remoteState = error.remoteState;
         remoteDeployed = remoteActivationStarted || Boolean(error.remoteState.activated) || Boolean(error.remoteState.targetMutationStarted);
+        remoteOutcomeUncertain = error instanceof RemoteDeploymentUncertainError;
       }
       const cancelled = options.signal?.aborted || (error instanceof UserFacingError && error.code === 'cancelled');
       failureMessage = cancelled ? '操作已取消' : errorMessage(error);
@@ -332,7 +386,7 @@ export class DeploymentOrchestrator {
           failureMessage += `；远程临时文件清理失败：${errorMessage(cleanupError)}`;
         }
       }
-      if (remoteDeployed && remoteState && connection) {
+      if (remoteDeployed && remoteState && connection && !remoteOutcomeUncertain) {
         if (remoteState.strategy === 'inplace') {
           failureMessage += '；原地解压策略不会替换整个发布目录，无法自动回滚已覆盖的文件，请确认目录状态后手工重新解压保留的发布包';
           resultStatus = 'partialSuccess';
@@ -343,21 +397,26 @@ export class DeploymentOrchestrator {
             resultStatus = 'rolledBack';
           } catch (rollbackError) {
             failureMessage += `；远程回滚失败：${errorMessage(rollbackError)}`;
-            resultStatus = 'partialSuccess';
+            if (rollbackError instanceof RemoteDeploymentUncertainError) {
+              remoteState = rollbackError.remoteState;
+              remoteOutcomeUncertain = true;
+            } else {
+              resultStatus = 'partialSuccess';
+            }
           }
         }
       }
       if (journal) {
         journal = await this.dependencies.recovery.update(journal, {
-          status: localRestored ? 'completed' : 'failed',
-          error: localRestored ? undefined : failureMessage,
-          state: state ? { ...state, phase: localRestored ? 'cancelled' : 'failed' } : journal.state,
+          status: localRestored && !remoteOutcomeUncertain ? 'completed' : 'failed',
+          error: localRestored && !remoteOutcomeUncertain ? undefined : failureMessage,
+          state: state ? { ...state, phase: remoteOutcomeUncertain ? 'remote-uncertain' : localRestored ? 'cancelled' : 'failed' } : journal.state,
         });
       }
       return {
         sessionId,
         releaseId,
-        status: cancelled && resultStatus !== 'partialSuccess' ? 'cancelled' : resultStatus,
+        status: remoteOutcomeUncertain ? 'uncertain' : cancelled && resultStatus !== 'partialSuccess' ? 'cancelled' : resultStatus,
         message: failureMessage,
         artifact,
         metrics: metrics(),
@@ -368,7 +427,7 @@ export class DeploymentOrchestrator {
         // Leave an active/failed journal for the recovery screen if automatic restoration did not complete.
         await this.dependencies.recovery.update(journal, { status: 'failed', error: failureMessage || '本地恢复未完成', state: { ...state, phase: 'needs-recovery' } }).catch(() => undefined);
       }
-      if (localRestored || !journal) {
+      if ((localRestored && !remoteOutcomeUncertain) || !journal) {
         await removeTree(sessionDirectory).catch(() => undefined);
       }
     }
@@ -390,15 +449,76 @@ export function resolveSessionRoot(projectDirectory: string, fallbackWorkDirecto
   return path.join(path.dirname(projectPath), '.fe-deployer-sessions');
 }
 
-function validateConfig(config: StoredDeployConfig): void {
+export function validateConfig(config: StoredDeployConfig): void {
   if (!config.project.directory.trim()) throw new UserFacingError('project-config', '请先选择项目目录');
   if (!config.project.artifactDirectory.trim()) throw new UserFacingError('artifact-config', '产物目录不能为空');
   resolveInside(config.project.directory, config.project.artifactDirectory, '产物目录');
+  if (!config.project.requiredFiles.length) throw new UserFacingError('artifact-config', '至少需要配置一个产物必需文件');
+  config.project.requiredFiles.forEach((file) => assertSafeRelativePath(file, '产物必需文件'));
   assertSafeRemotePath(config.server.remotePath);
   if (!config.server.host.trim() || !config.server.username.trim()) throw new UserFacingError('server-config', '请填写 SSH 主机和用户名');
   if ((config.source.refType === 'tag' || config.source.refType === 'commit') && !config.source.defaultRef.trim()) {
     throw new UserFacingError('branch-config', '请选择要打包的标签或提交');
   }
+  if (config.source.allowedRefs?.length && config.source.defaultRef.trim()
+    && !config.source.allowedRefs.some((pattern) => matchesAllowedRef(config.source.defaultRef, pattern))) {
+    throw new UserFacingError('ref-not-allowed', `目标引用不在 allowedRefs 白名单中：${config.source.defaultRef}`);
+  }
+  if (config.project.nodeVersion && !nodeVersionMatchesRuntime(config.project.nodeVersion, process.version)) {
+    throw new UserFacingError('node-version-mismatch', `配置要求 Node ${config.project.nodeVersion}，当前运行时为 ${process.version}；应用不会在发布过程中自动切换 Node 版本`);
+  }
+  if (config.source.includeUncommittedChanges && config.source.dirtyWorkspacePolicy === 'block' && config.source.refType !== 'workspace') {
+    throw new UserFacingError('dirty-policy-config', 'includeUncommittedChanges=true 时，dirtyWorkspacePolicy 不能为 block');
+  }
+  if (config.source.checkoutMode === 'temporaryWorktree') {
+    throw new UserFacingError('unsupported-checkout-mode', '当前版本默认使用“切换当前项目分支”模式；临时 worktree 模式将在后续版本开放');
+  }
+  if (config.source.checkoutMode === 'currentWorkspace'
+    && config.source.defaultRef.trim()) {
+    throw new UserFacingError('invalid-checkout-mode', 'currentWorkspace 不能与明确的目标分支、标签或提交一起使用');
+  }
+  if (config.source.autoStash) {
+    throw new UserFacingError('unsupported-auto-stash', 'autoStash 尚未开放；请先提交或手工暂存工作区变更后再发布');
+  }
+  if (config.deployment.healthCheck.enabled) {
+    if (!config.deployment.healthCheck.url?.trim()) throw new UserFacingError('health-check-config', '启用健康检查时必须填写 URL');
+    let healthUrl: URL;
+    try {
+      healthUrl = new URL(config.deployment.healthCheck.url);
+    } catch {
+      throw new UserFacingError('health-check-config', '健康检查 URL 无效');
+    }
+    if (healthUrl.protocol !== 'http:' && healthUrl.protocol !== 'https:') throw new UserFacingError('health-check-config', '健康检查 URL 只允许 HTTP 或 HTTPS');
+  }
+}
+
+export function matchesAllowedRef(value: string, pattern: string): boolean {
+  const escaped = pattern.trim().replace(/[.+^${}()|[\]\\]/gu, '\\$&').replace(/\*/gu, '.*');
+  return new RegExp(`^${escaped}$`, 'u').test(value.trim());
+}
+
+export function nodeVersionMatchesRuntime(expected: string, actual: string): boolean {
+  const normalizedExpected = expected.trim().replace(/^v/iu, '');
+  const normalizedActual = actual.trim().replace(/^v/iu, '');
+  if (!normalizedExpected) return true;
+  return normalizedExpected === normalizedActual
+    || (/^\d+$/u.test(normalizedExpected) && normalizedActual.startsWith(`${normalizedExpected}.`))
+    || (/^\d+\.\d+$/u.test(normalizedExpected) && normalizedActual.startsWith(`${normalizedExpected}.`));
+}
+
+function assertNoUnexpectedSourceChanges(before: import('../../shared/config-types').GitStatus, after: import('../../shared/config-types').GitStatus, artifactDirectory: string): void {
+  const baseline = new Set([...before.modifiedFiles, ...before.untrackedFiles, ...before.stagedFiles].map(normalizeGitPath));
+  const changed = [...after.modifiedFiles, ...after.untrackedFiles, ...after.stagedFiles]
+    .map(normalizeGitPath)
+    .filter((file) => !baseline.has(file))
+    .filter((file) => file !== normalizeGitPath(artifactDirectory) && !file.startsWith(`${normalizeGitPath(artifactDirectory)}/`) && !file.startsWith('node_modules/'));
+  if (changed.length) {
+    throw new UserFacingError('source-mutated', `构建命令修改了不允许的源文件：${changed.slice(0, 10).join(', ')}`);
+  }
+}
+
+function normalizeGitPath(value: string): string {
+  return value.replaceAll('\\', '/').replace(/^\.\//u, '').replace(/\/+$/u, '');
 }
 
 function throwIfCancelled(signal: AbortSignal | undefined): void {

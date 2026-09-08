@@ -8,6 +8,9 @@ import type {
   StoredDeployConfig,
 } from './config-types';
 
+export const CURRENT_CONFIG_SCHEMA_VERSION = 2;
+export const MIN_SUPPORTED_CONFIG_SCHEMA_VERSION = 1;
+
 const commandSchema = z.object({
   program: z.string().min(1),
   args: z.array(z.string()),
@@ -15,7 +18,6 @@ const commandSchema = z.object({
 }).passthrough();
 
 const sourceSchema = z.object({
-  provider: z.enum(['localGit', 'codeup']).default('localGit'),
   remote: z.string().default('origin'),
   refType: z.enum(['branch', 'tag', 'commit', 'workspace']).default('branch'),
   defaultRef: z.string().default(''),
@@ -34,7 +36,7 @@ const sourceSchema = z.object({
   includeUncommittedChanges: z.boolean().default(false),
   submodules: z.boolean().default(false),
   allowedRefs: z.array(z.string()).optional(),
-}).passthrough();
+}).strip();
 
 const projectSchema = z.object({
   directory: z.string().default(''),
@@ -91,15 +93,11 @@ const deploymentSchema = z.object({
     expectedStatus: 200,
   }),
   maxArtifactBytes: z.number().int().positive().default(1024 * 1024 * 1024),
-}).passthrough().transform((deployment) => (
-  deployment.strategy === 'inplace'
-    ? { ...deployment, keepReleases: Math.max(2, deployment.keepReleases) }
-    : deployment
-));
+}).passthrough();
 
 export const deployConfigSchema = z.object({
   $schema: z.string().optional(),
-  schemaVersion: z.number().int().positive().default(1),
+  schemaVersion: z.number().int().min(MIN_SUPPORTED_CONFIG_SCHEMA_VERSION).max(CURRENT_CONFIG_SCHEMA_VERSION).default(CURRENT_CONFIG_SCHEMA_VERSION),
   id: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/),
   displayName: z.string().min(1),
   description: z.string().optional(),
@@ -112,11 +110,10 @@ export const deployConfigSchema = z.object({
 
 export const DEFAULT_CONFIG: StoredDeployConfig = {
   $schema: './schemas/fe-deploy.schema.json',
-  schemaVersion: 1,
+  schemaVersion: CURRENT_CONFIG_SCHEMA_VERSION,
   id: 'new-project',
   displayName: '新建前端项目',
   source: {
-    provider: 'localGit',
     remote: 'origin',
     refType: 'branch',
     defaultRef: '',
@@ -165,7 +162,7 @@ export const DEFAULT_CONFIG: StoredDeployConfig = {
 export type ConfigInput = z.input<typeof deployConfigSchema>;
 
 export function parseDeployConfig(input: unknown): StoredDeployConfig {
-  return deployConfigSchema.parse(input) as StoredDeployConfig;
+  return normalizeConfig(deployConfigSchema.parse(input) as StoredDeployConfig);
 }
 
 export function safeParseDeployConfig(input: unknown): {
@@ -175,7 +172,7 @@ export function safeParseDeployConfig(input: unknown): {
 } {
   const result = deployConfigSchema.safeParse(input);
   if (result.success) {
-    return { success: true, data: result.data as StoredDeployConfig, errors: [] };
+    return { success: true, data: normalizeConfig(result.data as StoredDeployConfig), errors: [] };
   }
 
   return {
@@ -184,6 +181,13 @@ export function safeParseDeployConfig(input: unknown): {
       (issue) => `${issue.path.join('.') || 'config'}: ${issue.message}`,
     ),
   };
+}
+
+function normalizeConfig(config: StoredDeployConfig): StoredDeployConfig {
+  if (config.deployment.strategy === 'inplace') {
+    config.deployment.keepReleases = Math.max(2, config.deployment.keepReleases);
+  }
+  return config;
 }
 
 export function cloneConfig(config: StoredDeployConfig): StoredDeployConfig {

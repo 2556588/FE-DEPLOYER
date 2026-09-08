@@ -1,0 +1,111 @@
+import { z } from 'zod';
+import { UserFacingError } from '../../shared/errors';
+
+const idSchema = z.string().min(1).max(200).regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/u);
+const pathSchema = z.string().max(4096);
+const commandSchema = z.object({
+  program: z.string().min(1).max(256),
+  args: z.array(z.string().max(4096)).max(128),
+  env: z.record(z.string(), z.string().max(4096)).optional(),
+}).passthrough();
+const sourceSchema = z.object({
+  remote: z.string().max(256),
+  refType: z.enum(['branch', 'tag', 'commit', 'workspace']),
+  defaultRef: z.string().max(512),
+  checkoutMode: z.enum(['switchCurrent', 'temporaryWorktree', 'currentWorkspace']),
+  fetchBeforeBuild: z.boolean(),
+  updateStrategy: z.enum(['fastForwardOnly', 'none']),
+  dirtyWorkspacePolicy: z.enum(['block', 'allow']),
+  autoStash: z.boolean(),
+  restoreOriginalBranch: z.boolean(),
+  restoreDependencies: z.boolean(),
+  artifactPolicy: z.enum(['preserve', 'clean']),
+  dependencyInstallPolicy: z.enum(['always', 'ifMissing', 'ifLockChanged']),
+  allowTemporaryChange: z.boolean(),
+  includeUncommittedChanges: z.boolean(),
+  submodules: z.boolean(),
+  allowedRefs: z.array(z.string().max(512)).max(100).optional(),
+}).strip();
+const projectSchema = z.object({
+  directory: pathSchema,
+  packageManager: z.enum(['auto', 'npm', 'pnpm', 'yarn', 'bun']),
+  installDependencies: z.boolean(),
+  install: commandSchema,
+  build: commandSchema,
+  artifactDirectory: z.string().min(1).max(1024),
+  requiredFiles: z.array(z.string().min(1).max(1024)).min(1).max(100),
+  nodeVersion: z.string().max(64).optional(),
+}).passthrough();
+const publicAuthenticationSchema = z.object({
+  type: z.enum(['password', 'privateKey']),
+  savePassword: z.boolean(),
+  hasSavedCredential: z.boolean().default(false),
+});
+const serverSchema = z.object({
+  host: z.string().max(512),
+  port: z.number().int().min(1).max(65535),
+  username: z.string().max(256),
+  authentication: publicAuthenticationSchema,
+  remotePath: z.string().max(4096),
+  hostFingerprint: z.string().max(512).optional(),
+}).passthrough();
+const healthCheckSchema = z.object({
+  enabled: z.boolean(),
+  url: z.string().max(4096).optional(),
+  timeoutMs: z.number().int().positive().max(24 * 60 * 60 * 1000),
+  expectedStatus: z.number().int().min(100).max(599),
+}).passthrough();
+const deploymentSchema = z.object({
+  strategy: z.enum(['replace', 'atomic', 'merge', 'inplace']),
+  archiveFormat: z.literal('tar.gz'),
+  keepReleases: z.number().int().min(0).max(10000),
+  healthCheck: healthCheckSchema,
+  maxArtifactBytes: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
+}).passthrough();
+
+export const publicDeployConfigSchema = z.object({
+  $schema: z.string().max(4096).optional(),
+  schemaVersion: z.number().int().positive().max(2),
+  id: idSchema,
+  displayName: z.string().min(1).max(256),
+  description: z.string().max(4096).optional(),
+  source: sourceSchema,
+  project: projectSchema,
+  server: serverSchema,
+  deployment: deploymentSchema,
+  extensions: z.record(z.string(), z.unknown()).optional(),
+}).passthrough();
+
+export const runtimeCredentialsSchema = z.object({
+  password: z.string().max(1024 * 1024).optional(),
+  privateKey: z.string().max(1024 * 1024).optional(),
+  passphrase: z.string().max(1024 * 1024).optional(),
+}).strict();
+
+export const noArgsSchema = z.tuple([]);
+export const optionalDisplayNameArgsSchema = z.tuple([z.string().max(256).optional()]);
+export const idArgsSchema = z.tuple([idSchema]);
+export const duplicateArgsSchema = z.tuple([idSchema, z.string().max(256).optional()]);
+export const importArgsSchema = z.tuple([z.string().min(1).max(4096), idSchema.optional()]);
+export const saveArgsSchema = z.tuple([z.object({ config: publicDeployConfigSchema, credentials: runtimeCredentialsSchema.optional() })]);
+export const directoryArgsSchema = z.tuple([pathSchema]);
+export const remoteArgsSchema = z.tuple([pathSchema, z.string().max(256).optional()]);
+export const sshTestArgsSchema = z.tuple([
+  publicDeployConfigSchema,
+  runtimeCredentialsSchema.optional(),
+  z.boolean().optional(),
+]);
+export const deployStartArgsSchema = z.tuple([
+  z.object({
+    config: publicDeployConfigSchema,
+    credentials: runtimeCredentialsSchema.optional(),
+    trustUnknownHost: z.boolean().optional(),
+  }),
+]);
+export const defaultPathArgsSchema = z.tuple([pathSchema.optional()]);
+
+export function parseIpcArgs<T>(schema: z.ZodType<T>, args: unknown[]): T {
+  const result = schema.safeParse(args);
+  if (result.success) return result.data;
+  throw new UserFacingError('ipc-invalid-input', `IPC 输入无效：${result.error.issues.map((issue) => `${issue.path.join('.') || 'args'} ${issue.message}`).join('; ')}`);
+}

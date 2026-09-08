@@ -24,7 +24,10 @@ jobs:
       - run: npm ci
       - run: npm run lint:check
       - run: npm run typecheck
+      - run: npm run verify:config-schema
       - run: npm test
+      - run: npm run test:remote-shell
+      - run: git diff --check
       - run: npm run package:verify
 
   remote-shell-contract:
@@ -38,3 +41,4 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run test:remote-shell
+      - run: npm run verify:config-schema

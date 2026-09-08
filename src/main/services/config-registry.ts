@@ -3,10 +3,12 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import {
   cloneConfig,
+  CURRENT_CONFIG_SCHEMA_VERSION,
   DEFAULT_CONFIG,
   parseDeployConfig,
   safeParseDeployConfig,
 } from '../../shared/config-schema';
+import { UserFacingError } from '../../shared/errors';
 import type {
   ConfigSummary,
   PublicDeployConfig,
@@ -16,6 +18,8 @@ import type {
 export interface ConfigRegistryOptions {
   directory: string;
 }
+
+const LEGACY_PROVIDER_WARNING = 'source.provider 已废弃并被忽略；所有来源统一使用本地 Git 仓库和 source.remote';
 
 export class ConfigRegistry {
   private readonly directory: string;
@@ -39,24 +43,11 @@ export class ConfigRegistry {
     for (const entry of entries.filter((item) => item.isFile() && item.name.endsWith('.fe-deploy.json'))) {
       const filePath = path.join(this.directory, entry.name);
       try {
-        const raw = await fs.readFile(filePath, 'utf8');
-        const parsed = safeParseDeployConfig(JSON.parse(raw));
-        if (parsed.success && parsed.data) {
-          result.push(this.toSummary(parsed.data, filePath, true, []));
-        } else {
-          result.push({
-            id: path.basename(entry.name, '.fe-deploy.json'),
-            displayName: entry.name,
-            filePath,
-            projectDirectory: '',
-            defaultRef: '',
-            host: '',
-            remotePath: '',
-            valid: false,
-            validationErrors: parsed.errors,
-          });
-        }
+        const warnings = await this.readMigrationWarnings(filePath);
+        const config = await this.load(filePath);
+        result.push(this.toSummary(config, filePath, true, [], warnings));
       } catch (error) {
+        const parsed = await this.readValidation(filePath);
         result.push({
           id: path.basename(entry.name, '.fe-deploy.json'),
           displayName: entry.name,
@@ -66,7 +57,10 @@ export class ConfigRegistry {
           host: '',
           remotePath: '',
           valid: false,
-          validationErrors: [error instanceof Error ? error.message : String(error)],
+          validationErrors: parsed.length
+            ? parsed
+            : [error instanceof Error ? error.message : String(error)],
+          warnings: await this.readMigrationWarnings(filePath),
         });
       }
     }
@@ -76,13 +70,31 @@ export class ConfigRegistry {
   async load(idOrFilePath: string): Promise<StoredDeployConfig> {
     const filePath = this.resolveConfigPath(idOrFilePath);
     const raw = await fs.readFile(filePath, 'utf8');
-    return parseDeployConfig(JSON.parse(raw));
+    const input = parseJsonObject(raw, filePath);
+    const version = readSchemaVersion(input);
+    if (version > CURRENT_CONFIG_SCHEMA_VERSION) {
+      throw new UserFacingError(
+        'config-future-version',
+        `配置文件版本 ${version} 高于当前支持的版本 ${CURRENT_CONFIG_SCHEMA_VERSION}，已按只读方式拒绝加载；请升级 FE Deployer 后再试`,
+        { filePath, schemaVersion: version },
+      );
+    }
+    if (version < CURRENT_CONFIG_SCHEMA_VERSION) {
+      return this.migrateV1ToV2(filePath, input);
+    }
+    return parseDeployConfig(input);
   }
 
   async save(config: StoredDeployConfig): Promise<StoredDeployConfig> {
-    const validated = parseDeployConfig(config);
+    if (config.schemaVersion > CURRENT_CONFIG_SCHEMA_VERSION) {
+      throw new UserFacingError('config-future-version', `配置文件版本 ${config.schemaVersion} 高于当前支持的版本 ${CURRENT_CONFIG_SCHEMA_VERSION}，拒绝覆盖`, {
+        schemaVersion: config.schemaVersion,
+      });
+    }
+    const validated = parseDeployConfig({ ...config, schemaVersion: CURRENT_CONFIG_SCHEMA_VERSION });
     await this.ensureDirectory();
     const filePath = this.resolveConfigPath(validated.id);
+    await this.assertExistingVersionWritable(filePath);
     const temporaryPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
     const content = `${JSON.stringify(validated, null, 2)}\n`;
     await fs.writeFile(temporaryPath, content, { encoding: 'utf8', mode: 0o600 });
@@ -111,7 +123,15 @@ export class ConfigRegistry {
 
   async importFile(sourceFilePath: string, requestedId?: string): Promise<StoredDeployConfig> {
     const raw = await fs.readFile(sourceFilePath, 'utf8');
-    const config = parseDeployConfig(JSON.parse(raw));
+    const input = parseJsonObject(raw, sourceFilePath);
+    const version = readSchemaVersion(input);
+    if (version > CURRENT_CONFIG_SCHEMA_VERSION) {
+      throw new UserFacingError('config-future-version', `配置文件版本 ${version} 高于当前支持的版本 ${CURRENT_CONFIG_SCHEMA_VERSION}`, {
+        filePath: sourceFilePath,
+        schemaVersion: version,
+      });
+    }
+    const config = parseDeployConfig({ ...input, schemaVersion: CURRENT_CONFIG_SCHEMA_VERSION });
     if (requestedId) config.id = requestedId;
     else config.id = this.createUniqueId(config.id || config.displayName);
     return this.save(config);
@@ -150,7 +170,13 @@ export class ConfigRegistry {
     return `${base}-${randomUUID().slice(0, 8)}`;
   }
 
-  private toSummary(config: StoredDeployConfig, filePath: string, valid: boolean, validationErrors: string[]): ConfigSummary {
+  private toSummary(
+    config: StoredDeployConfig,
+    filePath: string,
+    valid: boolean,
+    validationErrors: string[],
+    warnings: string[],
+  ): ConfigSummary {
     return {
       id: config.id,
       displayName: config.displayName,
@@ -161,6 +187,96 @@ export class ConfigRegistry {
       remotePath: config.server.remotePath,
       valid,
       validationErrors,
+      warnings,
     };
   }
+
+  private async migrateV1ToV2(filePath: string, input: Record<string, unknown>): Promise<StoredDeployConfig> {
+    // Validate and normalize before touching the source file. Unknown fields
+    // are preserved by passthrough schemas except explicitly retired fields.
+    const migrated = parseDeployConfig({ ...input, schemaVersion: CURRENT_CONFIG_SCHEMA_VERSION });
+    const backupPath = `${filePath}.v1-${timestampForFileName()}-${randomUUID().slice(0, 8)}.bak`;
+    const temporaryPath = `${filePath}.${process.pid}.${Date.now()}.migration.tmp`;
+    try {
+      await fs.copyFile(filePath, backupPath, fs.constants.COPYFILE_EXCL);
+      await fs.writeFile(temporaryPath, `${JSON.stringify(migrated, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
+      await fs.rename(temporaryPath, filePath);
+      return cloneConfig(migrated);
+    } catch (error) {
+      await fs.rm(temporaryPath, { force: true }).catch(() => undefined);
+      throw error;
+    }
+  }
+
+  private async assertExistingVersionWritable(filePath: string): Promise<void> {
+    try {
+      const existing = parseJsonObject(await fs.readFile(filePath, 'utf8'), filePath);
+      const version = readSchemaVersion(existing);
+      if (version > CURRENT_CONFIG_SCHEMA_VERSION) {
+        throw new UserFacingError(
+          'config-future-version',
+          `配置文件版本 ${version} 高于当前支持的版本 ${CURRENT_CONFIG_SCHEMA_VERSION}，拒绝覆盖`,
+          { filePath, schemaVersion: version },
+        );
+      }
+    } catch (error) {
+      if (error instanceof UserFacingError && error.code === 'config-future-version') throw error;
+      if (error && typeof error === 'object' && 'code' in error && (error as { code?: string }).code === 'ENOENT') return;
+      // Invalid/legacy files can be intentionally replaced by an explicit
+      // save; only a version newer than this runtime is strictly read-only.
+    }
+  }
+
+  private async readValidation(filePath: string): Promise<string[]> {
+    try {
+      const input = parseJsonObject(await fs.readFile(filePath, 'utf8'), filePath);
+      const version = readSchemaVersion(input);
+      if (version > CURRENT_CONFIG_SCHEMA_VERSION) {
+        return [`config: 配置文件版本 ${version} 高于当前支持的版本 ${CURRENT_CONFIG_SCHEMA_VERSION}`];
+      }
+      const parsed = safeParseDeployConfig({ ...input, schemaVersion: Math.max(version, CURRENT_CONFIG_SCHEMA_VERSION) });
+      return parsed.success ? [] : parsed.errors;
+    } catch (error) {
+      return [error instanceof Error ? error.message : String(error)];
+    }
+  }
+
+  private async readMigrationWarnings(filePath: string): Promise<string[]> {
+    try {
+      const input = parseJsonObject(await fs.readFile(filePath, 'utf8'), filePath);
+      const source = input.source;
+      if (source && typeof source === 'object' && !Array.isArray(source) && Object.hasOwn(source, 'provider')) {
+        return [LEGACY_PROVIDER_WARNING];
+      }
+      return [];
+    } catch {
+      return [];
+    }
+  }
+}
+
+function parseJsonObject(raw: string, filePath: string): Record<string, unknown> {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw) as unknown;
+  } catch (error) {
+    throw new UserFacingError('config-json', `配置文件不是有效 JSON：${filePath}`, { cause: error instanceof Error ? error.message : String(error) });
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    throw new UserFacingError('config-json', `配置文件根节点必须是 JSON 对象：${filePath}`);
+  }
+  return parsed as Record<string, unknown>;
+}
+
+function readSchemaVersion(input: Record<string, unknown>): number {
+  const raw = input.schemaVersion;
+  if (raw === undefined) return 1;
+  if (typeof raw !== 'number' || !Number.isInteger(raw) || raw < 1) {
+    throw new UserFacingError('config-version', 'schemaVersion 必须是正整数');
+  }
+  return raw;
+}
+
+function timestampForFileName(): string {
+  return new Date().toISOString().replace(/[.:]/gu, '-');
 }

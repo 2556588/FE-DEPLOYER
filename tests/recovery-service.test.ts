@@ -8,7 +8,7 @@ describe('RecoveryService', () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'fe-deployer-recovery-'));
     const journalDirectory = path.join(root, 'journals');
     const fallbackWorkDirectory = path.join(root, 'app-sessions');
-    const projectSessionDirectory = path.join(root, 'project-sessions', 'session-1');
+    const projectSessionDirectory = path.join(root, '.fe-deployer-sessions', 'session-1');
     try {
       await fs.mkdir(projectSessionDirectory, { recursive: true });
       await fs.writeFile(path.join(projectSessionDirectory, 'archive.tar.gz'), 'temporary');
@@ -26,6 +26,33 @@ describe('RecoveryService', () => {
       await service.cleanupStale(fallbackWorkDirectory);
 
       expect(await fs.stat(projectSessionDirectory).catch(() => undefined)).toBeUndefined();
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('does not remove a terminal journal path outside managed session roots', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'fe-deployer-recovery-'));
+    const journalDirectory = path.join(root, 'journals');
+    const fallbackWorkDirectory = path.join(root, 'app-sessions');
+    const outsideDirectory = path.join(root, 'user-data');
+    try {
+      await fs.mkdir(outsideDirectory, { recursive: true });
+      await fs.writeFile(path.join(outsideDirectory, 'keep.txt'), 'keep');
+      const service = new RecoveryService(journalDirectory);
+      const session = await service.create('session-2', {
+        projectDirectory: path.join(root, 'project'),
+        sessionDirectory: outsideDirectory,
+        originalCommit: '',
+        originalDetached: false,
+        targetRef: '',
+        phase: 'recorded',
+      });
+      await service.markCompleted(session);
+
+      await service.cleanupStale(fallbackWorkDirectory);
+
+      expect(await fs.readFile(path.join(outsideDirectory, 'keep.txt'), 'utf8')).toBe('keep');
     } finally {
       await fs.rm(root, { recursive: true, force: true });
     }

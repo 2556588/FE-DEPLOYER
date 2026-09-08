@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import type { CommandResult } from '../src/main/services/command-runner';
 import { CommandRunner } from '../src/main/services/command-runner';
-import { BuildService, calculateDependencyFingerprint, createReleaseId, type DependencyRuntime } from '../src/main/services/build-service';
+import { BuildService, calculateDependencyFingerprint, createArtifactReleaseId, createReleaseId, type DependencyRuntime } from '../src/main/services/build-service';
 import type { CommandSpec, ProjectConfig } from '../src/shared/config-types';
 import type { GitService } from '../src/main/services/git-service';
 
@@ -23,6 +23,8 @@ describe('BuildService', () => {
     expect(createReleaseId('main', '0123456789abcdef')).toBe(stable);
     expect(createReleaseId('main', '0123456789abcdef', true)).not.toBe(stable);
     expect(createReleaseId('main', undefined)).toMatch(/^main-no-commit-\d+$/u);
+    expect(createArtifactReleaseId('ABCDEF0123456789'.repeat(4))).toBe(`sha256-${'abcdef0123456789'.repeat(4)}`);
+    expect(() => createArtifactReleaseId('not-a-digest')).not.toThrow();
   });
 
   it('rejects a build when the selected source commit changed', async () => {
@@ -48,6 +50,40 @@ describe('BuildService', () => {
       code: 'source-mismatch',
       details: { expectedCommit: 'expected-commit', actualCommit: 'actual-commit' },
     });
+  });
+
+  it('makes artifact restoration idempotent and preserves output when the backup is missing', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'fe-deployer-build-restore-idempotent-'));
+    const outputDirectory = path.join(root, 'build');
+    const backupDirectory = path.join(root, 'sessions', 'artifact-original');
+    try {
+      await fs.mkdir(outputDirectory, { recursive: true });
+      await fs.mkdir(path.dirname(backupDirectory), { recursive: true });
+      await fs.mkdir(backupDirectory, { recursive: true });
+      await fs.writeFile(path.join(outputDirectory, 'index.html'), 'generated');
+      await fs.writeFile(path.join(backupDirectory, 'index.html'), 'original');
+      const preparation = {
+        outputDirectory,
+        backupDirectory,
+        hadOutput: true,
+        nodeModulesDirectory: path.join(root, 'node_modules'),
+        hadNodeModules: false,
+        dependenciesReused: false,
+      };
+      const service = new BuildService();
+      await service.restoreArtifact(preparation);
+      expect(await fs.readFile(path.join(outputDirectory, 'index.html'), 'utf8')).toBe('original');
+      await service.restoreArtifact(preparation);
+      expect(await fs.readFile(path.join(outputDirectory, 'index.html'), 'utf8')).toBe('original');
+
+      await fs.rm(outputDirectory, { recursive: true, force: true });
+      await fs.mkdir(outputDirectory, { recursive: true });
+      await fs.writeFile(path.join(outputDirectory, 'index.html'), 'must-survive');
+      await service.restoreArtifact({ ...preparation, backupDirectory: path.join(root, 'missing-backup') });
+      expect(await fs.readFile(path.join(outputDirectory, 'index.html'), 'utf8')).toBe('must-survive');
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
   });
 
   it('accepts an unchanged selected source commit', async () => {

@@ -2,12 +2,15 @@ import { createHash } from 'node:crypto';
 import { Client, type ClientChannel, type ConnectConfig, type SFTPWrapper } from 'ssh2';
 import type { ServerConfig, RuntimeCredentials } from '../../shared/config-types';
 import { UserFacingError } from '../../shared/errors';
+import { assertSafeRemotePath } from '../../shared/path-utils';
 
 export interface SshExecResult {
-  code: number;
+  code: number | null;
   stdout: string;
   stderr: string;
 }
+
+const MAX_SSH_OUTPUT_BYTES = 262144;
 
 export interface SshConnection {
   readonly fingerprint: string;
@@ -34,12 +37,16 @@ export class SshService {
     let connection: SshConnection | undefined;
     try {
       connection = await this.connect(server, credentials, options);
-      const probe = await connection.exec('printf FE_DEPLOYER_OK; command -v tar; command -v sha256sum || command -v shasum', options.signal);
-      if (probe.code !== 0 || !probe.stdout.includes('FE_DEPLOYER_OK')) {
-        return { ok: false, fingerprint: connection.fingerprint, message: `远程服务器检查失败：${probe.stderr || probe.stdout}`, capabilities: [] };
+      const probe = await connection.exec(buildCapabilityProbeScript(server.remotePath), options.signal);
+      const missing = probe.stdout.split(/\r?\n/u).map((line) => line.trim()).filter((line) => line.startsWith('FE_DEPLOYER_MISSING '));
+      const capabilities = probe.stdout.split(/\r?\n/u).map((line) => line.trim()).filter((line) => line.startsWith('FE_DEPLOYER_CAP '));
+      if (missing.length > 0) {
+        return { ok: false, fingerprint: connection.fingerprint, message: `远程服务器缺少能力：${missing.join(', ')}`, capabilities };
       }
-      const capabilities = probe.stdout.split(/\r?\n/u).map((line) => line.trim()).filter((line) => line && line !== 'FE_DEPLOYER_OK');
-      return { ok: true, fingerprint: connection.fingerprint, message: 'SSH 连接及远端 tar/校验工具检查成功', capabilities };
+      if (probe.code !== 0 || !probe.stdout.includes('FE_DEPLOYER_OK')) {
+        return { ok: false, fingerprint: connection.fingerprint, message: `远程服务器检查失败：${probe.stderr || probe.stdout}`, capabilities };
+      }
+      return { ok: true, fingerprint: connection.fingerprint, message: 'SSH 连接及远端部署能力检查成功', capabilities };
     } catch (error) {
       const typed = error as UserFacingError;
       return {
@@ -130,7 +137,7 @@ export class SshService {
   }
 }
 
-class SshConnectionImpl implements SshConnection {
+export class SshConnectionImpl implements SshConnection {
   constructor(
     private readonly client: Client,
     private readonly sftp: SFTPWrapper,
@@ -144,6 +151,7 @@ class SshConnectionImpl implements SshConnection {
       let settled = false;
       let stdout = '';
       let stderr = '';
+      let exitCode: number | null | undefined;
       const finish = (callback: () => void): void => {
         if (settled) return;
         settled = true;
@@ -180,12 +188,18 @@ class SshConnectionImpl implements SshConnection {
             abort();
             return;
           }
-          channel.on('data', (data: Buffer) => { stdout += data.toString(); });
-          channel.stderr.on('data', (data: Buffer) => { stderr += data.toString(); });
+          channel.on('data', (data: Buffer) => { stdout = retainNewestText(stdout, data); });
+          channel.stderr.on('data', (data: Buffer) => { stderr = retainNewestText(stderr, data); });
+          // ssh2 reports the remote process status through the `exit` event;
+          // the later `close` event carries no status argument. Preserve null
+          // for an exit-signal/unknown boundary so callers can classify the
+          // outcome as failed or uncertain instead of silently treating it as
+          // success.
+          channel.once('exit', (code: number | null) => { exitCode = code; });
           channel.once('error', (channelError: Error) => finish(() => reject(channelError)));
-          channel.once('close', (code: number | null) => finish(() => {
+          channel.once('close', () => finish(() => {
             if (signal?.aborted) reject(cancelledError());
-            else resolve({ code: code ?? 0, stdout, stderr });
+            else resolve({ code: exitCode ?? null, stdout, stderr });
           }));
         });
       } catch (error) {
@@ -212,7 +226,7 @@ class SshConnectionImpl implements SshConnection {
       signal?.addEventListener('abort', abort, { once: true });
       try {
         this.sftp.fastPut(localPath, remotePath, {
-          step: (transferred, chunk, total) => onProgress?.(transferred + chunk, total),
+          step: (transferred, _chunk, total) => onProgress?.(transferred, total),
         }, (error) => error ? finish(() => reject(error)) : finish(resolve));
       } catch (error) {
         finish(() => reject(error));
@@ -286,6 +300,72 @@ function destroySftp(sftp: SFTPWrapper, fallback?: () => void): void {
   const cancellable = sftp as SFTPWrapper & { destroy?: () => void };
   if (typeof cancellable.destroy === 'function') cancellable.destroy();
   else fallback?.();
+}
+
+export function buildCapabilityProbeScript(remotePath: string): string {
+  const target = assertSafeRemotePath(remotePath);
+  const parent = pathPosixDirname(target);
+  const baseName = target.slice(parent.length + 1);
+  const controlRoot = `${parent}/.${baseName}.fe-deployer`;
+  return `set -eu
+missing=0
+check_tool() {
+  name=$1
+  if path=$(command -v "$name" 2>/dev/null); then
+    printf 'FE_DEPLOYER_CAP %s %s\\n' "$name" "$path"
+  else
+    printf 'FE_DEPLOYER_MISSING %s\\n' "$name"
+    missing=1
+  fi
+}
+check_tool tar
+check_tool sh
+if command -v sha256sum >/dev/null 2>&1; then
+  printf 'FE_DEPLOYER_CAP checksum %s\\n' "$(command -v sha256sum)"
+elif command -v shasum >/dev/null 2>&1; then
+  printf 'FE_DEPLOYER_CAP checksum %s\\n' "$(command -v shasum)"
+else
+  printf 'FE_DEPLOYER_MISSING checksum\\n'
+  missing=1
+fi
+for tool in mkdir mv rm test; do check_tool "$tool"; done
+if [ -L ${shellQuoteForSsh(target)} ]; then
+  printf 'FE_DEPLOYER_MISSING target-not-symlink\\n'
+  missing=1
+elif [ ! -d ${shellQuoteForSsh(target)} ] && [ ! -w ${shellQuoteForSsh(parent)} ]; then
+  printf 'FE_DEPLOYER_MISSING target-parent-writable\\n'
+  missing=1
+fi
+if [ ! -d ${shellQuoteForSsh(parent)} ] || [ ! -w ${shellQuoteForSsh(parent)} ]; then
+  printf 'FE_DEPLOYER_MISSING target-parent-writable\\n'
+  missing=1
+fi
+if [ -L ${shellQuoteForSsh(controlRoot)} ]; then
+  printf 'FE_DEPLOYER_MISSING control-root-not-symlink\\n'
+  missing=1
+elif [ -e ${shellQuoteForSsh(controlRoot)} ] && [ ! -w ${shellQuoteForSsh(controlRoot)} ]; then
+  printf 'FE_DEPLOYER_MISSING control-root-writable\\n'
+  missing=1
+fi
+  if [ "$missing" -ne 0 ]; then exit 127; fi
+printf 'FE_DEPLOYER_CAP filesystem-ops %s\\n' ${shellQuoteForSsh(parent)}
+printf 'FE_DEPLOYER_OK\\n'`;
+}
+
+function pathPosixDirname(value: string): string {
+  const index = value.lastIndexOf('/');
+  return index <= 0 ? '/' : value.slice(0, index);
+}
+
+function shellQuoteForSsh(value: string): string {
+  return `'${value.replaceAll("'", "'\\''")}'`;
+}
+
+function retainNewestText(existing: string, data: Buffer | string): string {
+  const combined = Buffer.concat([Buffer.from(existing), Buffer.isBuffer(data) ? data : Buffer.from(data)]);
+  return combined.length > MAX_SSH_OUTPUT_BYTES
+    ? combined.subarray(combined.length - MAX_SSH_OUTPUT_BYTES).toString()
+    : combined.toString();
 }
 
 function throwIfCancelled(signal: AbortSignal | undefined): void {

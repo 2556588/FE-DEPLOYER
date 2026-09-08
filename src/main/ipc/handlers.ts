@@ -1,23 +1,42 @@
-import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { BrowserWindow, dialog, ipcMain } from 'electron';
+import type { IpcMainInvokeEvent } from 'electron';
 import type {
   PublicDeployConfig,
   RuntimeCredentials,
   ServerAuthentication,
   StoredDeployConfig,
+  GitSessionState,
 } from '../../shared/config-types';
 import type { DeployRequest, SaveConfigRequest } from '../../shared/ipc-types';
 import { parseDeployConfig } from '../../shared/config-schema';
 import { errorMessage, UserFacingError } from '../../shared/errors';
 import { ConfigRegistry } from '../services/config-registry';
-import { crossDeviceRename, removeTree } from '../services/build-service';
+import { removeTree } from '../services/build-service';
 import { DeploymentOrchestrator } from '../services/deployment-orchestrator';
 import { GitService } from '../services/git-service';
 import { ProjectInspector } from '../services/project-inspector';
 import { RecoveryService } from '../services/recovery-service';
+import { restoreDirectoryFromBackup } from '../services/recovery-paths';
 import { ElectronSecretStorage, type SecretStorageAdapter } from '../services/secret-storage';
 import { SshService } from '../services/ssh-service';
+import { DeploymentHistoryService } from '../services/deployment-history';
+import { defaultResourceLockService, type ResourceLockService } from '../services/resource-lock';
+import { isAllowedRendererNavigation } from '../navigation-policy';
+import {
+  defaultPathArgsSchema,
+  deployStartArgsSchema,
+  directoryArgsSchema,
+  duplicateArgsSchema,
+  idArgsSchema,
+  importArgsSchema,
+  noArgsSchema,
+  optionalDisplayNameArgsSchema,
+  parseIpcArgs,
+  remoteArgsSchema,
+  saveArgsSchema,
+  sshTestArgsSchema,
+} from './schemas';
 
 export interface IpcDependencies {
   registry: ConfigRegistry;
@@ -28,25 +47,35 @@ export interface IpcDependencies {
   orchestrator: DeploymentOrchestrator;
   secretStorage?: SecretStorageAdapter;
   workDirectory?: string;
+  history?: DeploymentHistoryService;
+  resourceLocks?: ResourceLockService;
+  rendererEntry: string;
 }
 
 export function registerIpcHandlers(dependencies: IpcDependencies): void {
   const secretStorage = dependencies.secretStorage || new ElectronSecretStorage();
   let activeController: AbortController | undefined;
+  const handle = (
+    channel: string,
+    schema: Parameters<typeof parseIpcArgs>[0],
+    handler: (args: unknown[]) => unknown,
+  ): void => guardedHandle(channel, schema, handler, dependencies.rendererEntry);
 
-  ipcMain.handle('config:list', () => dependencies.registry.list());
-  ipcMain.handle('config:load', async (_event, id: string) => dependencies.registry.toPublic(await dependencies.registry.load(id)));
-  ipcMain.handle('config:create', async (_event, displayName?: string) => dependencies.registry.toPublic(await dependencies.registry.create(displayName)));
-  ipcMain.handle('config:duplicate', async (_event, id: string, displayName?: string) => dependencies.registry.toPublic(await dependencies.registry.duplicate(id, displayName)));
-  ipcMain.handle('config:delete', async (_event, id: string) => dependencies.registry.delete(id));
-  ipcMain.handle('config:import', async (_event, filePath: string, requestedId?: string) => dependencies.registry.toPublic(await dependencies.registry.importFile(filePath, requestedId)));
-  ipcMain.handle('config:save', async (_event, request: SaveConfigRequest) => {
+  handle('config:list', noArgsSchema, () => dependencies.registry.list());
+  handle('config:load', idArgsSchema, async (args) => dependencies.registry.toPublic(await dependencies.registry.load(args[0] as string)));
+  handle('config:create', optionalDisplayNameArgsSchema, async (args) => dependencies.registry.toPublic(await dependencies.registry.create(args[0] as string | undefined)));
+  handle('config:duplicate', duplicateArgsSchema, async (args) => dependencies.registry.toPublic(await dependencies.registry.duplicate(args[0] as string, args[1] as string | undefined)));
+  handle('config:delete', idArgsSchema, async (args) => dependencies.registry.delete(args[0] as string));
+  handle('config:import', importArgsSchema, async (args) => dependencies.registry.toPublic(await dependencies.registry.importFile(args[0] as string, args[1] as string | undefined)));
+  handle('config:save', saveArgsSchema, async (args) => {
+    const request = args[0] as SaveConfigRequest;
     const existing = await loadExisting(dependencies.registry, request.config.id);
     const stored = await editableToStored(request.config, existing, request.credentials, secretStorage);
     return dependencies.registry.toPublic(await dependencies.registry.save(stored));
   });
 
-  ipcMain.handle('dialog:choose-directory', async (_event, defaultPath?: string) => {
+  handle('dialog:choose-directory', defaultPathArgsSchema, async (args) => {
+    const defaultPath = args[0] as string | undefined;
     const result = await dialog.showOpenDialog({
       title: '选择前端项目目录',
       defaultPath: defaultPath || undefined,
@@ -54,7 +83,7 @@ export function registerIpcHandlers(dependencies: IpcDependencies): void {
     });
     return result.canceled ? undefined : result.filePaths[0];
   });
-  ipcMain.handle('dialog:choose-file', async () => {
+  handle('dialog:choose-file', noArgsSchema, async () => {
     const result = await dialog.showOpenDialog({
       title: '选择配置文件',
       properties: ['openFile'],
@@ -63,18 +92,22 @@ export function registerIpcHandlers(dependencies: IpcDependencies): void {
     return result.canceled ? undefined : result.filePaths[0];
   });
 
-  ipcMain.handle('project:inspect', (_event, directory: string) => dependencies.inspector.inspect(directory));
-  ipcMain.handle('git:status', (_event, directory: string) => dependencies.git.getStatus(directory));
-  ipcMain.handle('git:refs', (_event, directory: string, remote?: string) => dependencies.git.listRefs(directory, remote));
+  handle('project:inspect', directoryArgsSchema, (args) => dependencies.inspector.inspect(args[0] as string));
+  handle('git:status', directoryArgsSchema, (args) => dependencies.git.getStatus(args[0] as string));
+  handle('git:refs', remoteArgsSchema, (args) => dependencies.git.listRefs(args[0] as string, args[1] as string | undefined));
 
-  ipcMain.handle('ssh:test', async (_event, config: PublicDeployConfig, credentials?: RuntimeCredentials, trustUnknownHost?: boolean) => {
+  handle('ssh:test', sshTestArgsSchema, async (args) => {
+    const config = args[0] as PublicDeployConfig;
+    const credentials = args[1] as RuntimeCredentials | undefined;
+    const trustUnknownHost = args[2] as boolean | undefined;
     const existing = await loadExisting(dependencies.registry, config.id);
     const stored = await editableToStored(config, existing, credentials, secretStorage, false);
     const resolvedCredentials = await resolveCredentials(stored, credentials, secretStorage);
     return dependencies.ssh.testConnection(stored.server, resolvedCredentials, { trustUnknownHost });
   });
 
-  ipcMain.handle('deploy:start', async (_event, request: DeployRequest) => {
+  handle('deploy:start', deployStartArgsSchema, async (args) => {
+    const request = args[0] as DeployRequest;
     if (activeController) throw new UserFacingError('deploy-active', '已有发布任务正在执行');
     const controller = new AbortController();
     activeController = controller;
@@ -94,12 +127,36 @@ export function registerIpcHandlers(dependencies: IpcDependencies): void {
       if (activeController === controller) activeController = undefined;
     }
   });
-  ipcMain.handle('deploy:cancel', () => {
+  handle('deploy:cancel', noArgsSchema, () => {
     activeController?.abort();
   });
 
-  ipcMain.handle('recovery:list', () => dependencies.recovery.listActive());
-  ipcMain.handle('recovery:restore', async (_event, sessionId: string) => recoverSession(sessionId, dependencies));
+  handle('recovery:list', noArgsSchema, () => dependencies.recovery.listActive());
+  handle('recovery:restore', idArgsSchema, async (args) => recoverSession(args[0] as string, dependencies));
+  handle('history:list', noArgsSchema, () => dependencies.history?.list() || Promise.resolve([]));
+}
+
+function guardedHandle(
+  channel: string,
+  schema: Parameters<typeof parseIpcArgs>[0],
+  handler: (args: unknown[]) => unknown,
+  rendererEntry: string,
+): void {
+  ipcMain.handle(channel, async (event, ...rawArgs: unknown[]) => {
+    assertTrustedIpcSender(event, rendererEntry);
+    const args = parseIpcArgs(schema, rawArgs) as unknown[];
+    return handler(args);
+  });
+}
+
+export function assertTrustedIpcSender(event: IpcMainInvokeEvent, rendererEntry: string): void {
+  const senderId = event.sender.id;
+  const isKnownWindow = BrowserWindow.getAllWindows().some((window) => window.webContents.id === senderId);
+  if (!isKnownWindow) throw new UserFacingError('ipc-untrusted-sender', '拒绝来自未知窗口的 IPC 请求');
+  const frameUrl = event.senderFrame?.url || event.sender.getURL();
+  if (!isAllowedRendererNavigation(frameUrl, rendererEntry)) {
+    throw new UserFacingError('ipc-untrusted-sender', '拒绝来自非应用页面的 IPC 请求');
+  }
 }
 
 async function editableToStored(
@@ -145,7 +202,11 @@ async function resolveCredentials(config: StoredDeployConfig, runtime: RuntimeCr
 async function loadExisting(registry: ConfigRegistry, id: string): Promise<StoredDeployConfig | undefined> {
   try {
     return await registry.load(id);
-  } catch {
+  } catch (error) {
+    // A future-version file is deliberately read-only. Do not let a crafted
+    // v2 IPC payload overwrite it simply because the current runtime cannot
+    // parse the newer schema.
+    if (error instanceof UserFacingError && error.code === 'config-future-version') throw error;
     return undefined;
   }
 }
@@ -153,37 +214,111 @@ async function loadExisting(registry: ConfigRegistry, id: string): Promise<Store
 async function recoverSession(sessionId: string, dependencies: IpcDependencies): Promise<{ ok: boolean; message: string }> {
   const session = (await dependencies.recovery.listActive()).find((item) => item.sessionId === sessionId);
   if (!session) return { ok: false, message: '找不到需要恢复的会话' };
+  const state = session.state;
+  let recoveryPaths: RecoveryPaths;
   try {
-    const { state } = session;
-    if (state.artifactDirectory && state.artifactBackupDirectory) {
-      const generated = `${state.artifactDirectory}.fe-deployer-recovery-${Date.now()}`;
-      if (await exists(state.artifactDirectory)) await crossDeviceRename(state.artifactDirectory, generated);
-      if (await exists(state.artifactBackupDirectory)) await crossDeviceRename(state.artifactBackupDirectory, state.artifactDirectory);
-      if (await exists(generated)) await removeTree(generated);
-    }
-    if (state.dependenciesBackupDirectory) {
-      const projectNodeModules = path.join(state.projectDirectory, 'node_modules');
-      const generated = `${projectNodeModules}.fe-deployer-recovery-${Date.now()}`;
-      if (await exists(projectNodeModules)) await crossDeviceRename(projectNodeModules, generated);
-      if (await exists(state.dependenciesBackupDirectory)) await crossDeviceRename(state.dependenciesBackupDirectory, projectNodeModules);
-      if (await exists(generated)) await removeTree(generated);
-    }
-    if (await dependencies.git.isRepository(state.projectDirectory)) await dependencies.git.restore(state);
-    await dependencies.recovery.markRecovered(session);
-    // Clean up the session directory after successful recovery.
-    const sessionDirectory = state.sessionDirectory || (dependencies.workDirectory
-      ? path.join(dependencies.workDirectory, session.sessionId)
-      : undefined);
-    if (sessionDirectory) await removeTree(sessionDirectory).catch(() => undefined);
-    if (state.artifactBackupDirectory) await removeTree(path.dirname(state.artifactBackupDirectory));
-    return { ok: true, message: '本地项目和产物已恢复' };
+    recoveryPaths = validateRecoveryPaths(sessionId, state, dependencies.workDirectory);
   } catch (error) {
     const message = errorMessage(error);
     await dependencies.recovery.update(session, { status: 'failed', error: message });
     return { ok: false, message };
   }
+  const resourceLock = (dependencies.resourceLocks || defaultResourceLockService).acquire([
+    `project:${recoveryPaths.projectDirectory}`,
+  ]);
+  try {
+    if (state.artifactDirectory && state.artifactBackupDirectory) {
+      const restored = await restoreDirectoryFromBackup(recoveryPaths.artifactDirectory!, recoveryPaths.artifactBackupDirectory!);
+      if (!restored) throw new UserFacingError('recovery-backup-missing', '产物备份不存在，已保留当前目录，无法完成自动恢复');
+    }
+    if (state.dependenciesBackupDirectory) {
+      const restored = await restoreDirectoryFromBackup(recoveryPaths.nodeModulesDirectory, recoveryPaths.dependenciesBackupDirectory!);
+      if (!restored) throw new UserFacingError('recovery-backup-missing', '依赖备份不存在，已保留当前目录，无法完成自动恢复');
+    }
+    if (await dependencies.git.isRepository(recoveryPaths.projectDirectory)) await dependencies.git.restore({ ...state, projectDirectory: recoveryPaths.projectDirectory });
+    await dependencies.recovery.markRecovered(session);
+    // Clean up the session directory after successful recovery.
+    await removeTree(recoveryPaths.sessionDirectory).catch(() => undefined);
+    return { ok: true, message: '本地项目和产物已恢复' };
+  } catch (error) {
+    const message = errorMessage(error);
+    await dependencies.recovery.update(session, { status: 'failed', error: message });
+    return { ok: false, message };
+  } finally {
+    resourceLock.release();
+  }
 }
 
-async function exists(filePath: string): Promise<boolean> {
-  return fs.stat(filePath).then(() => true).catch(() => false);
+interface RecoveryPaths {
+  projectDirectory: string;
+  sessionDirectory: string;
+  artifactDirectory?: string;
+  artifactBackupDirectory?: string;
+  dependenciesBackupDirectory?: string;
+  nodeModulesDirectory: string;
+}
+
+/**
+ * Journal files are local state, but they are still input to privileged file
+ * operations. Restrict every recorded path to the project or the session
+ * roots owned by this application before moving or deleting anything.
+ */
+export function validateRecoveryPaths(
+  sessionId: string,
+  state: Pick<GitSessionState, 'projectDirectory' | 'sessionDirectory' | 'artifactDirectory' | 'artifactBackupDirectory' | 'dependenciesBackupDirectory'>,
+  workDirectory?: string,
+): RecoveryPaths {
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/u.test(sessionId)) {
+    throw new UserFacingError('recovery-path-invalid', '恢复日志会话标识无效，已拒绝操作');
+  }
+  if (!state.projectDirectory.trim()) {
+    throw new UserFacingError('recovery-path-invalid', '恢复日志缺少项目目录，已拒绝操作');
+  }
+  const projectDirectory = path.resolve(state.projectDirectory);
+  const projectSessionRoot = path.join(path.dirname(projectDirectory), '.fe-deployer-sessions');
+  const roots = [workDirectory, projectSessionRoot]
+    .filter((root): root is string => Boolean(root))
+    .map((root) => path.resolve(root));
+  const expectedSessionDirectories = roots.map((root) => path.join(root, sessionId));
+  const recordedSessionDirectory = state.sessionDirectory
+    ? path.resolve(state.sessionDirectory)
+    : expectedSessionDirectories[0];
+  if (!recordedSessionDirectory || !expectedSessionDirectories.some((candidate) => samePath(candidate, recordedSessionDirectory))) {
+    throw new UserFacingError('recovery-path-invalid', '恢复日志中的会话目录不属于 FE Deployer 管理范围，已拒绝操作');
+  }
+
+  const artifactDirectory = state.artifactDirectory ? path.resolve(state.artifactDirectory) : undefined;
+  const artifactBackupDirectory = state.artifactBackupDirectory ? path.resolve(state.artifactBackupDirectory) : undefined;
+  const dependenciesBackupDirectory = state.dependenciesBackupDirectory ? path.resolve(state.dependenciesBackupDirectory) : undefined;
+  if (artifactBackupDirectory && !artifactDirectory) {
+    throw new UserFacingError('recovery-path-invalid', '恢复日志缺少产物目录，已拒绝操作');
+  }
+  if (artifactDirectory && !isStrictlyInside(projectDirectory, artifactDirectory)) {
+    throw new UserFacingError('recovery-path-invalid', '恢复日志中的产物目录不在项目目录内，已拒绝操作');
+  }
+  if (artifactBackupDirectory && !isStrictlyInside(recordedSessionDirectory, artifactBackupDirectory)) {
+    throw new UserFacingError('recovery-path-invalid', '恢复日志中的产物备份不在会话目录内，已拒绝操作');
+  }
+  if (dependenciesBackupDirectory && !isStrictlyInside(recordedSessionDirectory, dependenciesBackupDirectory)) {
+    throw new UserFacingError('recovery-path-invalid', '恢复日志中的依赖备份不在会话目录内，已拒绝操作');
+  }
+  return {
+    projectDirectory,
+    sessionDirectory: recordedSessionDirectory,
+    artifactDirectory,
+    artifactBackupDirectory,
+    dependenciesBackupDirectory,
+    nodeModulesDirectory: path.join(projectDirectory, 'node_modules'),
+  };
+}
+
+function isStrictlyInside(root: string, target: string): boolean {
+  const relative = path.relative(root, target);
+  return Boolean(relative) && !path.isAbsolute(relative) && relative !== '..' && !relative.startsWith(`..${path.sep}`);
+}
+
+function samePath(left: string, right: string): boolean {
+  return process.platform === 'win32'
+    ? left.toLowerCase() === right.toLowerCase()
+    : left === right;
 }

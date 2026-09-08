@@ -20,7 +20,6 @@ export interface CommandSpec {
 }
 
 export interface SourceConfig {
-  provider: 'localGit' | 'codeup';
   remote: string;
   refType: RefType;
   defaultRef: string;
@@ -135,6 +134,7 @@ export interface ConfigSummary {
   remotePath: string;
   valid: boolean;
   validationErrors: string[];
+  warnings: string[];
 }
 
 export interface ProjectInspection {
@@ -223,6 +223,7 @@ export interface DeploymentMetrics {
 
 export interface ArtifactInfo {
   archivePath: string;
+  metadataPath?: string;
   archiveName: string;
   sha256: string;
   sizeBytes: number;
@@ -235,12 +236,30 @@ export interface ArtifactInfo {
 export interface DeploymentResult {
   sessionId: string;
   releaseId: string;
-  status: 'success' | 'failed' | 'rolledBack' | 'partialSuccess' | 'cancelled';
+  status: 'success' | 'failed' | 'rolledBack' | 'partialSuccess' | 'cancelled' | 'uncertain';
   message: string;
   artifact?: ArtifactInfo;
   branch?: string;
   commit?: string;
   metrics?: DeploymentMetrics;
+}
+
+export interface DeploymentHistoryRecord {
+  sessionId: string;
+  releaseId: string;
+  status: DeploymentResult['status'];
+  message: string;
+  branch?: string;
+  commit?: string;
+  artifact?: {
+    archiveName: string;
+    sha256: string;
+    sizeBytes: number;
+    releaseId: string;
+  };
+  recordedAt: string;
+  events?: string[];
+  metrics?: DeploymentResult['metrics'];
 }
 
 export interface RecoverySession {

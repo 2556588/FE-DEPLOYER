@@ -3,90 +3,503 @@
   "$id": "https://loongin.local/schemas/fe-deploy.schema.json",
   "title": "Frontend Deployer Configuration",
   "type": "object",
-  "required": ["schemaVersion", "id", "displayName", "source", "project", "server", "deployment"],
   "properties": {
-    "$schema": { "type": "string" },
-    "schemaVersion": { "type": "integer", "minimum": 1 },
-    "id": { "type": "string", "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._-]*$" },
-    "displayName": { "type": "string", "minLength": 1 },
-    "description": { "type": "string" },
+    "$schema": {
+      "type": "string"
+    },
+    "schemaVersion": {
+      "default": 2,
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 2
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._-]*$"
+    },
+    "displayName": {
+      "type": "string",
+      "minLength": 1
+    },
+    "description": {
+      "type": "string"
+    },
     "source": {
-      "type": "object",
-      "required": ["provider", "remote", "refType", "defaultRef", "checkoutMode"],
-      "properties": {
-        "provider": { "enum": ["localGit", "codeup"] },
-        "remote": { "type": "string" },
-        "refType": { "enum": ["branch", "tag", "commit", "workspace"] },
-        "defaultRef": { "type": "string" },
-        "checkoutMode": { "enum": ["switchCurrent", "temporaryWorktree", "currentWorkspace"] },
-        "fetchBeforeBuild": { "type": "boolean" },
-        "updateStrategy": { "enum": ["fastForwardOnly", "none"] },
-        "dirtyWorkspacePolicy": { "enum": ["block", "allow"] },
-        "autoStash": { "type": "boolean" },
-        "restoreOriginalBranch": { "type": "boolean" },
-        "restoreDependencies": { "type": "boolean" },
-        "artifactPolicy": { "enum": ["preserve", "clean"] },
-        "dependencyInstallPolicy": { "enum": ["always", "ifMissing", "ifLockChanged"] },
-        "allowTemporaryChange": { "type": "boolean" },
-        "includeUncommittedChanges": { "type": "boolean" },
-        "submodules": { "type": "boolean" },
-        "allowedRefs": { "type": "array", "items": { "type": "string" } }
+      "default": {
+        "remote": "origin",
+        "refType": "branch",
+        "defaultRef": "",
+        "checkoutMode": "switchCurrent",
+        "fetchBeforeBuild": true,
+        "updateStrategy": "fastForwardOnly",
+        "dirtyWorkspacePolicy": "block",
+        "autoStash": false,
+        "restoreOriginalBranch": true,
+        "restoreDependencies": true,
+        "artifactPolicy": "preserve",
+        "dependencyInstallPolicy": "always",
+        "allowTemporaryChange": true,
+        "includeUncommittedChanges": false,
+        "submodules": false
       },
-      "additionalProperties": true
+      "type": "object",
+      "properties": {
+        "remote": {
+          "default": "origin",
+          "type": "string"
+        },
+        "refType": {
+          "default": "branch",
+          "type": "string",
+          "enum": [
+            "branch",
+            "tag",
+            "commit",
+            "workspace"
+          ]
+        },
+        "defaultRef": {
+          "default": "",
+          "type": "string"
+        },
+        "checkoutMode": {
+          "default": "switchCurrent",
+          "type": "string",
+          "enum": [
+            "switchCurrent",
+            "temporaryWorktree",
+            "currentWorkspace"
+          ]
+        },
+        "fetchBeforeBuild": {
+          "default": true,
+          "type": "boolean"
+        },
+        "updateStrategy": {
+          "default": "fastForwardOnly",
+          "type": "string",
+          "enum": [
+            "fastForwardOnly",
+            "none"
+          ]
+        },
+        "dirtyWorkspacePolicy": {
+          "default": "block",
+          "type": "string",
+          "enum": [
+            "block",
+            "allow"
+          ]
+        },
+        "autoStash": {
+          "default": false,
+          "type": "boolean"
+        },
+        "restoreOriginalBranch": {
+          "default": true,
+          "type": "boolean"
+        },
+        "restoreDependencies": {
+          "default": true,
+          "type": "boolean"
+        },
+        "artifactPolicy": {
+          "default": "preserve",
+          "type": "string",
+          "enum": [
+            "preserve",
+            "clean"
+          ]
+        },
+        "dependencyInstallPolicy": {
+          "default": "always",
+          "type": "string",
+          "enum": [
+            "always",
+            "ifMissing",
+            "ifLockChanged"
+          ]
+        },
+        "allowTemporaryChange": {
+          "default": true,
+          "type": "boolean"
+        },
+        "includeUncommittedChanges": {
+          "default": false,
+          "type": "boolean"
+        },
+        "submodules": {
+          "default": false,
+          "type": "boolean"
+        },
+        "allowedRefs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "remote",
+        "refType",
+        "defaultRef",
+        "checkoutMode",
+        "fetchBeforeBuild",
+        "updateStrategy",
+        "dirtyWorkspacePolicy",
+        "autoStash",
+        "restoreOriginalBranch",
+        "restoreDependencies",
+        "artifactPolicy",
+        "dependencyInstallPolicy",
+        "allowTemporaryChange",
+        "includeUncommittedChanges",
+        "submodules"
+      ],
+      "additionalProperties": false
     },
     "project": {
-      "type": "object",
-      "required": ["directory", "packageManager", "install", "build", "artifactDirectory", "requiredFiles"],
-      "properties": {
-        "directory": { "type": "string" },
-        "packageManager": { "enum": ["auto", "npm", "pnpm", "yarn", "bun"] },
-        "installDependencies": { "type": "boolean" },
-        "install": { "$ref": "#/definitions/command" },
-        "build": { "$ref": "#/definitions/command" },
-        "artifactDirectory": { "type": "string", "minLength": 1 },
-        "requiredFiles": { "type": "array", "items": { "type": "string" } },
-        "nodeVersion": { "type": "string" }
+      "default": {
+        "directory": "",
+        "packageManager": "auto",
+        "installDependencies": true,
+        "install": {
+          "program": "npm",
+          "args": [
+            "ci"
+          ]
+        },
+        "build": {
+          "program": "npm",
+          "args": [
+            "run",
+            "build"
+          ]
+        },
+        "artifactDirectory": "build",
+        "requiredFiles": [
+          "index.html"
+        ]
       },
-      "additionalProperties": true
+      "type": "object",
+      "properties": {
+        "directory": {
+          "default": "",
+          "type": "string"
+        },
+        "packageManager": {
+          "default": "auto",
+          "type": "string",
+          "enum": [
+            "auto",
+            "npm",
+            "pnpm",
+            "yarn",
+            "bun"
+          ]
+        },
+        "installDependencies": {
+          "default": true,
+          "type": "boolean"
+        },
+        "install": {
+          "default": {
+            "program": "npm",
+            "args": [
+              "ci"
+            ]
+          },
+          "type": "object",
+          "properties": {
+            "program": {
+              "type": "string",
+              "minLength": 1
+            },
+            "args": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "env": {
+              "type": "object",
+              "propertyNames": {
+                "type": "string"
+              },
+              "additionalProperties": {
+                "type": "string"
+              }
+            }
+          },
+          "required": [
+            "program",
+            "args"
+          ],
+          "additionalProperties": {}
+        },
+        "build": {
+          "default": {
+            "program": "npm",
+            "args": [
+              "run",
+              "build"
+            ]
+          },
+          "type": "object",
+          "properties": {
+            "program": {
+              "type": "string",
+              "minLength": 1
+            },
+            "args": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "env": {
+              "type": "object",
+              "propertyNames": {
+                "type": "string"
+              },
+              "additionalProperties": {
+                "type": "string"
+              }
+            }
+          },
+          "required": [
+            "program",
+            "args"
+          ],
+          "additionalProperties": {}
+        },
+        "artifactDirectory": {
+          "default": "build",
+          "type": "string"
+        },
+        "requiredFiles": {
+          "default": [
+            "index.html"
+          ],
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "nodeVersion": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "directory",
+        "packageManager",
+        "installDependencies",
+        "install",
+        "build",
+        "artifactDirectory",
+        "requiredFiles"
+      ],
+      "additionalProperties": {}
     },
     "server": {
-      "type": "object",
-      "required": ["host", "port", "username", "authentication", "remotePath"],
-      "properties": {
-        "host": { "type": "string" },
-        "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
-        "username": { "type": "string" },
-        "authentication": { "type": "object" },
-        "remotePath": { "type": "string" },
-        "hostFingerprint": { "type": "string" }
+      "default": {
+        "host": "",
+        "port": 22,
+        "username": "",
+        "authentication": {
+          "type": "password",
+          "savePassword": false
+        },
+        "remotePath": ""
       },
-      "additionalProperties": true
+      "type": "object",
+      "properties": {
+        "host": {
+          "default": "",
+          "type": "string"
+        },
+        "port": {
+          "default": 22,
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535
+        },
+        "username": {
+          "default": "",
+          "type": "string"
+        },
+        "authentication": {
+          "default": {
+            "type": "password",
+            "savePassword": false
+          },
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "type": "string",
+                  "const": "password"
+                },
+                "savePassword": {
+                  "default": false,
+                  "type": "boolean"
+                },
+                "encryptedPassword": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "savePassword"
+              ],
+              "additionalProperties": {}
+            },
+            {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "type": "string",
+                  "const": "privateKey"
+                },
+                "savePassword": {
+                  "default": false,
+                  "type": "boolean"
+                },
+                "encryptedPrivateKey": {
+                  "type": "string"
+                },
+                "passphraseRef": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "savePassword"
+              ],
+              "additionalProperties": {}
+            }
+          ]
+        },
+        "remotePath": {
+          "default": "",
+          "type": "string"
+        },
+        "hostFingerprint": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "host",
+        "port",
+        "username",
+        "authentication",
+        "remotePath"
+      ],
+      "additionalProperties": {}
     },
     "deployment": {
-      "type": "object",
-      "required": ["strategy", "archiveFormat", "keepReleases", "healthCheck"],
-      "properties": {
-        "strategy": { "enum": ["replace", "atomic", "merge", "inplace"] },
-        "archiveFormat": { "const": "tar.gz" },
-        "keepReleases": { "type": "integer", "minimum": 0 },
-        "healthCheck": { "type": "object" },
-        "maxArtifactBytes": { "type": "integer", "minimum": 1 }
+      "default": {
+        "strategy": "replace",
+        "archiveFormat": "tar.gz",
+        "keepReleases": 5,
+        "healthCheck": {
+          "enabled": false,
+          "timeoutMs": 15000,
+          "expectedStatus": 200
+        },
+        "maxArtifactBytes": 1073741824
       },
-      "additionalProperties": true
+      "type": "object",
+      "properties": {
+        "strategy": {
+          "default": "replace",
+          "type": "string",
+          "enum": [
+            "replace",
+            "atomic",
+            "merge",
+            "inplace"
+          ]
+        },
+        "archiveFormat": {
+          "default": "tar.gz",
+          "type": "string",
+          "const": "tar.gz"
+        },
+        "keepReleases": {
+          "default": 5,
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "healthCheck": {
+          "default": {
+            "enabled": false,
+            "timeoutMs": 15000,
+            "expectedStatus": 200
+          },
+          "type": "object",
+          "properties": {
+            "enabled": {
+              "default": false,
+              "type": "boolean"
+            },
+            "url": {
+              "type": "string"
+            },
+            "timeoutMs": {
+              "default": 15000,
+              "type": "integer",
+              "exclusiveMinimum": 0,
+              "maximum": 9007199254740991
+            },
+            "expectedStatus": {
+              "default": 200,
+              "type": "integer",
+              "minimum": 100,
+              "maximum": 599
+            }
+          },
+          "required": [
+            "enabled",
+            "timeoutMs",
+            "expectedStatus"
+          ],
+          "additionalProperties": {}
+        },
+        "maxArtifactBytes": {
+          "default": 1073741824,
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "maximum": 9007199254740991
+        }
+      },
+      "required": [
+        "strategy",
+        "archiveFormat",
+        "keepReleases",
+        "healthCheck",
+        "maxArtifactBytes"
+      ],
+      "additionalProperties": {}
     },
-    "extensions": { "type": "object" }
-  },
-  "definitions": {
-    "command": {
+    "extensions": {
       "type": "object",
-      "required": ["program", "args"],
-      "properties": {
-        "program": { "type": "string", "minLength": 1 },
-        "args": { "type": "array", "items": { "type": "string" } },
-        "env": { "type": "object", "additionalProperties": { "type": "string" } }
+      "propertyNames": {
+        "type": "string"
       },
-      "additionalProperties": false
+      "additionalProperties": {}
     }
   },
-  "additionalProperties": true
+  "required": [
+    "schemaVersion",
+    "id",
+    "displayName",
+    "source",
+    "project",
+    "server",
+    "deployment"
+  ],
+  "additionalProperties": {}
 }

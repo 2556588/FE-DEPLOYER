@@ -1,7 +1,7 @@
 import type { Configuration } from 'webpack';
 
-import { rules } from './webpack.rules';
-import { plugins } from './webpack.plugins';
+import { createRules } from './webpack.rules';
+import { createPlugins } from './webpack.plugins';
 
 export const mainConfig: Configuration = {
   /**
@@ -11,9 +11,9 @@ export const mainConfig: Configuration = {
   entry: './src/index.ts',
   // Put your normal webpack config below here
   module: {
-    rules,
+    rules: createRules(),
   },
-  plugins,
+  plugins: createPlugins(),
   resolve: {
     alias: { 'cpu-features': false },
     extensions: ['.js', '.ts', '.jsx', '.tsx', '.css', '.json'],

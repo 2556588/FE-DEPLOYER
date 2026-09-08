@@ -6,6 +6,7 @@ import type {
   PublicDeployConfig,
   RecoverySession,
   RuntimeCredentials,
+  DeploymentHistoryRecord,
 } from './config-types';
 
 export interface SaveConfigRequest {
@@ -56,5 +57,8 @@ export interface FeDeployerApi {
   recovery: {
     list(): Promise<RecoverySession[]>;
     restore(sessionId: string): Promise<{ ok: boolean; message: string }>;
+  };
+  history: {
+    list(): Promise<DeploymentHistoryRecord[]>;
   };
 }
