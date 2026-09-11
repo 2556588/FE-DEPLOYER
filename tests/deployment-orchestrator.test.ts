@@ -1,0 +1,293 @@
+import { promises as fs } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { DEFAULT_CONFIG } from '../src/shared/config-schema';
+import { DeploymentOrchestrator } from '../src/main/services/deployment-orchestrator';
+import { RecoveryService } from '../src/main/services/recovery-service';
+import { RemoteDeployService, type RemoteDeploymentState } from '../src/main/services/remote-deploy-service';
+import type { BuildService } from '../src/main/services/build-service';
+import type { ArchiveService } from '../src/main/services/archive-service';
+import type { GitService } from '../src/main/services/git-service';
+import type { SshConnection, SshService } from '../src/main/services/ssh-service';
+import type { StoredDeployConfig } from '../src/shared/config-types';
+
+describe('DeploymentOrchestrator', () => {
+  it('prepares the remote release while local restoration is still running', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'fe-deployer-orchestrator-parallel-'));
+    const projectDirectory = path.join(root, 'project');
+    const events: string[] = [];
+    const progressPhases: Array<{ phase: string; message: string }> = [];
+    await fs.mkdir(path.join(projectDirectory, 'build'), { recursive: true });
+    await fs.writeFile(path.join(projectDirectory, 'build', 'index.html'), '<h1>parallel</h1>');
+    const connection: SshConnection = {
+      fingerprint: 'SHA256:test',
+      exec: async () => ({ code: 0, stdout: 'ok', stderr: '' }),
+      upload: async () => undefined,
+      writeFile: async () => undefined,
+      close: () => undefined,
+    };
+    const remoteState: RemoteDeploymentState = {
+      targetPath: '/srv/site',
+      packagePath: '/srv/.incoming/release.tar.gz',
+      checksumPath: '/srv/.incoming/release.tar.gz.sha256',
+      releasePath: '/srv/.releases/release',
+      releaseRootPath: '/srv/.releases',
+      versioned: true,
+      releaseId: 'release',
+    };
+    const fakeBuild = {
+      prepareArtifact: async () => ({
+        outputDirectory: path.join(projectDirectory, 'build'),
+        hadOutput: false,
+        nodeModulesDirectory: path.join(projectDirectory, 'node_modules'),
+        hadNodeModules: false,
+        dependenciesReused: false,
+      }),
+      installAndBuild: async (options: { onOutput?: (message: string) => void; onBuildStart?: () => void }) => {
+        options.onOutput?.('install-output');
+        options.onBuildStart?.();
+        options.onOutput?.('build-output');
+      },
+      validateArtifact: async () => ({ outputDirectory: path.join(projectDirectory, 'build'), sizeBytes: 1 }),
+      restoreArtifact: async () => {
+        events.push('local-restore-start');
+        await new Promise<void>((resolve) => setTimeout(resolve, 50));
+        events.push('local-restore-end');
+      },
+      cleanupDependencies: async () => undefined,
+    } as unknown as BuildService;
+    const fakeArchive = {
+      create: async () => ({
+        archivePath: path.join(root, 'release.tar.gz'),
+        archiveName: 'release.tar.gz',
+        sha256: 'checksum',
+        sizeBytes: 1,
+        outputDirectory: path.join(projectDirectory, 'build'),
+        releaseId: 'release',
+      }),
+    } as unknown as ArchiveService;
+    const fakeGit = {
+      isRepository: async () => false,
+      getStatus: async () => ({ currentCommit: '', detached: false, dirty: false, modifiedFiles: [], untrackedFiles: [], stagedFiles: [] }),
+    } as unknown as GitService;
+    const fakeRemote = {
+      prepare: async () => {
+        events.push('remote-prepare-start');
+        await new Promise<void>((resolve) => setTimeout(resolve, 10));
+        events.push('remote-prepare-end');
+        return remoteState;
+      },
+      activate: async () => ({ ...remoteState, activated: true }),
+      healthCheck: async () => undefined,
+      cleanup: async () => undefined,
+      rollback: async () => undefined,
+    } as unknown as RemoteDeployService;
+    const fakeSsh = { connect: async () => connection } as unknown as SshService;
+    const config: StoredDeployConfig = {
+      ...structuredClone(DEFAULT_CONFIG),
+      id: 'parallel',
+      displayName: 'Parallel',
+      project: { ...structuredClone(DEFAULT_CONFIG.project), directory: projectDirectory },
+      server: { ...structuredClone(DEFAULT_CONFIG.server), host: 'test', username: 'deploy', remotePath: '/srv/site' },
+      source: { ...structuredClone(DEFAULT_CONFIG.source), defaultRef: '', refType: 'branch' },
+    };
+    try {
+      const result = await new DeploymentOrchestrator({
+        workDirectory: path.join(root, 'sessions'),
+        recovery: new RecoveryService(path.join(root, 'recovery')),
+        git: fakeGit,
+        build: fakeBuild,
+        archive: fakeArchive,
+        ssh: fakeSsh,
+        remote: fakeRemote,
+      }).execute({
+        runtime: { config, credentials: { password: 'not-used-by-fake' } },
+        onProgress: ({ phase, message }) => progressPhases.push({ phase, message }),
+      });
+
+      expect(result.status).toBe('success');
+      expect(result.metrics?.phaseMs).toHaveProperty('packaging');
+      expect(result.metrics?.artifactBytes).toBe(1);
+      expect(result.metrics?.dependencyCacheHit).toBe(false);
+      expect(progressPhases.find(({ message }) => message === 'build-output')?.phase).toBe('building');
+      expect(events.indexOf('remote-prepare-start')).toBeGreaterThanOrEqual(0);
+      expect(events.indexOf('remote-prepare-start')).toBeLessThan(events.indexOf('local-restore-end'));
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('builds and archives a package-less static project without deleting its output', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'fe-deployer-orchestrator-'));
+    const projectDirectory = path.join(root, 'project');
+    await fs.mkdir(path.join(projectDirectory, 'build'), { recursive: true });
+    await fs.writeFile(path.join(projectDirectory, 'build', 'index.html'), '<h1>static</h1>');
+    const connection: SshConnection = {
+      fingerprint: 'SHA256:test',
+      exec: async () => ({ code: 0, stdout: 'ok', stderr: '' }),
+      upload: async () => undefined,
+      writeFile: async () => undefined,
+      close: () => undefined,
+    };
+    const fakeSsh = { connect: async () => connection } as unknown as SshService;
+    const config: StoredDeployConfig = {
+      ...structuredClone(DEFAULT_CONFIG),
+      id: 'static',
+      displayName: 'Static',
+      project: { ...structuredClone(DEFAULT_CONFIG.project), directory: projectDirectory },
+      server: { ...structuredClone(DEFAULT_CONFIG.server), host: 'test', username: 'deploy', remotePath: '/srv/site' },
+      source: { ...structuredClone(DEFAULT_CONFIG.source), defaultRef: '', refType: 'branch' },
+    };
+    try {
+      const result = await new DeploymentOrchestrator({
+        workDirectory: path.join(root, 'sessions'),
+        recovery: new RecoveryService(path.join(root, 'recovery')),
+        ssh: fakeSsh,
+        remote: new RemoteDeployService(),
+      }).execute({ runtime: { config, credentials: { password: 'not-used-by-fake' } } });
+      expect(result.status).toBe('success');
+      expect(await fs.readFile(path.join(projectDirectory, 'build', 'index.html'), 'utf8')).toContain('static');
+      expect(result.artifact?.archivePath).toMatch(/\.tar\.gz$/u);
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('rolls back a remote deployment when cancellation arrives after the remote switch', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'fe-deployer-orchestrator-cancel-'));
+    const projectDirectory = path.join(root, 'project');
+    await fs.mkdir(path.join(projectDirectory, 'build'), { recursive: true });
+    await fs.writeFile(path.join(projectDirectory, 'build', 'index.html'), '<h1>static</h1>');
+    const connection: SshConnection = {
+      fingerprint: 'SHA256:test',
+      exec: async () => ({ code: 0, stdout: 'ok', stderr: '' }),
+      upload: async () => undefined,
+      writeFile: async () => undefined,
+      close: () => undefined,
+    };
+    const fakeSsh = { connect: async () => connection } as unknown as SshService;
+    const controller = new AbortController();
+    let rollbackCalled = false;
+    const remoteState: RemoteDeploymentState = {
+      targetPath: '/srv/site',
+      packagePath: '/srv/.incoming/release.tar.gz',
+      checksumPath: '/srv/.incoming/release.tar.gz.sha256',
+      stagePath: '/srv/.site-stage-release',
+      releaseId: 'release',
+    };
+    const fakeRemote = {
+      deploy: async (): Promise<RemoteDeploymentState> => {
+        controller.abort();
+        return remoteState;
+      },
+      healthCheck: async (): Promise<void> => undefined,
+      cleanup: async (): Promise<void> => undefined,
+      rollback: async (): Promise<void> => { rollbackCalled = true; },
+    } as unknown as RemoteDeployService;
+    const config: StoredDeployConfig = {
+      ...structuredClone(DEFAULT_CONFIG),
+      id: 'cancel-after-remote-switch',
+      displayName: 'Cancel after remote switch',
+      project: { ...structuredClone(DEFAULT_CONFIG.project), directory: projectDirectory },
+      server: { ...structuredClone(DEFAULT_CONFIG.server), host: 'test', username: 'deploy', remotePath: '/srv/site' },
+      source: { ...structuredClone(DEFAULT_CONFIG.source), defaultRef: '', refType: 'branch' },
+    };
+    try {
+      const result = await new DeploymentOrchestrator({
+        workDirectory: path.join(root, 'sessions'),
+        recovery: new RecoveryService(path.join(root, 'recovery')),
+        ssh: fakeSsh,
+        remote: fakeRemote,
+      }).execute({ runtime: { config, credentials: { password: 'not-used-by-fake' } }, signal: controller.signal });
+      expect(result.status).toBe('cancelled');
+      expect(rollbackCalled).toBe(true);
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('reports a health-check failure after an in-place overlay as partial success without fake rollback', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'fe-deployer-orchestrator-inplace-'));
+    const projectDirectory = path.join(root, 'project');
+    await fs.mkdir(path.join(projectDirectory, 'build'), { recursive: true });
+    await fs.writeFile(path.join(projectDirectory, 'build', 'index.html'), '<h1>inplace</h1>');
+    const connection: SshConnection = {
+      fingerprint: 'SHA256:test',
+      exec: async () => ({ code: 0, stdout: 'ok', stderr: '' }),
+      upload: async () => undefined,
+      writeFile: async () => undefined,
+      close: () => undefined,
+    };
+    const remoteState: RemoteDeploymentState = {
+      targetPath: '/srv/site',
+      packagePath: '/srv/site/.fe-deployer/packages/fe-deployer-release.tar.gz',
+      checksumPath: '/srv/site/.fe-deployer/packages/fe-deployer-release.tar.gz.sha256',
+      packageRootPath: '/srv/site/.fe-deployer/packages',
+      keepReleases: 2,
+      strategy: 'inplace',
+      releaseId: 'release',
+      targetMutationStarted: true,
+    };
+    let rollbackCalled = false;
+    const fakeBuild = {
+      prepareArtifact: async () => ({
+        outputDirectory: path.join(projectDirectory, 'build'),
+        hadOutput: false,
+        nodeModulesDirectory: path.join(projectDirectory, 'node_modules'),
+        hadNodeModules: false,
+        dependenciesReused: false,
+      }),
+      installAndBuild: async () => undefined,
+      validateArtifact: async () => ({ outputDirectory: path.join(projectDirectory, 'build'), sizeBytes: 1 }),
+      restoreArtifact: async () => undefined,
+      cleanupDependencies: async () => undefined,
+    } as unknown as BuildService;
+    const fakeArchive = {
+      create: async () => ({
+        archivePath: path.join(root, 'release.tar.gz'),
+        archiveName: 'release.tar.gz',
+        sha256: 'checksum',
+        sizeBytes: 1,
+        outputDirectory: path.join(projectDirectory, 'build'),
+        releaseId: 'release',
+      }),
+    } as unknown as ArchiveService;
+    const fakeGit = {
+      isRepository: async () => false,
+      getStatus: async () => ({ currentCommit: '', detached: false, dirty: false, modifiedFiles: [], untrackedFiles: [], stagedFiles: [] }),
+    } as unknown as GitService;
+    const fakeRemote = {
+      prepare: async () => remoteState,
+      activate: async () => ({ ...remoteState, activated: true }),
+      healthCheck: async () => { throw new Error('health check failed'); },
+      cleanup: async () => undefined,
+      rollback: async () => { rollbackCalled = true; },
+    } as unknown as RemoteDeployService;
+    const config: StoredDeployConfig = {
+      ...structuredClone(DEFAULT_CONFIG),
+      id: 'inplace-health-check',
+      displayName: 'In-place health check',
+      project: { ...structuredClone(DEFAULT_CONFIG.project), directory: projectDirectory },
+      server: { ...structuredClone(DEFAULT_CONFIG.server), host: 'test', username: 'deploy', remotePath: '/srv/site' },
+      source: { ...structuredClone(DEFAULT_CONFIG.source), defaultRef: '', refType: 'branch' },
+      deployment: { ...structuredClone(DEFAULT_CONFIG.deployment), strategy: 'inplace', keepReleases: 2 },
+    };
+    try {
+      const result = await new DeploymentOrchestrator({
+        workDirectory: path.join(root, 'sessions'),
+        recovery: new RecoveryService(path.join(root, 'recovery')),
+        git: fakeGit,
+        build: fakeBuild,
+        archive: fakeArchive,
+        ssh: { connect: async () => connection } as unknown as SshService,
+        remote: fakeRemote,
+      }).execute({ runtime: { config, credentials: { password: 'not-used-by-fake' } } });
+
+      expect(result.status).toBe('partialSuccess');
+      expect(result.message).toContain('原地解压');
+      expect(rollbackCalled).toBe(false);
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+});

@@ -1,0 +1,255 @@
+import { promises as fs } from 'node:fs';
+import path from 'node:path';
+import type { CommandSpec, GitRef, GitSessionState, GitStatus } from '../../shared/config-types';
+import { UserFacingError } from '../../shared/errors';
+import { CommandRunner, type CommandResult } from './command-runner';
+
+export interface GitSwitchOptions {
+  targetRef: string;
+  refType: 'branch' | 'tag' | 'commit' | 'workspace';
+  remote?: string;
+  fetchBeforeBuild?: boolean;
+  updateStrategy?: 'fastForwardOnly' | 'none';
+  dirtyWorkspacePolicy?: 'block' | 'allow';
+  restoreOriginalBranch?: boolean;
+  signal?: AbortSignal;
+}
+
+export class GitService {
+  constructor(private readonly runner: CommandRunner = new CommandRunner()) {}
+
+  async isRepository(directory: string, signal?: AbortSignal): Promise<boolean> {
+    try {
+      const result = await this.run(directory, ['rev-parse', '--is-inside-work-tree'], signal);
+      return result.stdout.trim() === 'true';
+    } catch (error) {
+      rethrowIfCancelled(error);
+      return false;
+    }
+  }
+
+  async tryGetStatus(directory: string, signal?: AbortSignal): Promise<GitStatus | undefined> {
+    try {
+      return await this.getStatus(directory, signal);
+    } catch (error) {
+      rethrowIfCancelled(error);
+      return undefined;
+    }
+  }
+
+  async getStatus(directory: string, signal?: AbortSignal): Promise<GitStatus> {
+    const [branchResult, commitResult, porcelainResult] = await Promise.all([
+      this.run(directory, ['branch', '--show-current'], signal),
+      this.run(directory, ['rev-parse', 'HEAD'], signal),
+      this.run(directory, ['status', '--porcelain=v1', '-z'], signal),
+    ]);
+    const currentBranch = branchResult.stdout.trim() || undefined;
+    const entries = porcelainResult.stdout.split('\0').filter(Boolean);
+    const modifiedFiles: string[] = [];
+    const untrackedFiles: string[] = [];
+    const stagedFiles: string[] = [];
+    for (const entry of entries) {
+      const status = entry.slice(0, 2);
+      const file = entry.slice(3).trim();
+      if (!file) continue;
+      if (status === '??') untrackedFiles.push(file);
+      else {
+        modifiedFiles.push(file);
+        if (status[0] && status[0] !== ' ') stagedFiles.push(file);
+      }
+    }
+    const operation = await this.detectOperation(directory, signal);
+    return {
+      currentBranch,
+      currentCommit: commitResult.stdout.trim(),
+      detached: !currentBranch,
+      dirty: modifiedFiles.length > 0 || untrackedFiles.length > 0,
+      modifiedFiles,
+      untrackedFiles,
+      stagedFiles,
+      operation,
+    };
+  }
+
+  async tryGetRemote(directory: string, remote = 'origin'): Promise<string | undefined> {
+    try {
+      const result = await this.run(directory, ['remote', 'get-url', remote]);
+      return result.stdout.trim() || undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  async fetch(directory: string, remote = 'origin', includeSubmodules = false, signal?: AbortSignal): Promise<void> {
+    await this.run(directory, ['fetch', '--prune', '--tags', remote], signal);
+    if (includeSubmodules) {
+      await this.run(directory, ['submodule', 'update', '--init', '--recursive'], signal);
+    }
+  }
+
+  async listRefs(directory: string, remote = 'origin', signal?: AbortSignal): Promise<GitRef[]> {
+    const format = '%(refname)%09%(objectname)%09%(subject)%09%(authordate:iso-strict)%09%(upstream:short)';
+    const result = await this.run(directory, [
+      'for-each-ref',
+      `--format=${format}`,
+      'refs/heads',
+      `refs/remotes/${remote}`,
+      'refs/tags',
+    ], signal);
+    const refs: GitRef[] = [];
+    for (const line of result.stdout.split(/\r?\n/u).filter(Boolean)) {
+      const [name, commit, subject, authorDate, upstream] = line.split('\t');
+      if (!name || !commit) continue;
+      let type: GitRef['type'];
+      let displayName: string;
+      if (name.startsWith(`refs/remotes/${remote}/`)) {
+        type = 'remoteBranch';
+        displayName = name.slice(`refs/remotes/${remote}/`.length);
+        if (displayName === 'HEAD') continue;
+      } else if (name.startsWith('refs/tags/')) {
+        type = 'tag';
+        displayName = name.slice('refs/tags/'.length);
+      } else if (name.startsWith('refs/heads/')) {
+        type = 'localBranch';
+        displayName = name.slice('refs/heads/'.length);
+      } else {
+        continue;
+      }
+      refs.push({ type, name, displayName, commit, subject, authorDate, upstream: upstream || undefined });
+    }
+    return refs;
+  }
+
+  async switchAndRecord(directory: string, options: GitSwitchOptions): Promise<GitSessionState> {
+    const status = await this.getStatus(directory, options.signal);
+    if (status.operation) {
+      throw new UserFacingError('git-operation-in-progress', '项目当前处于 Git 合并、变基或拣选处理中，请先完成或取消该操作');
+    }
+    const state: GitSessionState = {
+      projectDirectory: path.resolve(directory),
+      originalBranch: status.currentBranch,
+      originalCommit: status.currentCommit,
+      originalDetached: status.detached,
+      targetRef: options.targetRef,
+      phase: 'recorded',
+    };
+    if (options.refType === 'workspace' || !options.targetRef.trim()) {
+      state.targetCommit = status.currentCommit;
+      return state;
+    }
+    if (status.dirty && options.dirtyWorkspacePolicy !== 'allow') {
+      throw new UserFacingError('dirty-worktree', '当前项目有未提交变更，默认禁止切换分支以避免覆盖本地修改');
+    }
+    if (options.fetchBeforeBuild) await this.fetch(directory, options.remote || 'origin', false, options.signal);
+    const target = await this.resolveRef(directory, options.targetRef, options.refType, options.remote || 'origin', options.signal);
+    state.targetCommit = target.commit;
+    if (options.refType === 'branch') {
+      await this.switchBranch(directory, options.targetRef, options.remote || 'origin', target.commit, options.updateStrategy || 'fastForwardOnly', options.signal);
+    } else if (options.refType === 'tag') {
+      await this.run(directory, ['switch', '--detach', `refs/tags/${options.targetRef}`], options.signal);
+    } else {
+      await this.run(directory, ['switch', '--detach', target.commit], options.signal);
+    }
+    state.phase = 'switched';
+    return state;
+  }
+
+  async restore(state: GitSessionState): Promise<void> {
+    const directory = state.projectDirectory;
+    const current = await this.getStatus(directory);
+    if (current.dirty) {
+      throw new UserFacingError('restore-dirty-worktree', '构建期间产生了未提交变更，已停止自动恢复，请人工检查项目目录');
+    }
+    if (state.originalDetached) {
+      await this.run(directory, ['switch', '--detach', state.originalCommit]);
+    } else if (state.originalBranch) {
+      await this.run(directory, ['switch', state.originalBranch]);
+    }
+  }
+
+  async resolveRef(directory: string, ref: string, refType: GitSwitchOptions['refType'], remote = 'origin', signal?: AbortSignal): Promise<{ commit: string; name: string }> {
+    throwIfCancelled(signal);
+    const trimmed = ref.trim();
+    if (!trimmed) throw new UserFacingError('missing-ref', '未选择要打包的分支或提交');
+    if (refType === 'commit') {
+      const commit = (await this.run(directory, ['rev-parse', '--verify', `${trimmed}^{commit}`], signal)).stdout.trim();
+      return { commit, name: commit };
+    }
+    const candidates = refType === 'tag'
+      ? [`refs/tags/${trimmed}`]
+      : [`refs/remotes/${remote}/${trimmed}`, `refs/heads/${trimmed}`];
+    for (const candidate of candidates) {
+      try {
+        const commit = (await this.run(directory, ['rev-parse', '--verify', `${candidate}^{commit}`], signal)).stdout.trim();
+        if (commit) return { commit, name: candidate };
+      } catch (error) {
+        rethrowIfCancelled(error);
+        // Try the next ref form.
+      }
+    }
+    throw new UserFacingError('ref-not-found', `找不到 Git 引用：${trimmed}`);
+  }
+
+  private async switchBranch(directory: string, branch: string, remote: string, targetCommit: string, updateStrategy: 'fastForwardOnly' | 'none', signal?: AbortSignal): Promise<void> {
+    const localExists = await this.refExists(directory, `refs/heads/${branch}`, signal);
+    if (!localExists) {
+      const remoteExists = await this.refExists(directory, `refs/remotes/${remote}/${branch}`, signal);
+      if (!remoteExists) throw new UserFacingError('branch-not-found', `本地或远端都找不到分支：${branch}`);
+      await this.run(directory, ['switch', '--track', '-c', branch, `${remote}/${branch}`], signal);
+      return;
+    }
+    await this.run(directory, ['switch', branch], signal);
+    if (updateStrategy === 'fastForwardOnly') {
+      const current = (await this.run(directory, ['rev-parse', 'HEAD'], signal)).stdout.trim();
+      if (current !== targetCommit) {
+        await this.run(directory, ['merge', '--ff-only', targetCommit], signal);
+      }
+    }
+  }
+
+  private async refExists(directory: string, ref: string, signal?: AbortSignal): Promise<boolean> {
+    try {
+      await this.run(directory, ['show-ref', '--verify', '--quiet', ref], signal);
+      return true;
+    } catch (error) {
+      rethrowIfCancelled(error);
+      return false;
+    }
+  }
+
+  private async detectOperation(directory: string, signal?: AbortSignal): Promise<GitStatus['operation']> {
+    const gitDirResult = await this.run(directory, ['rev-parse', '--git-dir'], signal);
+    const gitDir = path.resolve(directory, gitDirResult.stdout.trim());
+    const checks: Array<[string, GitStatus['operation']]> = [
+      ['MERGE_HEAD', 'merge'],
+      ['rebase-merge', 'rebase'],
+      ['rebase-apply', 'rebase'],
+      ['CHERRY_PICK_HEAD', 'cherry-pick'],
+    ];
+    for (const [marker, operation] of checks) {
+      throwIfCancelled(signal);
+      try {
+        await fs.stat(path.join(gitDir, marker));
+        return operation;
+      } catch {
+        // Marker absent.
+      }
+    }
+    return undefined;
+  }
+
+  private async run(directory: string, args: string[], signal?: AbortSignal): Promise<CommandResult> {
+    const spec: CommandSpec = { program: 'git', args };
+    const result = await this.runner.run(spec, { cwd: directory, timeoutMs: 120000, env: { GIT_TERMINAL_PROMPT: '0' }, signal });
+    throwIfCancelled(signal);
+    return result;
+  }
+}
+
+function throwIfCancelled(signal: AbortSignal | undefined): void {
+  if (signal?.aborted) throw new UserFacingError('cancelled', '操作已取消');
+}
+
+function rethrowIfCancelled(error: unknown): void {
+  if (error instanceof UserFacingError && error.code === 'cancelled') throw error;
+}

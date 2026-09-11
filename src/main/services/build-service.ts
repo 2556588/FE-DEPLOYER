@@ -1,0 +1,451 @@
+import { promises as fs } from 'node:fs';
+import path from 'node:path';
+import { createHash, randomUUID } from 'node:crypto';
+import type {
+  ArtifactPolicy,
+  CommandSpec,
+  DependencyInstallPolicy,
+  GitSessionState,
+  ProjectConfig,
+} from '../../shared/config-types';
+import { UserFacingError } from '../../shared/errors';
+import { resolveInside, safeFileName } from '../../shared/path-utils';
+import { CommandRunner, formatCommand } from './command-runner';
+
+export interface BuildRunOptions {
+  project: ProjectConfig;
+  gitState: GitSessionState;
+  sessionDirectory: string;
+  signal?: AbortSignal;
+  onOutput?: (message: string) => void;
+  onBuildStart?: () => void;
+  dependencyInstallPolicy?: DependencyInstallPolicy;
+}
+
+export interface ArtifactPreparation {
+  outputDirectory: string;
+  backupDirectory?: string;
+  hadOutput: boolean;
+  nodeModulesDirectory: string;
+  hadNodeModules: boolean;
+  dependenciesBackupDirectory?: string;
+  dependenciesReused: boolean;
+  dependencyFingerprint?: string;
+}
+
+export interface CrossDeviceRenameOptions {
+  signal?: AbortSignal;
+  onProgress?: (message: string) => void;
+}
+
+export class BuildService {
+  constructor(private readonly runner = new CommandRunner()) {}
+
+  async prepareArtifact(
+    project: ProjectConfig,
+    sessionDirectory: string,
+    restoreDependencies: boolean,
+    signal?: AbortSignal,
+    onProgress?: (message: string) => void,
+    artifactPolicy: ArtifactPolicy = 'preserve',
+    dependencyInstallPolicy: DependencyInstallPolicy = 'always',
+  ): Promise<ArtifactPreparation> {
+    throwIfCancelled(signal);
+    const projectDirectory = path.resolve(project.directory);
+    const outputDirectory = resolveInside(projectDirectory, project.artifactDirectory, '产物目录');
+    const backupDirectory = path.join(sessionDirectory, `artifact-original-${randomUUID().slice(0, 8)}`);
+    const hadOutput = await exists(outputDirectory);
+    const hasPackageJson = await exists(path.join(projectDirectory, 'package.json'));
+    const nodeModulesDirectory = path.join(projectDirectory, 'node_modules');
+    const hadNodeModules = await exists(nodeModulesDirectory);
+    const dependenciesBackupDirectory = path.join(sessionDirectory, `node-modules-original-${randomUUID().slice(0, 8)}`);
+    const dependencyFingerprint = dependencyInstallPolicy === 'ifLockChanged'
+      ? await calculateDependencyFingerprint(projectDirectory, project)
+      : undefined;
+    const dependenciesReused = hasPackageJson && hadNodeModules && (
+      dependencyInstallPolicy === 'ifMissing' ||
+      (dependencyInstallPolicy === 'ifLockChanged' && dependencyFingerprint !== undefined && await dependencyMarkerMatches(nodeModulesDirectory, dependencyFingerprint))
+    );
+    let artifactMoved = false;
+    let dependenciesMoved = false;
+    try {
+      if (hasPackageJson && project.installDependencies && restoreDependencies && hadNodeModules && !dependenciesReused) {
+        onProgress?.(`暂存依赖目录：${nodeModulesDirectory}`);
+        await crossDeviceRename(nodeModulesDirectory, dependenciesBackupDirectory, { signal, onProgress });
+        dependenciesMoved = true;
+        throwIfCancelled(signal);
+      }
+      if (hadOutput && artifactPolicy === 'clean' && hasPackageJson) {
+        onProgress?.(`清理旧产物目录：${outputDirectory}`);
+        await removeTree(outputDirectory, onProgress);
+        throwIfCancelled(signal);
+      } else if (hadOutput && hasPackageJson) {
+        onProgress?.(`暂存产物目录：${outputDirectory}`);
+        await crossDeviceRename(outputDirectory, backupDirectory, { signal, onProgress });
+        artifactMoved = true;
+        throwIfCancelled(signal);
+      }
+    } catch (error) {
+      if (artifactMoved && await exists(backupDirectory)) await crossDeviceRename(backupDirectory, outputDirectory, { onProgress }).catch(() => undefined);
+      if (dependenciesMoved && await exists(dependenciesBackupDirectory)) await crossDeviceRename(dependenciesBackupDirectory, nodeModulesDirectory, { onProgress }).catch(() => undefined);
+      throw error;
+    }
+    return {
+      outputDirectory,
+      backupDirectory: artifactMoved ? backupDirectory : undefined,
+      hadOutput,
+      nodeModulesDirectory,
+      hadNodeModules,
+      dependenciesBackupDirectory: dependenciesMoved ? dependenciesBackupDirectory : undefined,
+      dependenciesReused,
+      dependencyFingerprint,
+    };
+  }
+
+  async installAndBuild(options: BuildRunOptions): Promise<void> {
+    throwIfCancelled(options.signal);
+    const projectDirectory = path.resolve(options.project.directory);
+    const packageJsonPath = path.join(projectDirectory, 'package.json');
+    const packageJsonExists = await exists(packageJsonPath);
+    if (!packageJsonExists) {
+      options.onOutput?.('未找到 package.json，跳过依赖安装和构建命令，直接打包产物目录。');
+      return;
+    }
+
+    const manager = await resolvePackageManager(projectDirectory, options.project.packageManager);
+    const buildSpec = normaliseCommand(options.project.build, manager, 'build');
+    if (options.project.installDependencies === false) {
+      options.onOutput?.('已配置为不安装项目依赖，跳过依赖安装，直接使用现有 node_modules 构建。');
+    } else {
+      const yarnInstallFlag = manager === 'yarn' ? await resolveYarnInstallFlag(projectDirectory) : undefined;
+      const installSpec = normaliseCommand(options.project.install, manager, 'install', yarnInstallFlag);
+      const dependencyPolicy = options.dependencyInstallPolicy || 'always';
+      const dependencyFingerprint = dependencyPolicy === 'ifLockChanged'
+        ? await calculateDependencyFingerprint(projectDirectory, options.project)
+        : undefined;
+      const canReuseDependencies = await shouldReuseDependencies(
+        path.join(projectDirectory, 'node_modules'),
+        dependencyPolicy,
+        dependencyFingerprint,
+      );
+      if (canReuseDependencies) {
+        options.onOutput?.('依赖指纹未变化，跳过依赖安装。');
+      } else {
+        options.onOutput?.(`执行依赖安装：${formatCommand(installSpec)}`);
+        throwIfCancelled(options.signal);
+        await this.run(installSpec, projectDirectory, options);
+        if (dependencyPolicy === 'ifLockChanged' && dependencyFingerprint) {
+          await writeDependencyMarker(path.join(projectDirectory, 'node_modules'), dependencyFingerprint);
+        }
+      }
+    }
+    options.onBuildStart?.();
+    options.onOutput?.(`执行前端构建：${formatCommand(buildSpec)}`);
+    throwIfCancelled(options.signal);
+    await this.run(buildSpec, projectDirectory, options);
+  }
+
+  async validateArtifact(project: ProjectConfig, maxBytes: number, signal?: AbortSignal): Promise<{ outputDirectory: string; sizeBytes: number }> {
+    throwIfCancelled(signal);
+    const outputDirectory = resolveInside(path.resolve(project.directory), project.artifactDirectory, '产物目录');
+    const stat = await fs.stat(outputDirectory).catch(() => undefined);
+    throwIfCancelled(signal);
+    if (!stat?.isDirectory()) throw new Error(`构建产物目录不存在：${outputDirectory}`);
+    await assertNoSymlinks(outputDirectory, signal);
+    for (const requiredFile of project.requiredFiles) {
+      throwIfCancelled(signal);
+      const requiredPath = resolveInside(outputDirectory, requiredFile, `产物必需文件 ${requiredFile}`);
+      const requiredStat = await fs.stat(requiredPath).catch(() => undefined);
+      throwIfCancelled(signal);
+      if (!requiredStat?.isFile()) throw new Error(`产物目录缺少必需文件：${requiredFile}`);
+    }
+    const sizeBytes = await directorySize(outputDirectory, signal);
+    throwIfCancelled(signal);
+    if (sizeBytes > maxBytes) throw new Error(`构建产物大小 ${sizeBytes} 字节超过限制 ${maxBytes} 字节`);
+    return { outputDirectory, sizeBytes };
+  }
+
+  async restoreArtifact(preparation: ArtifactPreparation, onProgress?: (message: string) => void): Promise<void> {
+    // Package-less static projects keep their existing artifact in place; it was never moved.
+    if (preparation.hadOutput && !preparation.backupDirectory) return;
+    const generatedBackup = `${preparation.outputDirectory}.fe-deployer-generated-${Date.now()}`;
+    if (await exists(preparation.outputDirectory)) {
+      onProgress?.(`暂存新生成的产物目录：${preparation.outputDirectory}`);
+      await crossDeviceRename(preparation.outputDirectory, generatedBackup, { onProgress });
+    }
+    if (preparation.backupDirectory && await exists(preparation.backupDirectory)) {
+      onProgress?.(`恢复原有产物目录：${preparation.outputDirectory}`);
+      await crossDeviceRename(preparation.backupDirectory, preparation.outputDirectory, { onProgress });
+    }
+    if (await exists(generatedBackup)) await removeTree(generatedBackup, onProgress);
+  }
+
+  async discardOriginalArtifact(preparation: ArtifactPreparation): Promise<void> {
+    if (preparation.backupDirectory && await exists(preparation.backupDirectory)) await removeTree(preparation.backupDirectory);
+  }
+
+  async cleanupDependencies(
+    preparation: ArtifactPreparation,
+    restoreDependencies: boolean,
+    onProgress?: (message: string) => void,
+  ): Promise<void> {
+    if (!restoreDependencies) return;
+    if (preparation.dependenciesBackupDirectory && await exists(preparation.dependenciesBackupDirectory)) {
+      const generatedBackup = `${preparation.nodeModulesDirectory}.fe-deployer-generated-${Date.now()}`;
+      if (await exists(preparation.nodeModulesDirectory)) {
+        onProgress?.(`暂存新安装的依赖目录：${preparation.nodeModulesDirectory}`);
+        await crossDeviceRename(preparation.nodeModulesDirectory, generatedBackup, { onProgress });
+      }
+      onProgress?.(`恢复原有依赖目录：${preparation.nodeModulesDirectory}`);
+      await crossDeviceRename(preparation.dependenciesBackupDirectory, preparation.nodeModulesDirectory, { onProgress });
+      if (await exists(generatedBackup)) await removeTree(generatedBackup, onProgress);
+    } else if (!preparation.hadNodeModules && await exists(preparation.nodeModulesDirectory)) {
+      onProgress?.(`清理本次生成的依赖目录：${preparation.nodeModulesDirectory}`);
+      await removeTree(preparation.nodeModulesDirectory);
+    }
+  }
+
+  private async run(spec: CommandSpec, cwd: string, options: BuildRunOptions): Promise<void> {
+    const result = await this.runner.run(spec, {
+      cwd,
+      signal: options.signal,
+      onOutput: (chunk, stream) => options.onOutput?.(`${stream === 'stderr' ? '[stderr] ' : ''}${chunk}`),
+    });
+    if (result.code !== 0) {
+      const detail = result.stderr.trim() || result.stdout.trim() || `退出码 ${result.code}`;
+      throw new Error(`命令执行失败：${formatCommand(spec)}\n${detail}${commandFailureHint(spec, result.code, detail)}`);
+    }
+  }
+}
+
+function commandFailureHint(spec: CommandSpec, code: number, detail: string): string {
+  if (process.platform !== 'win32' || code !== 9009) return '';
+  const manager = spec.program.replace(/\.(?:cmd|bat)$/iu, '').toLowerCase();
+  if (!['npm', 'npx', 'pnpm', 'yarn', 'bun', 'corepack'].includes(manager)) return '';
+  if (!/not recognized|不是内部或外部命令/iu.test(detail)) return '';
+  return `\n未找到 ${manager} 命令，请先安装并加入 PATH；使用 Corepack 管理 Yarn 时请执行“corepack enable”后重启本工具。`;
+}
+
+async function resolvePackageManager(directory: string, requested: ProjectConfig['packageManager']): Promise<'npm' | 'pnpm' | 'yarn' | 'bun'> {
+  if (requested !== 'auto') return requested;
+  try {
+    const packageJson = JSON.parse(await fs.readFile(path.join(directory, 'package.json'), 'utf8')) as { packageManager?: string };
+    const packageManager = packageJson.packageManager?.split('@')[0];
+    if (packageManager === 'npm' || packageManager === 'pnpm' || packageManager === 'yarn' || packageManager === 'bun') return packageManager;
+  } catch {
+    // Fall back to lockfile detection.
+  }
+  if (await exists(path.join(directory, 'pnpm-lock.yaml'))) return 'pnpm';
+  if (await exists(path.join(directory, 'yarn.lock'))) return 'yarn';
+  if (await exists(path.join(directory, 'bun.lockb')) || await exists(path.join(directory, 'bun.lock'))) return 'bun';
+  return 'npm';
+}
+
+function normaliseCommand(
+  command: CommandSpec,
+  manager: Exclude<ProjectConfig['packageManager'], 'auto'>,
+  purpose: 'install' | 'build',
+  yarnInstallFlag: '--immutable' | '--frozen-lockfile' | undefined = '--immutable',
+): CommandSpec {
+  const args = [...command.args];
+  if (command.program !== 'npm' && command.program !== 'pnpm' && command.program !== 'yarn' && command.program !== 'bun') return { ...command, args };
+  if (purpose === 'install' && command.program === 'npm' && args.length === 1 && args[0] === 'ci' && manager !== 'npm') {
+    if (manager === 'pnpm') return { ...command, program: manager, args: ['install', '--frozen-lockfile'] };
+    if (manager === 'yarn') return { ...command, program: manager, args: ['install', yarnInstallFlag] };
+    if (manager === 'bun') return { ...command, program: manager, args: ['install', '--frozen-lockfile'] };
+  }
+  if (purpose === 'build' && command.program === 'npm' && args[0] === 'run' && manager !== 'npm') {
+    return { ...command, program: manager };
+  }
+  return { ...command, program: command.program || manager, args };
+}
+
+/**
+ * Yarn classic (1.x) uses --frozen-lockfile; Yarn Berry (2+) uses --immutable.
+ * The default config starts with npm ci, so this distinction matters when the
+ * project is auto-detected from yarn.lock.
+ */
+async function resolveYarnInstallFlag(directory: string): Promise<'--immutable' | '--frozen-lockfile'> {
+  try {
+    const packageJson = JSON.parse(await fs.readFile(path.join(directory, 'package.json'), 'utf8')) as { packageManager?: string };
+    const match = /^yarn@(\d+)/iu.exec(packageJson.packageManager || '');
+    if (match && Number(match[1]) >= 2) return '--immutable';
+  } catch {
+    // Fall through to the Yarn project marker checks.
+  }
+  if (await exists(path.join(directory, '.yarnrc.yml')) || await exists(path.join(directory, '.yarn', 'releases'))) {
+    return '--immutable';
+  }
+  return '--frozen-lockfile';
+}
+
+async function directorySize(directory: string, signal?: AbortSignal): Promise<number> {
+  throwIfCancelled(signal);
+  const entries = await fs.readdir(directory, { withFileTypes: true });
+  let total = 0;
+  for (const entry of entries) {
+    throwIfCancelled(signal);
+    const item = path.join(directory, entry.name);
+    if (entry.isDirectory()) total += await directorySize(item, signal);
+    else if (entry.isFile()) {
+      total += (await fs.stat(item)).size;
+      throwIfCancelled(signal);
+    }
+  }
+  return total;
+}
+
+async function assertNoSymlinks(directory: string, signal?: AbortSignal): Promise<void> {
+  throwIfCancelled(signal);
+  const entries = await fs.readdir(directory, { withFileTypes: true });
+  for (const entry of entries) {
+    throwIfCancelled(signal);
+    const item = path.join(directory, entry.name);
+    const stat = await fs.lstat(item);
+    if (stat.isSymbolicLink()) throw new Error(`产物目录不能包含符号链接：${item}`);
+    if (stat.isDirectory()) await assertNoSymlinks(item, signal);
+  }
+}
+
+async function exists(filePath: string): Promise<boolean> {
+  return fs.stat(filePath).then(() => true).catch(() => false);
+}
+
+export async function removeTree(filePath: string, onProgress?: (message: string) => void): Promise<void> {
+  await withProgressHeartbeat(
+    () => fs.rm(filePath, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }),
+    onProgress,
+    `清理目录仍在进行：${path.basename(filePath)}`,
+  );
+}
+
+/**
+ * fs.rename() 不支持跨磁盘/跨文件系统移动（会抛 EXDEV）。
+ * 此函数先尝试 rename，失败后回退到「复制 + 删除」。
+ */
+export async function crossDeviceRename(
+  source: string,
+  destination: string,
+  options: CrossDeviceRenameOptions = {},
+): Promise<void> {
+  throwIfCancelled(options.signal);
+  const destinationExisted = await exists(destination);
+  try {
+    await fs.rename(source, destination);
+  } catch (error: unknown) {
+    if (error && typeof error === 'object' && 'code' in error && (error as { code: string }).code === 'EXDEV') {
+      options.onProgress?.(`跨磁盘暂存，正在复制：${source}`);
+      try {
+        await withProgressHeartbeat(
+          () => fs.cp(source, destination, { recursive: true }),
+          options.onProgress,
+          `复制目录仍在进行：${path.basename(source)}`,
+        );
+        throwIfCancelled(options.signal);
+        await withProgressHeartbeat(
+          () => fs.rm(source, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }),
+          options.onProgress,
+          `清理原目录仍在进行：${path.basename(source)}`,
+        );
+      } catch (copyError) {
+        // A failed copy must not leave a partially copied destination that can
+        // be mistaken for a valid backup on the next recovery attempt.
+        if (!destinationExisted) await removeTree(destination).catch(() => undefined);
+        throw copyError;
+      }
+    } else {
+      throw error;
+    }
+  }
+}
+
+async function withProgressHeartbeat<T>(
+  operation: () => Promise<T>,
+  onProgress: ((message: string) => void) | undefined,
+  message: string,
+): Promise<T> {
+  if (!onProgress) return operation();
+  const startedAt = Date.now();
+  const timer = setInterval(() => {
+    const elapsedSeconds = Math.floor((Date.now() - startedAt) / 1000);
+    try {
+      onProgress(`${message}（已持续 ${elapsedSeconds} 秒）`);
+    } catch {
+      // Progress reporting must never abort a filesystem operation.
+    }
+  }, 5000);
+  timer.unref?.();
+  try {
+    return await operation();
+  } finally {
+    clearInterval(timer);
+  }
+}
+
+export function createReleaseId(branch: string | undefined, commit: string | undefined, volatile = false): string {
+  const branchPart = safeFileName(branch || 'workspace');
+  const commitPart = safeFileName((commit || 'no-commit').slice(0, 12));
+  // A clean commit is immutable, so the same source revision can reuse an
+  // existing remote release and skip a second upload. Workspace builds and
+  // dirty repositories retain a timestamp to avoid reusing mutable output.
+  const suffix = !commit || volatile ? `-${Date.now()}` : '';
+  return `${branchPart}-${commitPart}${suffix}`;
+}
+
+const DEPENDENCY_MARKER = '.fe-deployer-dependency.json';
+
+async function shouldReuseDependencies(
+  nodeModulesDirectory: string,
+  policy: DependencyInstallPolicy,
+  fingerprint: string | undefined,
+): Promise<boolean> {
+  if (policy === 'always' || !(await exists(nodeModulesDirectory))) return false;
+  if (policy === 'ifMissing') return true;
+  return Boolean(fingerprint && await dependencyMarkerMatches(nodeModulesDirectory, fingerprint));
+}
+
+async function dependencyMarkerMatches(nodeModulesDirectory: string, fingerprint: string): Promise<boolean> {
+  try {
+    const marker = JSON.parse(await fs.readFile(path.join(nodeModulesDirectory, DEPENDENCY_MARKER), 'utf8')) as { fingerprint?: unknown };
+    return marker.fingerprint === fingerprint;
+  } catch {
+    return false;
+  }
+}
+
+async function writeDependencyMarker(nodeModulesDirectory: string, fingerprint: string): Promise<void> {
+  await fs.mkdir(nodeModulesDirectory, { recursive: true });
+  const markerPath = path.join(nodeModulesDirectory, DEPENDENCY_MARKER);
+  const temporaryPath = `${markerPath}.tmp-${randomUUID().slice(0, 8)}`;
+  await fs.writeFile(temporaryPath, `${JSON.stringify({ fingerprint, generatedAt: new Date().toISOString() })}\n`, 'utf8');
+  await fs.rename(temporaryPath, markerPath);
+}
+
+export async function calculateDependencyFingerprint(directory: string, project: ProjectConfig): Promise<string> {
+  const hash = createHash('sha256');
+  hash.update(`node=${process.version}\nplatform=${process.platform}\narch=${process.arch}\n`);
+  hash.update(`${JSON.stringify(project.install)}\n`);
+  const files = [
+    'package.json',
+    'package-lock.json',
+    'npm-shrinkwrap.json',
+    'pnpm-lock.yaml',
+    'yarn.lock',
+    'bun.lockb',
+    'bun.lock',
+  ];
+  for (const file of files) {
+    const filePath = path.join(directory, file);
+    try {
+      hash.update(`${file}\n`);
+      hash.update(await fs.readFile(filePath));
+    } catch {
+      hash.update(`${file}:missing\n`);
+    }
+  }
+  return hash.digest('hex');
+}
+
+function throwIfCancelled(signal: AbortSignal | undefined): void {
+  if (signal?.aborted) throw new UserFacingError('cancelled', '操作已取消');
+}
