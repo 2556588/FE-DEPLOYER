@@ -294,6 +294,7 @@ export function resolveExecutable(program: string): string {
   if (program.toLowerCase() === 'yarn') return 'yarn.cmd';
   if (program.toLowerCase() === 'bun') return 'bun.exe';
   if (program.toLowerCase() === 'corepack') return 'corepack.cmd';
+  if (program.toLowerCase() === 'gradlew') return 'gradlew.bat';
   return program;
 }
 

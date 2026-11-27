@@ -6,6 +6,7 @@ const pathSchema = z.string().max(4096);
 const commandSchema = z.object({
   program: z.string().min(1).max(256),
   args: z.array(z.string().max(4096)).max(128),
+  cwd: z.string().max(1024).optional(),
   env: z.record(z.string(), z.string().max(4096)).optional(),
 }).passthrough();
 const sourceSchema = z.object({
@@ -20,13 +21,15 @@ const sourceSchema = z.object({
   restoreOriginalBranch: z.boolean(),
   restoreDependencies: z.boolean(),
   artifactPolicy: z.enum(['preserve', 'clean']),
-  dependencyInstallPolicy: z.enum(['always', 'ifMissing', 'ifLockChanged']),
+  dependencyInstallPolicy: z.enum(['always', 'ifMissing', 'ifLockChanged', 'never']),
   allowTemporaryChange: z.boolean(),
   includeUncommittedChanges: z.boolean(),
   submodules: z.boolean(),
   allowedRefs: z.array(z.string().max(512)).max(100).optional(),
 }).strip();
 const projectSchema = z.object({
+  type: z.enum(['web', 'nextjs', 'reactNative']).optional(),
+  nextOutputMode: z.enum(['standalone', 'staticExport']).optional(),
   directory: pathSchema,
   packageManager: z.enum(['auto', 'npm', 'pnpm', 'yarn', 'bun']),
   installDependencies: z.boolean(),
@@ -61,6 +64,7 @@ const deploymentSchema = z.object({
   keepReleases: z.number().int().min(0).max(10000),
   healthCheck: healthCheckSchema,
   maxArtifactBytes: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
+  remoteRestartCommand: z.string().max(4096).optional(),
 }).passthrough();
 
 export const publicDeployConfigSchema = z.object({

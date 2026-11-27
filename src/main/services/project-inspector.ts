@@ -1,9 +1,16 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import type { ProjectInspection } from '../../shared/config-types';
+import type { NextjsOutputMode, ProjectInspection, ProjectType } from '../../shared/config-types';
 import { GitService } from './git-service';
 
 const BUILD_DIRECTORY_CANDIDATES = ['build', 'dist', 'out', 'public'];
+
+const NEXT_CONFIG_CANDIDATES = ['next.config.mjs', 'next.config.js', 'next.config.ts', 'next.config.cjs'];
+
+interface DetectedProjectType {
+  type: ProjectType;
+  nextOutputMode?: NextjsOutputMode;
+}
 
 export class ProjectInspector {
   constructor(private readonly git: GitService = new GitService()) {}
@@ -39,7 +46,12 @@ export class ProjectInspector {
     }
 
     const packagePath = path.join(absolute, 'package.json');
-    let packageJson: { scripts?: Record<string, unknown>; packageManager?: string } | undefined;
+    let packageJson: {
+      scripts?: Record<string, unknown>;
+      packageManager?: string;
+      dependencies?: Record<string, unknown>;
+      devDependencies?: Record<string, unknown>;
+    } | undefined;
     try {
       packageJson = JSON.parse(await fs.readFile(packagePath, 'utf8')) as typeof packageJson;
     } catch {
@@ -56,12 +68,15 @@ export class ProjectInspector {
     }
 
     const gitInfo = await this.git.tryGetStatus(absolute);
+    const detectedType = await detectProjectType(absolute, packageJson);
     return {
       exists: true,
       isDirectory: true,
       packageJsonExists: Boolean(packageJson),
       isGitRepository: Boolean(gitInfo),
       packageManager: await detectPackageManager(absolute, packageJson),
+      suggestedType: detectedType?.type,
+      suggestedNextOutputMode: detectedType?.nextOutputMode,
       availableBuildScripts: packageJson?.scripts
         ? Object.keys(packageJson.scripts).filter((name) => name.toLowerCase().includes('build'))
         : [],
@@ -73,6 +88,36 @@ export class ProjectInspector {
       warnings: buildWarnings(packageJson, gitInfo),
     };
   }
+}
+
+async function detectProjectType(
+  directory: string,
+  packageJson: { dependencies?: Record<string, unknown>; devDependencies?: Record<string, unknown> } | undefined,
+): Promise<DetectedProjectType | undefined> {
+  const dependencies = { ...packageJson?.dependencies, ...packageJson?.devDependencies };
+  if ('react-native' in dependencies) return { type: 'reactNative' };
+  if ('next' in dependencies) {
+    for (const candidate of NEXT_CONFIG_CANDIDATES) {
+      const configPath = path.join(directory, candidate);
+      try {
+        if (!(await fs.stat(configPath)).isFile()) continue;
+        return { type: 'nextjs', nextOutputMode: await detectNextOutputMode(configPath) };
+      } catch {
+        // Candidate does not exist.
+      }
+    }
+  }
+  return undefined;
+}
+
+async function detectNextOutputMode(configPath: string): Promise<NextjsOutputMode | undefined> {
+  try {
+    const text = await fs.readFile(configPath, 'utf8');
+    if (/output\s*:\s*['"]export['"]/u.test(text)) return 'staticExport';
+  } catch {
+    // 配置文件读取失败时按未检测处理，由用户在界面手动选择输出模式。
+  }
+  return undefined;
 }
 
 async function detectPackageManager(

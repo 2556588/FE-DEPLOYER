@@ -1,7 +1,5 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
-  "$id": "https://loongin.local/schemas/fe-deploy.schema.json",
-  "title": "Frontend Deployer Configuration",
   "type": "object",
   "properties": {
     "$schema": {
@@ -117,7 +115,8 @@
           "enum": [
             "always",
             "ifMissing",
-            "ifLockChanged"
+            "ifLockChanged",
+            "never"
           ]
         },
         "allowTemporaryChange": {
@@ -160,6 +159,7 @@
     },
     "project": {
       "default": {
+        "type": "web",
         "directory": "",
         "packageManager": "auto",
         "installDependencies": true,
@@ -183,6 +183,22 @@
       },
       "type": "object",
       "properties": {
+        "type": {
+          "default": "web",
+          "type": "string",
+          "enum": [
+            "web",
+            "nextjs",
+            "reactNative"
+          ]
+        },
+        "nextOutputMode": {
+          "type": "string",
+          "enum": [
+            "standalone",
+            "staticExport"
+          ]
+        },
         "directory": {
           "default": "",
           "type": "string"
@@ -221,6 +237,9 @@
                 "type": "string"
               }
             },
+            "cwd": {
+              "type": "string"
+            },
             "env": {
               "type": "object",
               "propertyNames": {
@@ -257,6 +276,9 @@
                 "type": "string"
               }
             },
+            "cwd": {
+              "type": "string"
+            },
             "env": {
               "type": "object",
               "propertyNames": {
@@ -291,6 +313,7 @@
         }
       },
       "required": [
+        "type",
         "directory",
         "packageManager",
         "installDependencies",
@@ -473,6 +496,9 @@
           "type": "integer",
           "exclusiveMinimum": 0,
           "maximum": 9007199254740991
+        },
+        "remoteRestartCommand": {
+          "type": "string"
         }
       },
       "required": [
@@ -501,5 +527,7 @@
     "server",
     "deployment"
   ],
-  "additionalProperties": {}
+  "additionalProperties": {},
+  "$id": "https://loongin.local/schemas/fe-deploy.schema.json",
+  "title": "Frontend Deployer Configuration"
 }

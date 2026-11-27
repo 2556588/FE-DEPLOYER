@@ -13,6 +13,7 @@ import type {
 } from '../../shared/config-types';
 import { assertSafeRelativePath, assertSafeRemotePath, resolveInside } from '../../shared/path-utils';
 import { errorMessage, UserFacingError } from '../../shared/errors';
+import { resolveNextjsOutputMode } from '../../shared/config-schema';
 import { ArchiveService } from './archive-service';
 import { BuildService, createArtifactReleaseId, createReleaseId, removeTree, type ArtifactPreparation } from './build-service';
 import { GitService } from './git-service';
@@ -136,6 +137,7 @@ export class DeploymentOrchestrator {
     let remotePreparePromise: Promise<RemoteDeploymentState> | undefined;
     let resultStatus: DeploymentResult['status'] = 'failed';
     let failureMessage = '';
+    const restartCommand = config.deployment.remoteRestartCommand?.trim() || undefined;
 
     try {
       progress('validating', '校验项目、分支、产物目录和服务器参数', 3);
@@ -197,6 +199,11 @@ export class DeploymentOrchestrator {
       }
       throwIfCancelled(options.signal);
 
+      // Next.js standalone 的发布 payload 在会话目录内单独组装，项目里的 .next 只是可再生的构建输出，
+      // 没有必要整体暂存/恢复，统一按“清理旧产物”处理；
+      // 静态导出（out/）与 Web 类型一致，走常规产物备份流程。
+      const nextjsAssembly = (config.project.type || 'web') === 'nextjs'
+        && resolveNextjsOutputMode(config.project) === 'standalone';
       progress('backing-up-artifact', config.source.artifactPolicy === 'clean'
         ? '清理旧产物目录，避免不同分支产物混用'
         : '暂存原有产物目录，避免不同分支产物混用', 20);
@@ -206,14 +213,18 @@ export class DeploymentOrchestrator {
         config.source.restoreDependencies,
         options.signal,
         (message) => progress('backing-up-artifact', message, 20),
-        config.source.artifactPolicy,
+        nextjsAssembly ? 'clean' : config.source.artifactPolicy,
         config.source.dependencyInstallPolicy,
       );
       dependencyCacheHit = preparation.dependenciesReused;
       state = { ...state, artifactBackupDirectory: preparation.backupDirectory, dependenciesBackupDirectory: preparation.dependenciesBackupDirectory, artifactDirectory: preparation.outputDirectory, phase: 'artifact-prepared' };
       journal = await this.dependencies.recovery.update(journal, { state });
 
-      progress('installing', config.project.installDependencies === false ? '跳过依赖安装（已配置为不安装项目依赖）' : '安装项目依赖', 25);
+      progress('installing',
+        config.project.installDependencies === false
+          ? '跳过依赖安装（已配置为不安装项目依赖）'
+          : config.source.dependencyInstallPolicy === 'never' ? '跳过依赖安装（策略为从不安装）' : '安装项目依赖',
+        25);
       let buildStarted = false;
       await this.build.installAndBuild({
         project: config.project,
@@ -229,7 +240,21 @@ export class DeploymentOrchestrator {
         onOutput: (message) => progress(buildStarted ? 'building' : 'installing', message, buildStarted ? 42 : 28),
       });
       throwIfCancelled(options.signal);
-      const validation = await this.build.validateArtifact(config.project, config.deployment.maxArtifactBytes, options.signal);
+      // Next.js 不预校验 .next（必需文件在组装后的 payload 里，且 .next 体积大、无需统计大小），
+      // 组装 standalone payload 时会自行校验 standalone/static 目录存在。
+      const validation = nextjsAssembly
+        ? await (async (): Promise<{ outputDirectory: string; sizeBytes: number }> => {
+          progress('building', '组装 Next.js standalone 发布目录', 48);
+          const payloadDirectory = await this.build.assembleNextjsStandalone(config.project, sessionDirectory, options.signal, (message) => progress('building', message, 48));
+          return this.build.validateArtifactDirectory(
+            payloadDirectory,
+            config.project.requiredFiles,
+            config.deployment.maxArtifactBytes,
+            options.signal,
+            { allowSymlinks: true },
+          );
+        })()
+        : await this.build.validateArtifact(config.project, config.deployment.maxArtifactBytes, options.signal);
       artifactBytes = validation.sizeBytes;
       if (gitAvailable && state?.targetCommit) {
         await this.build.assertSourceCommit(this.git, state, options.signal);
@@ -319,6 +344,10 @@ export class DeploymentOrchestrator {
       }
       remoteReleaseReused = remoteState.releaseReused;
       throwIfCancelled(options.signal);
+      if (restartCommand && supportsRestartService(this.remote)) {
+        progress('deploying', '执行远程服务重启命令', 91);
+        await this.remote.restartService(connection, restartCommand, options.signal);
+      }
       progress('health-checking', '执行发布后健康检查', 94);
       await this.remote.healthCheck(config.deployment.healthCheck, options.signal);
       throwIfCancelled(options.signal);
@@ -394,6 +423,12 @@ export class DeploymentOrchestrator {
           try {
             progress('rolling-back', cancelled ? '任务已取消，正在远程回滚' : '健康检查失败，正在远程回滚', undefined);
             await this.remote.rollback(connection, remoteState);
+            if (restartCommand && supportsRestartService(this.remote)) {
+              // 回滚后旧版本文件已恢复，重启一次让旧进程加载回滚后的内容。
+              await this.remote.restartService(connection, restartCommand).catch((restartError) => {
+                failureMessage += `；重启旧版本服务失败：${errorMessage(restartError)}`;
+              });
+            }
             resultStatus = 'rolledBack';
           } catch (rollbackError) {
             failureMessage += `；远程回滚失败：${errorMessage(rollbackError)}`;
@@ -447,6 +482,10 @@ export function resolveSessionRoot(projectDirectory: string, fallbackWorkDirecto
   const fallbackRoot = path.parse(fallbackPath).root;
   if (projectRoot.toLowerCase() === fallbackRoot.toLowerCase()) return fallbackPath;
   return path.join(path.dirname(projectPath), '.fe-deployer-sessions');
+}
+
+function supportsRestartService(remote: RemoteDeployService): boolean {
+  return typeof (remote as Partial<RemoteDeployService>).restartService === 'function';
 }
 
 export function validateConfig(config: StoredDeployConfig): void {

@@ -20,6 +20,10 @@ declare const MAIN_WINDOW_PRELOAD_WEBPACK_ENTRY: string;
 
 const ownsSingleInstance = !started && app.requestSingleInstanceLock();
 
+// Windows 系统通知依赖 AppUserModelId；不设置时打包后的发布结果通知不会弹出。
+// Squirrel 安装器生成的快捷方式以可执行文件路径作为 AUMID，因此使用 process.execPath。
+if (process.platform === 'win32') app.setAppUserModelId(process.execPath);
+
 let handlersRegistered = false;
 
 async function createWindow(): Promise<void> {

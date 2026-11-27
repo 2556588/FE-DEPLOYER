@@ -7,15 +7,31 @@ export type CheckoutMode =
 
 export type PackageManager = 'auto' | 'npm' | 'pnpm' | 'yarn' | 'bun';
 
+/**
+ * web：普通前端站点（Vite/CRA/Umi 等，产物为静态目录）。
+ * nextjs：Next.js 项目，按 nextOutputMode 支持 standalone（Node 服务）或 staticExport（纯静态 out 目录）。
+ * reactNative：React Native 项目，通过 Gradle 打出 APK 后上传服务器供下载安装。
+ */
+export type ProjectType = 'web' | 'nextjs' | 'reactNative';
+
+/**
+ * Next.js 的两种发布形态：
+ * - standalone：构建后组装 .next/standalone 发布目录，远端以 Node 进程运行 server.js。
+ * - staticExport：next.config 设置 output: 'export'，构建产出纯静态 out 目录，按静态站点发布。
+ */
+export type NextjsOutputMode = 'standalone' | 'staticExport';
+
 export type ArtifactPolicy = 'preserve' | 'clean';
 
-export type DependencyInstallPolicy = 'always' | 'ifMissing' | 'ifLockChanged';
+export type DependencyInstallPolicy = 'always' | 'ifMissing' | 'ifLockChanged' | 'never';
 
 export type DeploymentStrategy = 'replace' | 'atomic' | 'merge' | 'inplace';
 
 export interface CommandSpec {
   program: string;
   args: string[];
+  /** 相对于项目目录的执行工作目录，例如 React Native 的 android。 */
+  cwd?: string;
   env?: Record<string, string>;
 }
 
@@ -39,6 +55,10 @@ export interface SourceConfig {
 }
 
 export interface ProjectConfig {
+  /** 项目类型；缺省按 web 处理（schema 解析时默认填充 web）。 */
+  type?: ProjectType;
+  /** 仅 type=nextjs 时有效；缺省按 standalone 处理。 */
+  nextOutputMode?: NextjsOutputMode;
   directory: string;
   packageManager: PackageManager;
   installDependencies: boolean;
@@ -86,6 +106,8 @@ export interface DeploymentConfig {
   keepReleases: number;
   healthCheck: HealthCheckConfig;
   maxArtifactBytes: number;
+  /** 发布目录切换完成后通过 SSH 执行的命令（例如 pm2/systemd 重启），用于 Next.js 等需要 Node 进程的项目。 */
+  remoteRestartCommand?: string;
 }
 
 export interface StoredDeployConfig {
@@ -143,6 +165,8 @@ export interface ProjectInspection {
   packageJsonExists: boolean;
   isGitRepository: boolean;
   packageManager?: Exclude<PackageManager, 'auto'>;
+  suggestedType?: ProjectType;
+  suggestedNextOutputMode?: NextjsOutputMode;
   availableBuildScripts: string[];
   detectedArtifactDirectories: string[];
   currentBranch?: string;

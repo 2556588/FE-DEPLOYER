@@ -152,28 +152,32 @@ export class BuildService {
     if (options.project.installDependencies === false) {
       options.onOutput?.('已配置为不安装项目依赖，跳过依赖安装，直接使用现有 node_modules 构建。');
     } else {
-      const yarnInstallFlag = manager === 'yarn' ? await resolveYarnInstallFlag(projectDirectory) : undefined;
-      const installSpec = normaliseCommand(options.project.install, manager, 'install', yarnInstallFlag);
       const dependencyPolicy = options.dependencyInstallPolicy || 'always';
-      const dependencyRuntime = dependencyPolicy === 'ifLockChanged'
-        ? options.dependencyRuntime || await this.collectDependencyRuntime(projectDirectory, manager, options.signal)
-        : undefined;
-      const dependencyFingerprint = dependencyRuntime
-        ? await calculateDependencyFingerprint(projectDirectory, options.project, dependencyRuntime)
-        : undefined;
-      const canReuseDependencies = await shouldReuseDependencies(
-        path.join(projectDirectory, 'node_modules'),
-        dependencyPolicy,
-        dependencyFingerprint,
-      );
-      if (canReuseDependencies) {
-        options.onOutput?.('依赖指纹未变化，跳过依赖安装。');
+      if (dependencyPolicy === 'never') {
+        options.onOutput?.('依赖安装策略为“从不安装”，跳过依赖安装，直接使用现有 node_modules 构建。');
       } else {
-        options.onOutput?.(`执行依赖安装：${formatCommand(installSpec)}`);
-        throwIfCancelled(options.signal);
-        await this.run(installSpec, projectDirectory, options);
-        if (dependencyPolicy === 'ifLockChanged' && dependencyFingerprint) {
-          await writeDependencyMarker(path.join(projectDirectory, 'node_modules'), dependencyFingerprint);
+        const yarnInstallFlag = manager === 'yarn' ? await resolveYarnInstallFlag(projectDirectory) : undefined;
+        const installSpec = normaliseCommand(options.project.install, manager, 'install', yarnInstallFlag);
+        const dependencyRuntime = dependencyPolicy === 'ifLockChanged'
+          ? options.dependencyRuntime || await this.collectDependencyRuntime(projectDirectory, manager, options.signal)
+          : undefined;
+        const dependencyFingerprint = dependencyRuntime
+          ? await calculateDependencyFingerprint(projectDirectory, options.project, dependencyRuntime)
+          : undefined;
+        const canReuseDependencies = await shouldReuseDependencies(
+          path.join(projectDirectory, 'node_modules'),
+          dependencyPolicy,
+          dependencyFingerprint,
+        );
+        if (canReuseDependencies) {
+          options.onOutput?.('依赖指纹未变化，跳过依赖安装。');
+        } else {
+          options.onOutput?.(`执行依赖安装：${formatCommand(installSpec)}`);
+          throwIfCancelled(options.signal);
+          await this.run(installSpec, projectDirectory, options);
+          if (dependencyPolicy === 'ifLockChanged' && dependencyFingerprint) {
+            await writeDependencyMarker(path.join(projectDirectory, 'node_modules'), dependencyFingerprint);
+          }
         }
       }
     }
@@ -184,13 +188,83 @@ export class BuildService {
   }
 
   async validateArtifact(project: ProjectConfig, maxBytes: number, signal?: AbortSignal): Promise<{ outputDirectory: string; sizeBytes: number }> {
-    throwIfCancelled(signal);
     const outputDirectory = resolveInside(path.resolve(project.directory), project.artifactDirectory, '产物目录');
+    return this.validateArtifactDirectory(outputDirectory, project.requiredFiles, maxBytes, signal);
+  }
+
+  /**
+   * 组装 Next.js standalone 发布目录：
+   * .next/standalone + .next/static + public → 会话目录内的独立 payload。
+   * 远端以 Node 进程运行其中的 server.js。
+   */
+  async assembleNextjsStandalone(
+    project: ProjectConfig,
+    sessionDirectory: string,
+    signal?: AbortSignal,
+    onProgress?: (message: string) => void,
+  ): Promise<string> {
+    throwIfCancelled(signal);
+    const projectDirectory = path.resolve(project.directory);
+    const buildOutputDirectory = resolveInside(projectDirectory, project.artifactDirectory || '.next', '产物目录');
+    const standaloneDirectory = path.join(buildOutputDirectory, 'standalone');
+    if (!await exists(standaloneDirectory)) {
+      throw new UserFacingError(
+        'nextjs-standalone-missing',
+        `未找到 Next.js standalone 输出：${standaloneDirectory}\n请在 next.config 中设置 output: 'standalone' 后重新构建；如果项目使用的是静态导出（output: 'export'），请把输出模式切换为“静态导出”。`,
+      );
+    }
+    const staticDirectory = path.join(buildOutputDirectory, 'static');
+    if (!await exists(staticDirectory)) {
+      throw new UserFacingError('nextjs-static-missing', `未找到 Next.js 静态资源目录：${staticDirectory}，standalone 部署需要 .next/static。`);
+    }
+    const payloadDirectory = path.join(sessionDirectory, 'nextjs-standalone');
+    await removeTree(payloadDirectory);
+    onProgress?.(`复制 standalone 输出到发布目录：${payloadDirectory}`);
+    await withProgressHeartbeat(
+      () => fs.cp(standaloneDirectory, payloadDirectory, { recursive: true }),
+      onProgress,
+      `复制 standalone 目录仍在进行：${path.basename(standaloneDirectory)}`,
+    );
+    throwIfCancelled(signal);
+    onProgress?.('合并 .next/static 到发布目录');
+    const payloadStaticDirectory = path.join(payloadDirectory, '.next', 'static');
+    await fs.mkdir(path.dirname(payloadStaticDirectory), { recursive: true });
+    await withProgressHeartbeat(
+      () => fs.cp(staticDirectory, payloadStaticDirectory, { recursive: true }),
+      onProgress,
+      '复制 .next/static 仍在进行',
+    );
+    throwIfCancelled(signal);
+    const publicDirectory = path.join(projectDirectory, 'public');
+    if (await exists(publicDirectory)) {
+      onProgress?.('合并 public 目录到发布目录');
+      await withProgressHeartbeat(
+        () => fs.cp(publicDirectory, path.join(payloadDirectory, 'public'), { recursive: true }),
+        onProgress,
+        '复制 public 目录仍在进行',
+      );
+    }
+    throwIfCancelled(signal);
+    return payloadDirectory;
+  }
+
+  async validateArtifactDirectory(
+    outputDirectory: string,
+    requiredFiles: string[],
+    maxBytes: number,
+    signal?: AbortSignal,
+    options: { allowSymlinks?: boolean } = {},
+  ): Promise<{ outputDirectory: string; sizeBytes: number }> {
+    throwIfCancelled(signal);
     const stat = await fs.stat(outputDirectory).catch(() => undefined);
     throwIfCancelled(signal);
     if (!stat?.isDirectory()) throw new Error(`构建产物目录不存在：${outputDirectory}`);
-    await assertNoSymlinks(outputDirectory, signal);
-    for (const requiredFile of project.requiredFiles) {
+    if (!options.allowSymlinks) {
+      await assertNoSymlinks(outputDirectory, signal);
+    }
+    // pnpm 安装的 Next.js standalone 产物包含指向包仓库的相对符号链接，
+    // tar 会原样保留并在远端发布目录内解析，因此组装后的产物允许符号链接。
+    for (const requiredFile of requiredFiles) {
       throwIfCancelled(signal);
       const requiredPath = resolveInside(outputDirectory, requiredFile, `产物必需文件 ${requiredFile}`);
       const requiredStat = await fs.stat(requiredPath).catch(() => undefined);
@@ -247,7 +321,8 @@ export class BuildService {
     }
   }
 
-  private async run(spec: CommandSpec, cwd: string, options: BuildRunOptions): Promise<void> {
+  private async run(spec: CommandSpec, projectDirectory: string, options: BuildRunOptions): Promise<void> {
+    const cwd = resolveCommandCwd(projectDirectory, spec);
     const result = await this.runner.run(spec, {
       cwd,
       signal: options.signal,
@@ -291,6 +366,22 @@ export class BuildService {
   }
 }
 
+const GRADLEW_PROGRAM_PATTERN = /^(?:\.[\\/])?gradlew(?:\.bat)?$/iu;
+
+/**
+ * Gradle wrapper 的调用形式因平台而异：Windows 走 gradlew.bat，
+ * 类 Unix 系统必须用相对路径 ./gradlew（spawn 不会在 PATH 之外查找当前目录）。
+ */
+function normaliseGradleProgram(program: string): string | undefined {
+  if (!GRADLEW_PROGRAM_PATTERN.test(program)) return undefined;
+  return process.platform === 'win32' ? 'gradlew.bat' : './gradlew';
+}
+
+function resolveCommandCwd(projectDirectory: string, spec: CommandSpec): string {
+  if (!spec.cwd || !spec.cwd.trim()) return projectDirectory;
+  return resolveInside(projectDirectory, spec.cwd, `命令工作目录 ${spec.cwd}`);
+}
+
 function commandFailureHint(spec: CommandSpec, code: number, detail: string): string {
   if (process.platform !== 'win32' || code !== 9009) return '';
   const manager = spec.program.replace(/\.(?:cmd|bat)$/iu, '').toLowerCase();
@@ -320,6 +411,8 @@ function normaliseCommand(
   purpose: 'install' | 'build',
   yarnInstallFlag: '--immutable' | '--frozen-lockfile' | undefined = '--immutable',
 ): CommandSpec {
+  const gradleProgram = normaliseGradleProgram(command.program);
+  if (gradleProgram) return { ...command, program: gradleProgram, args: [...command.args] };
   const args = [...command.args];
   if (command.program !== 'npm' && command.program !== 'pnpm' && command.program !== 'yarn' && command.program !== 'bun') return { ...command, args };
   if (purpose === 'install' && command.program === 'npm' && args.length === 1 && args[0] === 'ci' && manager !== 'npm') {

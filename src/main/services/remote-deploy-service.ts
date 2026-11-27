@@ -356,6 +356,21 @@ export class RemoteDeployService {
     await writeStateManifest(connection, state);
   }
 
+  /**
+   * 发布目录切换完成后通过 SSH 执行用户配置的重启命令（例如 pm2/systemd），
+   * 用于 Next.js standalone 等以 Node 进程常驻的项目。
+   */
+  async restartService(connection: SshConnection, command: string, signal?: AbortSignal): Promise<void> {
+    throwIfCancelled(signal);
+    const trimmed = command.trim();
+    if (!trimmed) return;
+    const result = await connection.exec(trimmed, signal);
+    if (signal?.aborted) throwIfCancelled(signal);
+    if (result.code !== 0) {
+      throw new Error(`远程服务重启命令执行失败：${result.stderr || result.stdout}`);
+    }
+  }
+
   async healthCheck(config: HealthCheckConfig, signal?: AbortSignal): Promise<void> {
     throwIfCancelled(signal);
     if (!config.enabled) return;

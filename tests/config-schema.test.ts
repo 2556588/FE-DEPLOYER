@@ -1,6 +1,17 @@
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
-import { cloneConfig, CURRENT_CONFIG_SCHEMA_VERSION, DEFAULT_CONFIG, parseDeployConfig, safeParseDeployConfig } from '../src/shared/config-schema';
+import {
+  applyNextjsOutputMode,
+  applyProjectTypePreset,
+  cloneConfig,
+  CURRENT_CONFIG_SCHEMA_VERSION,
+  DEFAULT_CONFIG,
+  NEXTJS_OUTPUT_PRESETS,
+  parseDeployConfig,
+  PROJECT_TYPE_PRESETS,
+  resolveNextjsOutputMode,
+  safeParseDeployConfig,
+} from '../src/shared/config-schema';
 
 describe('deploy config schema', () => {
   it('defaults artifact and dependency policies for existing configurations', () => {
@@ -49,7 +60,7 @@ describe('deploy config schema', () => {
     const sourceProperties = (jsonSchema as { properties: { source: { properties: Record<string, { enum?: string[] }> } } }).properties.source.properties;
     expect(sourceProperties).not.toHaveProperty('provider');
     expect(sourceProperties.checkoutMode?.enum).toEqual(['switchCurrent', 'temporaryWorktree', 'currentWorkspace']);
-    expect(sourceProperties.dependencyInstallPolicy?.enum).toEqual(['always', 'ifMissing', 'ifLockChanged']);
+    expect(sourceProperties.dependencyInstallPolicy?.enum).toEqual(['always', 'ifMissing', 'ifLockChanged', 'never']);
     const deploymentProperties = (jsonSchema as { properties: { deployment: { properties: Record<string, { enum?: string[] }> } } }).properties.deployment.properties;
     expect(deploymentProperties.strategy?.enum).toEqual(['replace', 'atomic', 'merge', 'inplace']);
     expect(parseDeployConfig(DEFAULT_CONFIG).schemaVersion).toBe(jsonSchema.properties.schemaVersion?.default);
@@ -76,5 +87,110 @@ describe('deploy config schema', () => {
     const copy = cloneConfig(DEFAULT_CONFIG);
     copy.project.requiredFiles.push('release.json');
     expect(DEFAULT_CONFIG.project.requiredFiles).not.toContain('release.json');
+  });
+});
+
+describe('project type presets', () => {
+  it('accepts command working directories and remote restart commands', () => {
+    const config = parseDeployConfig({
+      ...DEFAULT_CONFIG,
+      id: 'react-native',
+      displayName: 'React Native',
+      project: {
+        ...DEFAULT_CONFIG.project,
+        type: 'reactNative',
+        build: { program: 'gradlew', args: ['assembleRelease'], cwd: 'android' },
+        artifactDirectory: 'android/app/build/outputs/apk/release',
+        requiredFiles: ['app-release.apk'],
+      },
+      deployment: { ...DEFAULT_CONFIG.deployment, remoteRestartCommand: 'pm2 restart app' },
+    });
+
+    expect(config.project.type).toBe('reactNative');
+    expect(config.project.build.cwd).toBe('android');
+    expect(config.deployment.remoteRestartCommand).toBe('pm2 restart app');
+  });
+
+  it('round-trips the next.js output mode and defaults it to standalone', () => {
+    const parsed = parseDeployConfig({
+      ...DEFAULT_CONFIG,
+      id: 'next-static',
+      displayName: 'Next Static',
+      project: { ...DEFAULT_CONFIG.project, type: 'nextjs', nextOutputMode: 'staticExport', artifactDirectory: 'out', requiredFiles: ['index.html'] },
+    });
+    expect(parsed.project.nextOutputMode).toBe('staticExport');
+
+    const legacy = parseDeployConfig({
+      ...DEFAULT_CONFIG,
+      id: 'next-legacy',
+      displayName: 'Next Legacy',
+      project: { ...DEFAULT_CONFIG.project, type: 'nextjs' },
+    });
+    expect(legacy.project.nextOutputMode).toBeUndefined();
+    expect(resolveNextjsOutputMode(legacy.project)).toBe('standalone');
+    expect(resolveNextjsOutputMode(parsed.project)).toBe('staticExport');
+
+    const invalid = safeParseDeployConfig({
+      ...DEFAULT_CONFIG,
+      id: 'next-bad-mode',
+      displayName: 'Next Bad Mode',
+      project: { ...DEFAULT_CONFIG.project, type: 'nextjs', nextOutputMode: 'server' },
+    });
+    expect(invalid.success).toBe(false);
+  });
+
+  it('rejects unknown project types', () => {
+    const result = safeParseDeployConfig({
+      ...DEFAULT_CONFIG,
+      id: 'bad-type',
+      displayName: 'Bad Type',
+      project: { ...DEFAULT_CONFIG.project, type: 'flutter' },
+    });
+    expect(result.success).toBe(false);
+  });
+
+  it('applies project type presets while preserving other fields', () => {
+    const project = applyProjectTypePreset(
+      { ...DEFAULT_CONFIG.project, directory: 'D:\\work\\mes-mobile', install: { program: 'yarn', args: ['install'] } },
+      'reactNative',
+    );
+
+    expect(project.type).toBe('reactNative');
+    expect(project.nextOutputMode).toBeUndefined();
+    expect(project.build).toEqual({ program: 'gradlew', args: ['assembleRelease'], cwd: 'android' });
+    expect(project.artifactDirectory).toBe('android/app/build/outputs/apk/release');
+    expect(project.requiredFiles).toEqual(['app-release.apk']);
+    expect(project.directory).toBe('D:\\work\\mes-mobile');
+    expect(project.install).toEqual({ program: 'yarn', args: ['install'] });
+  });
+
+  it('switches next.js output modes with matching artifact presets', () => {
+    expect(PROJECT_TYPE_PRESETS.nextjs.label).toBe('Next.js');
+    const project = applyProjectTypePreset({ ...DEFAULT_CONFIG.project, directory: 'D:\\work\\app' }, 'nextjs');
+    expect(project.nextOutputMode).toBe('standalone');
+    expect(project.artifactDirectory).toBe('.next');
+    expect(project.requiredFiles).toEqual(['server.js']);
+
+    const staticExport = applyNextjsOutputMode(project, 'staticExport');
+    expect(staticExport.nextOutputMode).toBe('staticExport');
+    expect(staticExport.artifactDirectory).toBe('out');
+    expect(staticExport.requiredFiles).toEqual(['index.html']);
+    expect(staticExport.build).toEqual(project.build);
+    expect(staticExport.directory).toBe(project.directory);
+    expect(NEXTJS_OUTPUT_PRESETS.staticExport.label).toContain('静态导出');
+
+    const standalone = applyNextjsOutputMode(staticExport, 'standalone');
+    expect(standalone.artifactDirectory).toBe('.next');
+    expect(standalone.requiredFiles).toEqual(['server.js']);
+  });
+
+  it('supports the never dependency install policy', () => {
+    const config = parseDeployConfig({
+      ...DEFAULT_CONFIG,
+      id: 'never-install',
+      displayName: 'Never Install',
+      source: { ...DEFAULT_CONFIG.source, dependencyInstallPolicy: 'never' },
+    });
+    expect(config.source.dependencyInstallPolicy).toBe('never');
   });
 });

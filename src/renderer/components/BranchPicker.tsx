@@ -73,7 +73,9 @@ export function BranchPicker({
           }
         }}
       />
-      <button type="button" className="branch-toggle" aria-label={open ? '收起分支列表' : '展开分支列表'} aria-expanded={open} onMouseDown={(event) => event.preventDefault()} onClick={() => { if (open) closeAndRestore(); else { setDraft(value); setOpen(true); } }}>⌄</button>
+      <button type="button" className="branch-toggle" aria-label={open ? '收起分支列表' : '展开分支列表'} aria-expanded={open} onMouseDown={(event) => event.preventDefault()} onClick={() => { if (open) closeAndRestore(); else { setDraft(value); setOpen(true); } }}>
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6" /></svg>
+      </button>
     </div>
     {open && <div className="branch-menu" role="listbox" aria-label="分支列表">
       <div className="branch-menu-head"><span>可用分支</span><button type="button" className="text-button" onClick={onRefresh}>刷新</button></div>

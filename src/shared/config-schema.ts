@@ -3,7 +3,9 @@ import type {
   CommandSpec,
   DeploymentConfig,
   DeploymentStrategy,
+  NextjsOutputMode,
   ProjectConfig,
+  ProjectType,
   SourceConfig,
   StoredDeployConfig,
 } from './config-types';
@@ -14,6 +16,7 @@ export const MIN_SUPPORTED_CONFIG_SCHEMA_VERSION = 1;
 const commandSchema = z.object({
   program: z.string().min(1),
   args: z.array(z.string()),
+  cwd: z.string().optional(),
   env: z.record(z.string(), z.string()).optional(),
 }).passthrough();
 
@@ -31,7 +34,7 @@ const sourceSchema = z.object({
   restoreOriginalBranch: z.boolean().default(true),
   restoreDependencies: z.boolean().default(true),
   artifactPolicy: z.enum(['preserve', 'clean']).default('preserve'),
-  dependencyInstallPolicy: z.enum(['always', 'ifMissing', 'ifLockChanged']).default('always'),
+  dependencyInstallPolicy: z.enum(['always', 'ifMissing', 'ifLockChanged', 'never']).default('always'),
   allowTemporaryChange: z.boolean().default(true),
   includeUncommittedChanges: z.boolean().default(false),
   submodules: z.boolean().default(false),
@@ -39,6 +42,8 @@ const sourceSchema = z.object({
 }).strip();
 
 const projectSchema = z.object({
+  type: z.enum(['web', 'nextjs', 'reactNative']).default('web'),
+  nextOutputMode: z.enum(['standalone', 'staticExport']).optional(),
   directory: z.string().default(''),
   packageManager: z.enum(['auto', 'npm', 'pnpm', 'yarn', 'bun']).default('auto'),
   installDependencies: z.boolean().default(true),
@@ -93,6 +98,7 @@ const deploymentSchema = z.object({
     expectedStatus: 200,
   }),
   maxArtifactBytes: z.number().int().positive().default(1024 * 1024 * 1024),
+  remoteRestartCommand: z.string().optional(),
 }).passthrough();
 
 export const deployConfigSchema = z.object({
@@ -131,6 +137,7 @@ export const DEFAULT_CONFIG: StoredDeployConfig = {
     submodules: false,
   },
   project: {
+    type: 'web',
     directory: '',
     packageManager: 'auto',
     installDependencies: true,
@@ -219,4 +226,93 @@ export function hasProjectBuildConfig(config: StoredDeployConfig):
       config.project.artifactDirectory &&
       isCommandSpec(config.project.build),
   );
+}
+
+/**
+ * 各项目类型的默认构建模板：切换类型时用于预填构建命令、产物目录和必需文件，
+ * 依赖安装命令与包管理器沿用配置中的现有值。
+ */
+export const PROJECT_TYPE_PRESETS: Record<ProjectType, {
+  label: string;
+  build: CommandSpec;
+  artifactDirectory: string;
+  requiredFiles: string[];
+}> = {
+  web: {
+    label: 'Web 前端站点',
+    build: { program: 'npm', args: ['run', 'build'] },
+    artifactDirectory: 'build',
+    requiredFiles: ['index.html'],
+  },
+  nextjs: {
+    label: 'Next.js',
+    build: { program: 'npm', args: ['run', 'build'] },
+    // 类型模板默认 standalone 形态；静态导出模板由 applyNextjsOutputMode 应用。
+    artifactDirectory: '.next',
+    requiredFiles: ['server.js'],
+  },
+  reactNative: {
+    label: 'React Native（APK）',
+    build: { program: 'gradlew', args: ['assembleRelease'], cwd: 'android' },
+    artifactDirectory: 'android/app/build/outputs/apk/release',
+    requiredFiles: ['app-release.apk'],
+  },
+};
+
+/** Next.js 两种输出形态的产物模板；构建命令与 PROJECT_TYPE_PRESETS.nextjs 相同。 */
+export const NEXTJS_OUTPUT_PRESETS: Record<NextjsOutputMode, {
+  label: string;
+  artifactDirectory: string;
+  requiredFiles: string[];
+}> = {
+  standalone: {
+    label: 'standalone（Node 服务）',
+    artifactDirectory: '.next',
+    requiredFiles: ['server.js'],
+  },
+  staticExport: {
+    label: "静态导出（output: 'export'）",
+    artifactDirectory: 'out',
+    requiredFiles: ['index.html'],
+  },
+};
+
+/** nextOutputMode 的解析规则：仅 nextjs 类型生效，缺省为 standalone。 */
+export function resolveNextjsOutputMode(
+  project: Pick<ProjectConfig, 'type' | 'nextOutputMode'>,
+): NextjsOutputMode {
+  return project.type === 'nextjs' ? (project.nextOutputMode || 'standalone') : 'standalone';
+}
+
+/**
+ * 将项目配置切换为指定类型：type、构建命令、产物目录、必需文件应用模板，
+ * 其余字段（目录、包管理器、安装命令等）保持不变。
+ */
+export function applyProjectTypePreset(
+  project: ProjectConfig,
+  type: ProjectType,
+): ProjectConfig {
+  const preset = PROJECT_TYPE_PRESETS[type];
+  return {
+    ...project,
+    type,
+    nextOutputMode: type === 'nextjs' ? 'standalone' : undefined,
+    build: structuredClone(preset.build),
+    artifactDirectory: preset.artifactDirectory,
+    requiredFiles: [...preset.requiredFiles],
+  };
+}
+
+/** 切换 Next.js 输出模式：更新产物目录和必需文件，构建命令保持 npm run build。 */
+export function applyNextjsOutputMode(
+  project: ProjectConfig,
+  mode: NextjsOutputMode,
+): ProjectConfig {
+  const preset = NEXTJS_OUTPUT_PRESETS[mode];
+  return {
+    ...project,
+    nextOutputMode: mode,
+    artifactDirectory: preset.artifactDirectory,
+    requiredFiles: [...preset.requiredFiles],
+  };
 }

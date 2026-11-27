@@ -1,9 +1,18 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  applyNextjsOutputMode,
+  applyProjectTypePreset,
+  NEXTJS_OUTPUT_PRESETS,
+  PROJECT_TYPE_PRESETS,
+  resolveNextjsOutputMode,
+} from '../shared/config-schema';
 import type {
   ConfigSummary,
   DeployProgress,
   GitRef,
+  NextjsOutputMode,
   ProjectInspection,
+  ProjectType,
   PublicDeployConfig,
   RecoverySession,
   RuntimeCredentials,
@@ -30,6 +39,26 @@ const emptyInspection: ProjectInspection = {
   warnings: [],
 };
 
+function getArtifactHint(project: PublicDeployConfig['project']): string {
+  if (project.type === 'nextjs') {
+    return resolveNextjsOutputMode(project) === 'staticExport'
+      ? "Next.js 静态导出目录，默认 out；要求 next.config 设置 output: 'export'"
+      : 'Next.js 构建输出目录，默认 .next；发布时自动组装 standalone + .next/static + public';
+  }
+  if (project.type === 'reactNative') return 'Gradle APK 输出目录，默认 android/app/build/outputs/apk/release';
+  return '相对于项目目录，默认 build';
+}
+
+function getRequiredFilesHint(project: PublicDeployConfig['project']): string {
+  if (project.type === 'nextjs') {
+    return resolveNextjsOutputMode(project) === 'staticExport'
+      ? '多个文件用英文逗号分隔，用于构建完成校验'
+      : '逗号分隔，第一个文件会在远端解压后校验；standalone 模板为 server.js';
+  }
+  if (project.type === 'reactNative') return 'APK 文件名，默认 app-release.apk；发布后可通过远程目录地址提供下载';
+  return '多个文件用英文逗号分隔，用于构建完成校验';
+}
+
 export function App(): JSX.Element {
   const [summaries, setSummaries] = useState<ConfigSummary[]>([]);
   const [config, setConfig] = useState<PublicDeployConfig | undefined>();
@@ -51,6 +80,8 @@ export function App(): JSX.Element {
   const [configMenuOpen, setConfigMenuOpen] = useState(false);
   const [isDirty, setIsDirty] = useState(false);
   const loadRequestRef = useRef(0);
+  const logWindowRef = useRef<HTMLDivElement>(null);
+  const logStickBottomRef = useRef(true);
 
   const getStageForPhase = (phase: DeployProgress['phase']): number => {
     const buildPhases: DeployProgress['phase'][] = ['validating', 'recording-state', 'fetching', 'switching-branch', 'backing-up-artifact', 'installing', 'building', 'packaging', 'restoring-local'];
@@ -135,6 +166,15 @@ export function App(): JSX.Element {
   }), []);
 
   useEffect(() => {
+    if (!logs.length) {
+      logStickBottomRef.current = true;
+      return;
+    }
+    const element = logWindowRef.current;
+    if (element && logStickBottomRef.current) element.scrollTop = element.scrollHeight;
+  }, [logs]);
+
+  useEffect(() => {
     const handleBeforeUnload = (event: BeforeUnloadEvent): void => {
       if (isDirty) {
         event.preventDefault();
@@ -157,6 +197,23 @@ export function App(): JSX.Element {
     if (!directory || !config) return;
     updateConfig((previous) => ({ ...previous, project: { ...previous.project, directory } }));
     await inspectProject(directory, setInspection, setNotice);
+  };
+
+  const applyTypePreset = (type: ProjectType): void => {
+    // 检测到 next.config 使用 output: 'export' 时，切换到 Next.js 类型直接带入静态导出模式。
+    const suggestedMode = type === 'nextjs' ? inspection.suggestedNextOutputMode : undefined;
+    updateConfig((previous) => {
+      let project = applyProjectTypePreset(previous.project, type);
+      if (suggestedMode) project = applyNextjsOutputMode(project, suggestedMode);
+      return { ...previous, project };
+    });
+    const modeSuffix = suggestedMode ? `（${NEXTJS_OUTPUT_PRESETS[suggestedMode].label}）` : '';
+    setNotice({ kind: 'info', text: `已应用「${PROJECT_TYPE_PRESETS[type].label}${modeSuffix}」模板：构建命令、产物目录和必需文件已更新，保存前请确认。` });
+  };
+
+  const applyOutputMode = (mode: NextjsOutputMode): void => {
+    updateConfig((previous) => ({ ...previous, project: applyNextjsOutputMode(previous.project, mode) }));
+    setNotice({ kind: 'info', text: `已切换为「${NEXTJS_OUTPUT_PRESETS[mode].label}」：产物目录和必需文件已更新，保存前请确认。` });
   };
 
   const inspectCurrentProject = async (): Promise<void> => {
@@ -208,9 +265,8 @@ export function App(): JSX.Element {
       setConfirmDialog({ mode: 'switch', nextId });
       return;
     }
-    void loadConfig(nextId, true).catch((error) => {
-      setNotice({ kind: 'error', text: getErrorMessage(error) });
-    });
+    setIsDirty(false);
+    void loadConfig(nextId);
   };
 
   const submitConfirmDialog = async (): Promise<void> => {
@@ -406,95 +462,165 @@ export function App(): JSX.Element {
   };
 
   const restoreRecovery = async (session: RecoverySession): Promise<void> => {
-    if (busy) return;
-    setBusy(true);
     try {
       const result = await window.feDeployer.recovery.restore(session.sessionId);
       setNotice({ kind: result.ok ? 'success' : 'error', text: result.message });
       setRecoverySessions(await window.feDeployer.recovery.list());
     } catch (error) {
       setNotice({ kind: 'error', text: getErrorMessage(error) });
-    } finally {
-      setBusy(false);
     }
   };
 
-  if (!config) return <div className="loading">{notice ? <div className="notice error" role="alert">{notice.text}</div> : '正在读取发布配置…'}</div>;
+  if (!config) return <div className="loading"><span className="loading-spinner" aria-hidden="true" />正在读取发布配置…</div>;
   const inplaceDeployment = config.deployment.strategy === 'inplace';
   const configWarnings = summaries.find((item) => item.id === selectedId)?.warnings ?? [];
+  const dependencyInstallNever = config.source.dependencyInstallPolicy === 'never';
+  const suggestedType = inspection.suggestedType;
+  const suggestedTypeMismatch = Boolean(suggestedType) && suggestedType !== config.project.type;
+  const suggestedModeMismatch = Boolean(
+    suggestedType && !suggestedTypeMismatch && suggestedType === 'nextjs'
+      && inspection.suggestedNextOutputMode
+      && inspection.suggestedNextOutputMode !== resolveNextjsOutputMode(config.project),
+  );
+  const showSuggestion = suggestedTypeMismatch || suggestedModeMismatch;
 
   const auth = config.server.authentication;
+  const saveCredentialsToggle = (
+    <label className="field toggle-field">
+      <span className="field-label">保存凭据<HintIcon tip="使用系统安全存储加密（Windows DPAPI / macOS Keychain / Linux Secret Service），勾选并点击“保存配置”后才加密写入" /></span>
+      <span className="toggle-row switch-only-row">
+        <input type="checkbox" role="switch" aria-checked={auth.savePassword} aria-label="保存凭据" checked={auth.savePassword} onChange={(event) => updateConfig((previous) => ({ ...previous, server: { ...previous.server, authentication: { ...previous.server.authentication, savePassword: event.target.checked } } }))} />
+        <span className="switch" />
+      </span>
+    </label>
+  );
   return (
     <div className="app-shell">
       <header className="topbar">
-        <div>
-          <div className="eyebrow">FE DEPLOYER</div>
-          <h1>前端构建发布台</h1>
-          <p>选择一个项目配置，临时调整参数，构建后通过 SSH 安全发布到服务器。</p>
+        <div className="brand">
+          <span className="brand-mark" aria-hidden="true">
+            <svg width="40" height="40" viewBox="0 0 40 40" fill="none">
+              <rect x="1" y="1" width="38" height="38" rx="12" fill="url(#fd-brand-mark)" />
+              <path d="M20 25.5v-11m0 0-5 5m5-5 5 5" stroke="#fff" strokeWidth="2.6" strokeLinecap="round" strokeLinejoin="round" />
+              <path d="M13.5 29.5h13" stroke="#fff" strokeOpacity=".55" strokeWidth="2.6" strokeLinecap="round" />
+              <defs>
+                <linearGradient id="fd-brand-mark" x1="4" y1="4" x2="36" y2="36" gradientUnits="userSpaceOnUse">
+                  <stop stopColor="#818cf8" />
+                  <stop offset="1" stopColor="#7c3aed" />
+                </linearGradient>
+              </defs>
+            </svg>
+          </span>
+          <div>
+            <div className="eyebrow">FE DEPLOYER</div>
+            <h1>前端构建发布台</h1>
+            <p>选择一个项目配置，临时调整参数，构建后通过 SSH 安全发布到服务器。</p>
+          </div>
         </div>
         <div className="top-actions">
-          <label className="config-picker">
-            <span>当前配置{isDirty && <span className="unsaved-dot" title="有未保存的修改" />}</span>
-            <select value={selectedId} disabled={busy} onChange={(event) => {
-              requestConfigSwitch(event.target.value);
-            }}>
-              {summaries.map((item) => <option key={item.id} value={item.id}>{item.displayName}</option>)}
-            </select>
-          </label>
-          <div className="config-menu">
-            <button className="button secondary config-menu-trigger" disabled={busy} onClick={() => setConfigMenuOpen((v) => !v)}>
-              管理配置
-              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><path d="M6 9l6 6 6-6"/></svg>
-            </button>
-            {configMenuOpen && <div className="config-menu-dropdown">
-              <button className="config-menu-item" disabled={busy} onClick={() => { setConfigMenuOpen(false); openCreateConfigDialog(); }}>新增配置</button>
-              <button className="config-menu-item" disabled={busy || !config} onClick={() => { setConfigMenuOpen(false); openDuplicateConfigDialog(); }}>复制配置</button>
-              <button className="config-menu-item" disabled={busy} onClick={() => { setConfigMenuOpen(false); void importConfig(); }}>导入配置</button>
-              <button className="config-menu-item danger" disabled={busy || summaries.length <= 1} title={summaries.length <= 1 ? '至少保留一个配置文件' : '删除当前配置文件'} onClick={() => { setConfigMenuOpen(false); requestDeleteConfig(); }}>删除配置</button>
-            </div>}
+          <div className="config-controls">
+            <label className="config-picker">
+              <span>当前配置{isDirty && <span className="unsaved-dot" title="有未保存的修改" />}</span>
+              <select aria-label="选择发布配置" value={selectedId} onChange={(event) => {
+                requestConfigSwitch(event.target.value);
+              }}>
+                {summaries.map((item) => <option key={item.id} value={item.id}>{item.displayName}</option>)}
+              </select>
+            </label>
+            <div className="config-menu">
+              <button className="button secondary config-menu-trigger" aria-haspopup="menu" aria-expanded={configMenuOpen} disabled={busy} onClick={() => setConfigMenuOpen((v) => !v)}>
+                管理配置
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
+              </button>
+              {configMenuOpen && <div className="config-menu-dropdown" role="menu" aria-label="配置管理操作" onKeyDown={(event) => { if (event.key === 'Escape' && !busy) setConfigMenuOpen(false); }}>
+                <button role="menuitem" className="config-menu-item" disabled={busy} onClick={() => { setConfigMenuOpen(false); openCreateConfigDialog(); }}>新增配置</button>
+                <button role="menuitem" className="config-menu-item" disabled={busy || !config} onClick={() => { setConfigMenuOpen(false); openDuplicateConfigDialog(); }}>复制配置</button>
+                <button role="menuitem" className="config-menu-item" disabled={busy} onClick={() => { setConfigMenuOpen(false); void importConfig(); }}>导入配置</button>
+                <button role="menuitem" className="config-menu-item danger" disabled={busy || summaries.length <= 1} title={summaries.length <= 1 ? '至少保留一个配置文件' : '删除当前配置文件'} onClick={() => { setConfigMenuOpen(false); requestDeleteConfig(); }}>删除配置</button>
+              </div>}
+            </div>
           </div>
         </div>
       </header>
 
       {recoverySessions.length > 0 && <section className="recovery-banner">
+        <span className="recovery-icon" aria-hidden="true"><Icon name="alert-circle" size={18} /></span>
         <div><strong>发现未完成的本地恢复任务</strong><span>上次发布可能在切换分支或构建期间中断，请先恢复本地状态。</span></div>
-        <div className="recovery-list">{recoverySessions.map((session) => <button key={session.sessionId} className="button warning" disabled={busy} onClick={() => void restoreRecovery(session)}>恢复 {session.state.originalBranch || session.state.originalCommit.slice(0, 8)}</button>)}</div>
+        <div className="recovery-list">{recoverySessions.map((session) => <button key={session.sessionId} className="button warning" onClick={() => void restoreRecovery(session)}>恢复 {session.state.originalBranch || session.state.originalCommit.slice(0, 8)}</button>)}</div>
       </section>}
 
-      {configWarnings.map((warning) => <div className="notice warning" role="status" key={warning}>{warning}</div>)}
+      {configWarnings.map((warning) => <div className="notice warning" role="status" key={warning}>
+        <Icon name="alert-circle" size={15} className="notice-icon" />
+        <span className="notice-text">{warning}</span>
+      </div>)}
 
-      {notice && <div className={`notice ${notice.kind}`} role="status">{notice.text}</div>}
+      {notice && <div className={`notice ${notice.kind}`} role="status">
+        <Icon name={NOTICE_ICON[notice.kind]} size={15} className="notice-icon" />
+        <span className="notice-text">{notice.text}</span>
+        <button type="button" className="notice-close" aria-label="关闭通知" onClick={() => setNotice(undefined)}>
+          <Icon name="close" size={13} />
+        </button>
+      </div>}
 
-      <fieldset disabled={busy} className="config-fields" style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}>
       <main className="content-grid">
         <section className="card project-card">
-          <SectionTitle number="01" title="项目与构建" subtitle="任意本地前端项目；默认切换当前项目分支后再构建。" />
-          <Field label="项目目录" hint="可以是 React、Vue、Angular、Vite 或静态项目">
+          <SectionTitle number="01" title="项目与构建" subtitle="支持 Web 静态站点、Next.js standalone 与 React Native（APK）；默认切换当前项目分支后再构建。" icon="folder" />
+          <Field label="项目目录" hint="可以是 React、Vue、Angular、Vite、Next.js、React Native 或静态项目">
             <div className="input-with-button"><input value={config.project.directory} placeholder="例如 D:\\work\\mes-web" onChange={(event) => updateConfig((previous) => ({ ...previous, project: { ...previous.project, directory: event.target.value } }))} onBlur={() => void inspectCurrentProject()} /><button className="button secondary" onClick={() => void chooseProjectDirectory()}>选择</button></div>
           </Field>
           <div className="inspection-row">
             <StatusPill ok={inspection.exists && inspection.isDirectory} text={inspection.exists && inspection.isDirectory ? '目录可用' : '等待选择目录'} />
             <StatusPill ok={inspection.isGitRepository} text={inspection.isGitRepository ? `Git：${inspection.currentBranch || '分离 HEAD'}` : '非 Git 项目'} />
             {inspection.dirty && <StatusPill ok={false} text="工作区有未提交变更" />}
-            <button className="text-button" onClick={() => void inspectCurrentProject()}>重新检测</button>
+            <button className="text-button" onClick={() => void inspectCurrentProject()}><Icon name="refresh" size={12} />重新检测</button>
           </div>
           {inspection.warnings.map((warning) => <div className="hint warning-text" key={warning}>{warning}</div>)}
+          {showSuggestion && <div className="hint warning-text">
+            {suggestedType !== config.project.type
+              ? <>检测到该项目可能是「{PROJECT_TYPE_PRESETS[suggestedType as ProjectType].label}」</>
+              : <>检测到 next.config 使用「{NEXTJS_OUTPUT_PRESETS[inspection.suggestedNextOutputMode as NextjsOutputMode].label}」</>}
+            <button className="text-button" onClick={() => {
+              if (suggestedType !== config.project.type) applyTypePreset(suggestedType as ProjectType);
+              else applyOutputMode(inspection.suggestedNextOutputMode as NextjsOutputMode);
+            }}>一键应用</button>
+          </div>}
 
           <div className="two-columns">
+            <Field label="项目类型" hint="切换类型会自动应用构建命令、产物目录和必需文件模板">
+              <select value={config.project.type} onChange={(event) => applyTypePreset(event.target.value as ProjectType)}>
+                <option value="web">Web 前端站点</option>
+                <option value="nextjs">Next.js</option>
+                <option value="reactNative">React Native（APK）</option>
+              </select>
+            </Field>
             <Field label="包管理器"><select value={config.project.packageManager} onChange={(event) => updateConfig((previous) => ({ ...previous, project: { ...previous.project, packageManager: event.target.value as PublicDeployConfig['project']['packageManager'] } }))}><option value="auto">自动检测</option><option value="npm">npm</option><option value="pnpm">pnpm</option><option value="yarn">Yarn</option><option value="bun">Bun</option></select></Field>
-            <Field label="产物目录" hint="相对于项目目录，默认 build"><input value={config.project.artifactDirectory} onChange={(event) => updateConfig((previous) => ({ ...previous, project: { ...previous.project, artifactDirectory: event.target.value } }))} /></Field>
           </div>
-          <Toggle label="构建前安装项目依赖" checked={config.project.installDependencies} onChange={(checked) => updateConfig((previous) => ({ ...previous, project: { ...previous.project, installDependencies: checked } }))} />
-          <div className="hint">关闭后将跳过安装命令，直接使用项目现有的 node_modules 构建（“依赖安装策略”同时失效）。</div>
+          <div className={config.project.type === 'nextjs' ? 'three-columns' : 'two-columns'}>
+            {config.project.type === 'nextjs' && <Field label="输出模式" hint="standalone 需要远端 Node 进程并配置重启命令；静态导出是纯静态站点，直接发布 out 目录">
+              <select value={resolveNextjsOutputMode(config.project)} onChange={(event) => applyOutputMode(event.target.value as NextjsOutputMode)}>
+                <option value="standalone">{NEXTJS_OUTPUT_PRESETS.standalone.label}</option>
+                <option value="staticExport">{NEXTJS_OUTPUT_PRESETS.staticExport.label}</option>
+              </select>
+            </Field>}
+            <Field label="产物目录" hint={getArtifactHint(config.project)}><input value={config.project.artifactDirectory} onChange={(event) => updateConfig((previous) => ({ ...previous, project: { ...previous.project, artifactDirectory: event.target.value } }))} /></Field>
+            <Field label="依赖安装策略" hint="「从不安装」跳过安装命令直接构建，依赖缺失时构建会失败；「锁文件未变化时复用」通过依赖指纹跳过未变化的安装">
+              <select value={config.source.dependencyInstallPolicy} onChange={(event) => updateConfig((previous) => ({ ...previous, source: { ...previous.source, dependencyInstallPolicy: event.target.value as PublicDeployConfig['source']['dependencyInstallPolicy'] } }))}>
+                <option value="always">每次安装（最严格）</option>
+                <option value="ifMissing">已有依赖即复用</option>
+                <option value="ifLockChanged">锁文件未变化时复用</option>
+                <option value="never">从不安装（直接使用现有依赖）</option>
+              </select>
+            </Field>
+          </div>
           <div className="two-columns">
-            <Field label="安装命令"><CommandEditor command={config.project.install} disabled={!config.project.installDependencies} onChange={(command) => updateConfig((previous) => ({ ...previous, project: { ...previous.project, install: command } }))} /></Field>
+            <Field label="安装命令" hint={dependencyInstallNever ? '当前策略为「从不安装」，安装命令不会执行' : undefined}><CommandEditor command={config.project.install} disabled={dependencyInstallNever} onChange={(command) => updateConfig((previous) => ({ ...previous, project: { ...previous.project, install: command } }))} /></Field>
             <Field label="构建命令"><CommandEditor command={config.project.build} onChange={(command) => updateConfig((previous) => ({ ...previous, project: { ...previous.project, build: command } }))} /></Field>
           </div>
-          <Field label="产物必需文件" hint="多个文件用英文逗号分隔，用于构建完成校验"><input value={config.project.requiredFiles.join(', ')} onChange={(event) => updateConfig((previous) => ({ ...previous, project: { ...previous.project, requiredFiles: event.target.value.split(',').map((item) => item.trim()).filter(Boolean) } }))} /></Field>
+          <Field label="产物必需文件" hint={getRequiredFilesHint(config.project)}><input value={config.project.requiredFiles.join(', ')} onChange={(event) => updateConfig((previous) => ({ ...previous, project: { ...previous.project, requiredFiles: event.target.value.split(',').map((item) => item.trim()).filter(Boolean) } }))} /></Field>
         </section>
 
         <section className="card source-card">
-          <SectionTitle number="02" title="分支与 Codeup" subtitle="默认选择“当前项目分支”；选择目标分支时会安全切换并在完成后恢复。" />
+          <SectionTitle number="02" title="分支与 Codeup" subtitle="默认选择“当前项目分支”；选择目标分支时会安全切换并在完成后恢复。" icon="git-branch" />
           <Field label="Git 远程名称" hint="Codeup、GitHub 等平台均通过本地 Git 仓库及其远程名称访问"><input value={config.source.remote} placeholder="origin" onChange={(event) => updateConfig((previous) => ({ ...previous, source: { ...previous.source, remote: event.target.value } }))} /></Field>
           <div className="two-columns">
             <Field label="打包引用类型"><select value={config.source.refType} onChange={(event) => updateConfig((previous) => ({ ...previous, source: { ...previous.source, refType: event.target.value as PublicDeployConfig['source']['refType'] } }))}><option value="branch">分支</option><option value="tag">标签</option><option value="commit">提交</option><option value="workspace">工作区当前状态</option></select></Field>
@@ -514,14 +640,11 @@ export function App(): JSX.Element {
               <Toggle label="构建后恢复原 node_modules" checked={config.source.restoreDependencies} onChange={(checked) => updateConfig((previous) => ({ ...previous, source: { ...previous.source, restoreDependencies: checked } }))} />
             </div>
           </div>
-          <div className="two-columns compact-fields">
-            <Field label="依赖安装策略" hint="锁文件未变化时可跳过 npm ci；请确保 node_modules 可复用"><select value={config.source.dependencyInstallPolicy} onChange={(event) => updateConfig((previous) => ({ ...previous, source: { ...previous.source, dependencyInstallPolicy: event.target.value as PublicDeployConfig['source']['dependencyInstallPolicy'] } }))}><option value="always">每次安装（最严格）</option><option value="ifMissing">已有依赖即复用</option><option value="ifLockChanged">锁文件未变化时复用</option></select></Field>
-          </div>
           <div className="mode-note"><span className="dot green" />关闭旧产物暂存可明显提速，但构建失败时不会保留旧的本地生成目录；生产环境建议配合隔离构建目录使用。</div>
         </section>
 
         <section className="card server-card">
-          <SectionTitle number="03" title="SSH 服务器" subtitle="密码仅在本次任务内使用；点击保存且勾选记住时才加密保存。" />
+          <SectionTitle number="03" title="SSH 服务器" subtitle="密码仅在本次任务内使用；点击保存且勾选记住时才加密保存。" icon="server" />
           <div className="two-columns">
             <Field label="主机 / IP"><input value={config.server.host} placeholder="192.168.1.20" onChange={(event) => updateConfig((previous) => ({ ...previous, server: { ...previous.server, host: event.target.value } }))} /></Field>
             <Field label="端口"><input type="number" min="1" max="65535" value={config.server.port} onChange={(event) => updateConfig((previous) => ({ ...previous, server: { ...previous.server, port: Number(event.target.value) } }))} /></Field>
@@ -530,30 +653,40 @@ export function App(): JSX.Element {
             <Field label="用户名"><input value={config.server.username} placeholder="deploy" onChange={(event) => updateConfig((previous) => ({ ...previous, server: { ...previous.server, username: event.target.value } }))} /></Field>
             <Field label="认证方式"><select value={auth.type} onChange={(event) => updateConfig((previous) => ({ ...previous, server: { ...previous.server, authentication: event.target.value === 'password' ? { type: 'password', savePassword: false, hasSavedCredential: false } : { type: 'privateKey', savePassword: false, hasSavedCredential: false } } }))}><option value="password">密码</option><option value="privateKey">私钥</option></select></Field>
           </div>
-          {auth.type === 'password' ? <Field label="SSH 密码" hint={auth.hasSavedCredential ? '已保存加密密码；留空表示沿用已保存密码' : '留空则只使用当前任务输入'}><div className="input-with-button"><input type={showPassword ? 'text' : 'password'} value={credentials.password || ''} autoComplete="off" onChange={(event) => setCredentials((previous) => ({ ...previous, password: event.target.value }))} /><button type="button" className="button secondary" aria-label={showPassword ? '隐藏密码' : '显示密码'} onClick={() => setShowPassword((v) => !v)}><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg></button></div></Field> : <><Field label="私钥内容" hint={auth.hasSavedCredential ? '已保存加密私钥；留空表示沿用已保存私钥' : '可粘贴 OpenSSH 私钥'}><textarea value={credentials.privateKey || ''} rows={4} onChange={(event) => setCredentials((previous) => ({ ...previous, privateKey: event.target.value }))} /></Field><Field label="私钥口令（可选）"><div className="input-with-button"><input type={showPassword ? 'text' : 'password'} value={credentials.passphrase || ''} autoComplete="off" onChange={(event) => setCredentials((previous) => ({ ...previous, passphrase: event.target.value }))} /><button type="button" className="button secondary" aria-label={showPassword ? '隐藏密码' : '显示密码'} onClick={() => setShowPassword((v) => !v)}><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg></button></div></Field></>}
-          <Toggle label="保存凭据（使用系统安全存储加密）" checked={auth.savePassword} onChange={(checked) => updateConfig((previous) => ({ ...previous, server: { ...previous.server, authentication: { ...previous.server.authentication, savePassword: checked } } }))} />
+          {auth.type === 'password' ? <div className="field-with-toggle">
+            <Field label="SSH 密码" hint={auth.hasSavedCredential ? '已保存加密密码；留空表示沿用已保存密码' : '留空则只使用当前任务输入'}><div className="input-with-button"><input type={showPassword ? 'text' : 'password'} value={credentials.password || ''} autoComplete="off" onChange={(event) => setCredentials((previous) => ({ ...previous, password: event.target.value }))} /><button type="button" className="button secondary" aria-label={showPassword ? '隐藏密码' : '显示密码'} onClick={() => setShowPassword((v) => !v)}><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg></button></div></Field>
+            {saveCredentialsToggle}
+          </div> : <><Field label="私钥内容" hint={auth.hasSavedCredential ? '已保存加密私钥；留空表示沿用已保存私钥' : '可粘贴 OpenSSH 私钥'}><textarea value={credentials.privateKey || ''} rows={4} onChange={(event) => setCredentials((previous) => ({ ...previous, privateKey: event.target.value }))} /></Field><div className="field-with-toggle">
+            <Field label="私钥口令（可选）"><div className="input-with-button"><input type={showPassword ? 'text' : 'password'} value={credentials.passphrase || ''} autoComplete="off" onChange={(event) => setCredentials((previous) => ({ ...previous, passphrase: event.target.value }))} /><button type="button" className="button secondary" aria-label={showPassword ? '隐藏密码' : '显示密码'} onClick={() => setShowPassword((v) => !v)}><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg></button></div></Field>
+            {saveCredentialsToggle}
+          </div></>}
           <Field label="远程发布目录" hint="必须是绝对路径，例如 /home/mes-sass/mes.bc"><input value={config.server.remotePath} placeholder="/home/mes-sass/mes.bc" onChange={(event) => updateConfig((previous) => ({ ...previous, server: { ...previous.server, remotePath: event.target.value } }))} /></Field>
-          <Field label="服务器主机指纹" hint="首次测试连接后确认并保存，防止连接到伪装服务器"><div className="input-with-button"><input className="fingerprint-input" value={config.server.hostFingerprint || ''} placeholder="SHA256:..." onChange={(event) => updateConfig((previous) => ({ ...previous, server: { ...previous.server, hostFingerprint: event.target.value || undefined } }))} /><button className="button secondary" onClick={() => { if (config.server.hostFingerprint) { void navigator.clipboard.writeText(config.server.hostFingerprint); } else { void testSsh(); } }}>{config.server.hostFingerprint ? '复制' : '测试连接'}</button></div></Field>
-          {pendingFingerprint && <div className="fingerprint-confirm"><span>检测到指纹：{pendingFingerprint}</span><button className="button secondary" disabled={busy} onClick={() => { updateConfig((previous) => ({ ...previous, server: { ...previous.server, hostFingerprint: pendingFingerprint } })); setTrustUnknownHost(false); setPendingFingerprint(''); setNotice({ kind: 'info', text: '指纹已加入当前临时配置，请点击“保存配置”后持久化。' }); }}>信任此指纹（待保存）</button></div>}
+          <Field label="服务器主机指纹" hint="首次测试连接后确认并保存，防止连接到伪装服务器"><div className="input-with-button"><input className="fingerprint-input" value={config.server.hostFingerprint || ''} placeholder="SHA256:..." onChange={(event) => updateConfig((previous) => ({ ...previous, server: { ...previous.server, hostFingerprint: event.target.value || undefined } }))} /><button className="button secondary" onClick={() => { if (config.server.hostFingerprint) { void navigator.clipboard.writeText(config.server.hostFingerprint); } else { void testSsh(); } }}>{config.server.hostFingerprint ? <><Icon name="copy" size={13} />复制</> : <><Icon name="shield" size={13} />测试连接</>}</button></div></Field>
+          {pendingFingerprint && <div className="fingerprint-confirm"><span>检测到指纹：{pendingFingerprint}</span><button className="button secondary" onClick={() => { updateConfig((previous) => ({ ...previous, server: { ...previous.server, hostFingerprint: pendingFingerprint } })); setTrustUnknownHost(false); setPendingFingerprint(''); }}>信任并保存此指纹</button></div>}
           <label className="checkbox-row"><input type="checkbox" checked={trustUnknownHost} onChange={(event) => setTrustUnknownHost(event.target.checked)} /><span>本次允许未保存的主机指纹（仅建议首次测试，确认后请保存指纹）</span></label>
         </section>
 
         <section className="card deploy-card">
-          <SectionTitle number="04" title="发布策略与健康检查" subtitle={inplaceDeployment ? '上传包到发布目录内，校验后叠加解压；同名文件会覆盖，旧文件和历史包会保留，健康检查失败无法精确自动回滚。' : '上传 tar.gz，远端校验后以临时目录切换，健康检查失败自动回滚。'} />
+          <SectionTitle number="04" title="发布策略与健康检查" subtitle={inplaceDeployment ? '上传包到发布目录内，校验后叠加解压；同名文件会覆盖，旧文件和历史包会保留，健康检查失败无法精确自动回滚。' : '上传 tar.gz，远端校验后以临时目录切换，健康检查失败自动回滚。'} icon="send" />
           <div className="two-columns">
             <Field label="替换策略"><select value={config.deployment.strategy} onChange={(event) => { const strategy = event.target.value as PublicDeployConfig['deployment']['strategy']; updateConfig((previous) => ({ ...previous, deployment: { ...previous.deployment, strategy, keepReleases: strategy === 'inplace' ? Math.max(2, previous.deployment.keepReleases) : previous.deployment.keepReleases } })); }}><option value="replace">安全替换（推荐）</option><option value="atomic">原子切换</option><option value="merge">合并到现有目录</option><option value="inplace">原地解压（叠加解压、保留压缩包）</option></select></Field>
             <Field label={inplaceDeployment ? '保留压缩包个数（含本次）' : '保留历史版本数'}><input type="number" min={inplaceDeployment ? 2 : 0} value={inplaceDeployment ? Math.max(2, config.deployment.keepReleases) : config.deployment.keepReleases} onChange={(event) => updateConfig((previous) => ({ ...previous, deployment: { ...previous.deployment, keepReleases: previous.deployment.strategy === 'inplace' ? Math.max(2, Number(event.target.value)) : Number(event.target.value) } }))} /></Field>
           </div>
+          {config.project.type === 'nextjs' && resolveNextjsOutputMode(config.project) === 'standalone' && <Field label="远程服务重启命令" hint="发布目录切换后通过 SSH 执行，用于重启 Node 服务；例如：cd /srv/app && pm2 restart app。健康检查失败回滚后会再次执行以恢复旧版本">
+            <input value={config.deployment.remoteRestartCommand || ''} placeholder="pm2 restart powercare" onChange={(event) => updateConfig((previous) => ({ ...previous, deployment: { ...previous.deployment, remoteRestartCommand: event.target.value || undefined } }))} />
+          </Field>}
           <Toggle label="启用发布后健康检查" checked={config.deployment.healthCheck.enabled} onChange={(checked) => updateConfig((previous) => ({ ...previous, deployment: { ...previous.deployment, healthCheck: { ...previous.deployment.healthCheck, enabled: checked } } }))} />
           {config.deployment.healthCheck.enabled && <div className="two-columns"><Field label="检查 URL"><input value={config.deployment.healthCheck.url || ''} placeholder="https://example.com/health" onChange={(event) => updateConfig((previous) => ({ ...previous, deployment: { ...previous.deployment, healthCheck: { ...previous.deployment.healthCheck, url: event.target.value } } }))} /></Field><Field label="预期 HTTP 状态"><input type="number" value={config.deployment.healthCheck.expectedStatus} onChange={(event) => updateConfig((previous) => ({ ...previous, deployment: { ...previous.deployment, healthCheck: { ...previous.deployment.healthCheck, expectedStatus: Number(event.target.value) } } }))} /></Field></div>}
           <div className="action-row"><button className="button secondary" disabled={busy || !isDirty} onClick={discardChanges}>放弃临时修改</button><button className={`button secondary${isDirty ? ' warning-pulse' : ''}`} disabled={busy} onClick={() => void saveConfig()}>保存配置</button></div>
           {isDirty && <div className="unsaved">● 当前有未保存的临时修改</div>}
         </section>
       </main>
-      </fieldset>
 
       <section className="bottom-grid">
-        <div className="card progress-card"><div className="card-heading"><div><span className="eyebrow">LIVE</span><h2>执行进度</h2></div>{progress && <span className="phase-label">{phaseLabel(progress.phase)}{progress.percent !== undefined ? ` · ${progress.percent}%` : ''}</span>}</div><div className="progress-track"><div className="progress-value" style={{ width: `${progress?.percent || 0}%` }} /></div><div className="log-window">{logs.length ? logs.map((line, index) => <div key={`${index}-${line}`}>{line}</div>) : <span className="muted">任务日志会显示在这里</span>}</div></div>
+        <div className="card progress-card"><div className="card-heading"><div><span className="eyebrow">LIVE</span><h2>执行进度</h2></div>{progress && <span className="phase-label">{phaseLabel(progress.phase)}{progress.percent !== undefined ? ` · ${progress.percent}%` : ''}</span>}</div><div className="progress-track" role="progressbar" aria-label="发布进度" aria-valuemin={0} aria-valuemax={100} aria-valuenow={progress?.percent ?? 0}><div className={`progress-value${progress?.phase === 'completed' ? ' is-done' : ''}`} style={{ width: `${progress?.percent || 0}%` }} /></div><div className="log-window" ref={logWindowRef} role="log" aria-label="任务日志" onScroll={(event) => { const element = event.currentTarget; logStickBottomRef.current = element.scrollHeight - element.scrollTop - element.clientHeight < 32; }}>{logs.length ? logs.map((line, index) => {
+          const info = parseLogLine(line);
+          return <div className={`log-line${info.className}`} key={`${index}-${line}`}>{info.tag && <span className="log-tag">{info.tag}</span>}{info.message}</div>;
+        }) : <div className="log-empty"><Icon name="terminal" size={20} /><span>任务日志会显示在这里</span></div>}</div></div>
         <div className="card checklist-card"><div className="card-heading"><div><span className="eyebrow">SAFE FLOW</span><h2>发布检查点</h2></div></div><ChecklistItem ok={Boolean(config.project.directory)} text="项目目录已配置" /><ChecklistItem ok={Boolean(config.project.artifactDirectory)} text="产物目录已配置" /><ChecklistItem ok={inspection.isGitRepository || config.source.defaultRef === '' || config.source.refType === 'workspace'} text="分支模式可执行" /><ChecklistItem ok={Boolean(config.server.host && config.server.username && config.server.remotePath)} text="SSH 目标已配置" /><ChecklistItem ok={Boolean(config.server.hostFingerprint) || trustUnknownHost} text="主机指纹已确认" /></div>
       </section>
 
@@ -563,10 +696,10 @@ export function App(): JSX.Element {
             const stageNum = index + 1;
             const status = getStageStatus(stageNum, progress?.phase);
             return (
-              <div key={stage.label} style={{ display: 'flex', alignItems: 'center' }}>
+              <div key={stage.label} className="stage-step">
                 <div className="stage-node">
-                  <div className={`stage-dot ${status}`}>
-                    {status === 'completed' ? '✓' : status === 'failed' ? '✗' : status === 'active' ? '…' : stageNum}
+                  <div className={`stage-dot ${status}`} aria-current={status === 'active' ? 'step' : undefined}>
+                    {status === 'completed' ? <Icon name="check" size={13} /> : status === 'failed' ? <Icon name="close" size={12} /> : status === 'pending' ? stageNum : null}
                   </div>
                   <div className={`stage-label ${status}`}>{stage.label}</div>
                 </div>
@@ -575,22 +708,21 @@ export function App(): JSX.Element {
             );
           })}
         </div>
-        <div style={{ display: 'flex', gap: '8px' }}>
+        <div className="execution-actions">
           {deploying && <button className="button danger" onClick={() => void cancelDeploy()}>取消任务</button>}
-          <button className="button primary" disabled={busy} onClick={() => void startDeploy()}>{deploying ? '任务执行中…' : '开始构建并发布'}</button>
+          <button className="button primary" disabled={busy} onClick={() => void startDeploy()}><Icon name="send" size={14} />{deploying ? '任务执行中…' : '开始构建并发布'}</button>
         </div>
       </div>
 
-      {nameDialog && <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget && !busy) setNameDialog(undefined); }}>
+      {nameDialog && <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget && !busy) setNameDialog(undefined); }} onKeyDown={(event) => { if (event.key === 'Escape' && !busy) setNameDialog(undefined); trapModalTab(event); }}>
         <div className="modal-card" role="dialog" aria-modal="true" aria-labelledby="name-dialog-title">
           <div className="card-heading">
             <div><span className="eyebrow">CONFIG</span><h2 id="name-dialog-title">{nameDialog.mode === 'create' ? '新增配置文件' : '复制配置文件'}</h2></div>
           </div>
           <form onSubmit={(event) => { event.preventDefault(); void submitNameDialog(); }}>
             <label className="field modal-field">
-              <span className="field-label">配置名称</span>
+              <span className="field-label">配置名称<HintIcon tip="名称会用于配置文件和顶部选择器，留空将使用默认名称。" /></span>
               <input autoFocus value={nameDialog.value} placeholder="例如 MES 测试环境" onChange={(event) => setNameDialog((previous) => previous ? { ...previous, value: event.target.value } : previous)} onKeyDown={(event) => { if (event.key === 'Escape' && !busy) setNameDialog(undefined); }} />
-              <span className="hint">名称会用于配置文件和顶部选择器，留空将使用默认名称。</span>
             </label>
             <div className="action-row modal-actions">
               <button type="button" className="button secondary" disabled={busy} onClick={() => setNameDialog(undefined)}>取消</button>
@@ -600,14 +732,14 @@ export function App(): JSX.Element {
         </div>
       </div>}
 
-      {confirmDialog && <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget && !busy) setConfirmDialog(undefined); }}>
+      {confirmDialog && <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget && !busy) setConfirmDialog(undefined); }} onKeyDown={(event) => { if (event.key === 'Escape' && !busy) setConfirmDialog(undefined); trapModalTab(event); }}>
         <div className="modal-card" role="dialog" aria-modal="true" aria-labelledby="confirm-dialog-title">
           <div className="card-heading">
             <div><span className="eyebrow">{confirmDialog.mode === 'delete' ? 'DELETE CONFIG' : 'UNSAVED CHANGES'}</span><h2 id="confirm-dialog-title">{confirmDialog.mode === 'discard' ? '放弃临时修改？' : confirmDialog.mode === 'switch' ? '切换配置文件？' : '删除配置文件？'}</h2></div>
           </div>
           <p className="modal-message">{confirmDialog.mode === 'discard' ? '当前界面的修改尚未保存，确认重新读取配置文件吗？' : confirmDialog.mode === 'switch' ? '切换后会放弃当前界面的临时修改，确认继续吗？' : `配置“${confirmDialog.displayName}”及其本地配置文件将被删除，且无法通过本工具恢复，确认继续吗？`}</p>
           <div className="action-row modal-actions">
-            <button type="button" className="button secondary" disabled={busy} onClick={() => setConfirmDialog(undefined)}>取消</button>
+            <button type="button" className="button secondary" disabled={busy} autoFocus onClick={() => setConfirmDialog(undefined)}>取消</button>
             <button type="button" className={confirmDialog.mode === 'delete' ? 'button danger' : 'button primary'} disabled={busy} onClick={() => void submitConfirmDialog()}>{confirmDialog.mode === 'delete' ? '删除' : '确认'}</button>
           </div>
         </div>
@@ -616,20 +748,36 @@ export function App(): JSX.Element {
   );
 }
 
-function SectionTitle({ number, title, subtitle }: { number: string; title: string; subtitle: string }): JSX.Element {
-  return <div className="section-title"><span className="section-number">{number}</span><div><h2>{title}</h2><p>{subtitle}</p></div></div>;
+function SectionTitle({ number, title, subtitle, icon }: { number: string; title: string; subtitle: string; icon?: IconName }): JSX.Element {
+  return <div className="section-title"><span className="section-number">{number}</span><div><h2>{title}</h2><p>{subtitle}</p></div>{icon && <span className="section-icon" aria-hidden="true"><Icon name={icon} size={15} /></span>}</div>;
 }
 
 function Field({ label, hint, children }: { label: string; hint?: string; children: React.ReactNode }): JSX.Element {
-  return <label className="field"><span className="field-label">{label}</span>{children}{hint && <span className="hint">{hint}</span>}</label>;
+  return <label className="field"><span className="field-label">{label}{hint && <HintIcon tip={hint} />}</span>{children}</label>;
+}
+
+/** label 右侧的感叹号图标，悬停或键盘聚焦时以气泡显示字段说明。 */
+function HintIcon({ tip }: { tip: string }): JSX.Element {
+  return <span
+    className="field-hint-icon"
+    data-tip={tip}
+    role="img"
+    aria-label={`提示：${tip}`}
+    tabIndex={0}
+    onClick={(event) => {
+      // 图标常位于 <label> 内部，阻止点击冒泡触发所在行的输入框/开关。
+      event.preventDefault();
+      event.stopPropagation();
+    }}
+  ><Icon name="alert-circle" size={13} /></span>;
 }
 
 function CommandEditor({ command, onChange, disabled }: { command: { program: string; args: string[] }; onChange: (value: { program: string; args: string[] }) => void; disabled?: boolean }): JSX.Element {
   return <div className="command-editor"><input value={command.program} disabled={disabled} onChange={(event) => onChange({ ...command, program: event.target.value })} title="可执行程序，例如 npm" /><input value={command.args.join(' ')} disabled={disabled} placeholder="参数，例如 run build" onChange={(event) => onChange({ ...command, args: splitArgs(event.target.value) })} title="程序参数" /></div>;
 }
 
-function Toggle({ label, checked, onChange }: { label: string; checked: boolean; onChange: (value: boolean) => void }): JSX.Element {
-  return <label className="toggle-row"><input type="checkbox" checked={checked} onChange={(event) => onChange(event.target.checked)} /><span className="switch" /><span>{label}</span></label>;
+function Toggle({ label, hint, checked, onChange }: { label: string; hint?: string; checked: boolean; onChange: (value: boolean) => void }): JSX.Element {
+  return <label className="toggle-row"><input type="checkbox" role="switch" aria-checked={checked} checked={checked} onChange={(event) => onChange(event.target.checked)} /><span className="switch" /><span>{label}</span>{hint && <HintIcon tip={hint} />}</label>;
 }
 
 function StatusPill({ ok, text }: { ok: boolean; text: string }): JSX.Element {
@@ -637,12 +785,77 @@ function StatusPill({ ok, text }: { ok: boolean; text: string }): JSX.Element {
 }
 
 function ChecklistItem({ ok, text }: { ok: boolean; text: string }): JSX.Element {
-  return <div className="check-item"><span className={ok ? 'check ok' : 'check'}>{ok ? '✓' : '!'}</span>{text}</div>;
+  return <div className={`check-item${ok ? ' is-ok' : ''}`}><span className={ok ? 'check ok' : 'check'} aria-hidden="true">{ok ? <Icon name="check" size={11} /> : <Icon name="alert" size={11} />}</span>{text}</div>;
 }
 
 function phaseLabel(phase: DeployProgress['phase']): string {
   const labels: Partial<Record<DeployProgress['phase'], string>> = { validating: '参数校验', 'recording-state': '记录本地状态', fetching: '获取远端更新', 'switching-branch': '切换分支', 'backing-up-artifact': '暂存旧产物', installing: '安装依赖', building: '构建项目', packaging: '打包产物', 'restoring-local': '恢复本地', connecting: '连接 SSH', uploading: '上传产物', deploying: '切换远程目录', 'health-checking': '健康检查', 'rolling-back': '远程回滚', completed: '已完成', failed: '失败', cancelled: '已取消' };
   return labels[phase] || phase;
+}
+
+type IconName = 'folder' | 'git-branch' | 'server' | 'send' | 'shield' | 'check' | 'close' | 'check-circle' | 'alert-circle' | 'alert' | 'info' | 'terminal' | 'copy' | 'refresh' | 'chevron-down';
+
+const ICONS: Record<IconName, JSX.Element> = {
+  folder: <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />,
+  'git-branch': <><line x1="6" y1="3" x2="6" y2="15" /><circle cx="18" cy="6" r="3" /><circle cx="6" cy="18" r="3" /><path d="M18 9a9 9 0 0 1-9 9" /></>,
+  server: <><rect x="2" y="3" width="20" height="7" rx="2" /><rect x="2" y="14" width="20" height="7" rx="2" /><line x1="6" y1="6.5" x2="6.01" y2="6.5" /><line x1="6" y1="17.5" x2="6.01" y2="17.5" /></>,
+  send: <><path d="M22 2 11 13" /><path d="M22 2 15 22l-4-9-9-4z" /></>,
+  shield: <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />,
+  check: <path d="M20 6 9 17l-5-5" />,
+  close: <path d="M18 6 6 18M6 6l12 12" />,
+  'check-circle': <><circle cx="12" cy="12" r="9" /><path d="m8.5 12 2.5 2.5 5-5" /></>,
+  'alert-circle': <><circle cx="12" cy="12" r="9" /><path d="M12 8v4" /><path d="M12 16h.01" /></>,
+  info: <><circle cx="12" cy="12" r="9" /><path d="M12 16v-4" /><path d="M12 8h.01" /></>,
+  terminal: <><path d="m4 17 6-5-6-5" /><path d="M12 19h8" /></>,
+  copy: <><rect x="9" y="9" width="12" height="12" rx="2" /><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" /></>,
+  refresh: <><path d="M21 12a9 9 0 1 1-2.64-6.36" /><path d="M21 3v6h-6" /></>,
+  'chevron-down': <path d="m6 9 6 6 6-6" />,
+  alert: <><path d="M12 8v5" /><path d="M12 16.5h.01" /></>,
+};
+
+function Icon({ name, size = 16, className }: { name: IconName; size?: number; className?: string }): JSX.Element {
+  return <svg className={className} width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">{ICONS[name]}</svg>;
+}
+
+const NOTICE_ICON: Record<Notice['kind'], IconName> = { success: 'check-circle', error: 'alert-circle', warning: 'alert-circle', info: 'info' };
+
+const LOG_PHASE_CLASS: Partial<Record<DeployProgress['phase'], string>> = {
+  validating: 'log-build', 'recording-state': 'log-build', fetching: 'log-build', 'switching-branch': 'log-build',
+  'backing-up-artifact': 'log-build', installing: 'log-build', building: 'log-build', packaging: 'log-build', 'restoring-local': 'log-build',
+  connecting: 'log-upload', uploading: 'log-upload',
+  deploying: 'log-deploy',
+  'health-checking': 'log-check',
+  'rolling-back': 'log-error', failed: 'log-error',
+  cancelled: 'log-warn',
+  completed: 'log-done',
+};
+
+function parseLogLine(line: string): { tag: string; message: string; className: string } {
+  const match = /^\[([a-z-]+)\]\s?(.*)$/i.exec(line);
+  if (!match) return { tag: '', message: line, className: '' };
+  const tag = match[1] ?? '';
+  const message = match[2] ?? '';
+  const group = (LOG_PHASE_CLASS as Record<string, string | undefined>)[tag];
+  return { tag, message, className: group ? ` ${group}` : '' };
+}
+
+const FOCUSABLE_SELECTOR = 'button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [href]';
+
+function trapModalTab(event: React.KeyboardEvent<HTMLDivElement>): void {
+  if (event.key !== 'Tab') return;
+  const container = event.currentTarget;
+  const focusable = Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR));
+  if (!focusable.length) return;
+  const first = focusable[0] as HTMLElement;
+  const last = focusable[focusable.length - 1] as HTMLElement;
+  const active = document.activeElement;
+  if (event.shiftKey && (active === first || !(active instanceof Node) || !container.contains(active))) {
+    event.preventDefault();
+    last.focus();
+  } else if (!event.shiftKey && active === last) {
+    event.preventDefault();
+    first.focus();
+  }
 }
 
 async function inspectProject(directory: string, setInspection: (value: ProjectInspection) => void, setNotice: (value: Notice) => void): Promise<void> {

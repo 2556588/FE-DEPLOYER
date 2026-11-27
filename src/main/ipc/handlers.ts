@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { BrowserWindow, dialog, ipcMain } from 'electron';
+import { BrowserWindow, Notification, dialog, ipcMain } from 'electron';
 import type { IpcMainInvokeEvent } from 'electron';
 import type {
   PublicDeployConfig,
@@ -7,6 +7,7 @@ import type {
   ServerAuthentication,
   StoredDeployConfig,
   GitSessionState,
+  DeploymentResult,
 } from '../../shared/config-types';
 import type { DeployRequest, SaveConfigRequest } from '../../shared/ipc-types';
 import { parseDeployConfig } from '../../shared/config-schema';
@@ -21,6 +22,7 @@ import { restoreDirectoryFromBackup } from '../services/recovery-paths';
 import { ElectronSecretStorage, type SecretStorageAdapter } from '../services/secret-storage';
 import { SshService } from '../services/ssh-service';
 import { DeploymentHistoryService } from '../services/deployment-history';
+import { buildDeployNotificationContent, shouldNotifyDeployResult } from '../services/deploy-notify-content';
 import { defaultResourceLockService, type ResourceLockService } from '../services/resource-lock';
 import { isAllowedRendererNavigation } from '../navigation-policy';
 import {
@@ -122,6 +124,9 @@ export function registerIpcHandlers(dependencies: IpcDependencies): void {
         onProgress: (progress) => {
           for (const window of BrowserWindow.getAllWindows()) window.webContents.send('deploy:progress', progress);
         },
+      }).then((result) => {
+        notifyDeployOutcome(result);
+        return result;
       });
     } finally {
       if (activeController === controller) activeController = undefined;
@@ -134,6 +139,36 @@ export function registerIpcHandlers(dependencies: IpcDependencies): void {
   handle('recovery:list', noArgsSchema, () => dependencies.recovery.listActive());
   handle('recovery:restore', idArgsSchema, async (args) => recoverSession(args[0] as string, dependencies));
   handle('history:list', noArgsSchema, () => dependencies.history?.list() || Promise.resolve([]));
+}
+
+/**
+ * 发布结束后，若应用不在前台（窗口失焦或最小化），用系统通知提醒用户结果；
+ * 点击通知会恢复并聚焦主窗口。前台时页面 banner 已足够，不打扰。
+ */
+function notifyDeployOutcome(result: DeploymentResult): void {
+  if (!shouldNotifyDeployResult(result.status)) return;
+  const windows = BrowserWindow.getAllWindows();
+  if (windows.some((window) => window.isFocused() && !window.isMinimized())) return;
+  if (!Notification.isSupported()) return;
+  const { title, body } = buildDeployNotificationContent(result);
+  const notification = new Notification({
+    title,
+    body,
+    silent: false,
+    // Windows 上通知默认几秒后自动收起，用户不在屏幕前会错过；
+    // 'never' 让通知一直停留在屏幕上直到用户手动关闭（关闭后仍保留在通知中心）。
+    ...(process.platform === 'win32' ? { timeoutType: 'never' } : {}),
+  });
+  notification.on('click', () => {
+    const window = windows[0];
+    if (!window) return;
+    if (window.isMinimized()) window.restore();
+    window.show();
+    window.focus();
+  });
+  notification.show();
+  // 任务栏图标闪烁双保险：Windows 上持续闪烁直到窗口获得焦点，防止用户错过通知。
+  for (const window of windows) window.flashFrame(true);
 }
 
 function guardedHandle(
