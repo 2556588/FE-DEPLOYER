@@ -179,7 +179,7 @@ export class RemoteDeployService {
           throw new UserFacingError('remote-target-symlink', '远程发布目录或工具控制目录是符号链接，请先完成迁移后重试');
         }
         if (`${preflight.stdout}\n${preflight.stderr}`.includes('REMOTE_LOCK_HELD')) {
-          throw new UserFacingError('remote-lock-held', '远程发布目标已有另一个 FE Deployer 发布任务占用，请确认后重试');
+          throw new UserFacingError('remote-lock-held', buildLockHeldMessage(`${preflight.stdout}\n${preflight.stderr}`, controlRootPath));
         }
         throw new Error(`远程临时目录检查失败：${preflight.stderr || preflight.stdout}`);
       }
@@ -499,6 +499,31 @@ printf 'FE_DEPLOYER_LOCK_RELEASED\\n'`);
 
 function throwIfCancelled(signal: AbortSignal | undefined): void {
   if (signal?.aborted) throw new UserFacingError('cancelled', '操作已取消');
+}
+
+/**
+ * 锁占用超过该时长且没有活跃发布流程时，视为疑似陈旧锁：
+ * 正常发布从拿锁到释放通常远小于 30 分钟（包含上传和构建产物传输）。
+ */
+const STALE_LOCK_AGE_SECONDS = 30 * 60;
+
+export function buildLockHeldMessage(preflightOutput: string, controlRootPath: string): string {
+  const holder = /^FE_DEPLOYER_LOCK_OWNER (.+)$/m.exec(preflightOutput)?.[1]?.trim();
+  const ageLine = /^FE_DEPLOYER_LOCK_AGE (-?\d+)$/m.exec(preflightOutput)?.[1];
+  const ageSeconds = ageLine !== undefined ? Number(ageLine) : undefined;
+  const details: string[] = [];
+  if (holder) details.push(`锁持有者：${holder}`);
+  if (ageSeconds !== undefined && Number.isFinite(ageSeconds) && ageSeconds >= 0) details.push(`已占用 ${formatLockAge(ageSeconds)}`);
+  const staleHint = ageSeconds !== undefined && ageSeconds >= STALE_LOCK_AGE_SECONDS
+    ? `占用时长已超过 ${Math.round(STALE_LOCK_AGE_SECONDS / 60)} 分钟，很可能是上次发布中断留下的陈旧锁；请先确认没有其他发布正在进行（可查看 ${controlRootPath}/manifests 中的 phase），再手动删除锁目录 ${controlRootPath}/lock 后重试`
+    : '请确认没有另一个 FE Deployer 正在向同一目标发布，稍后重试';
+  return ['远程发布目标已有另一个 FE Deployer 发布任务占用', ...details, staleHint].join('，');
+}
+
+function formatLockAge(seconds: number): string {
+  if (seconds < 60) return `${seconds} 秒`;
+  if (seconds < 3600) return `${Math.floor(seconds / 60)} 分 ${seconds % 60} 秒`;
+  return `${Math.floor(seconds / 3600)} 小时 ${Math.floor((seconds % 3600) / 60)} 分`;
 }
 
 function isTransportError(error: unknown): boolean {

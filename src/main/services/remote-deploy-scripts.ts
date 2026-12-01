@@ -82,6 +82,12 @@ mkdir -p -- "$control_root"
 mkdir -p -- ${directories}
 if [ -L "$lock" ]; then printf '%s\\n' 'REMOTE_LOCK_HELD' >&2; exit 75; fi
 if ! mkdir -- "$lock" 2>/dev/null; then
+  if [ -f "$lock/owner" ]; then
+    printf 'FE_DEPLOYER_LOCK_OWNER %s\\n' "$(cat "$lock/owner" 2>/dev/null)" >&2
+  fi
+  if lock_mtime=$(stat -c %Y "$lock" 2>/dev/null) || lock_mtime=$(date -r "$lock" +%s 2>/dev/null); then
+    printf 'FE_DEPLOYER_LOCK_AGE %s\\n' "$(( $(date +%s) - lock_mtime ))" >&2
+  fi
   printf '%s\\n' 'REMOTE_LOCK_HELD' >&2
   exit 75
 fi

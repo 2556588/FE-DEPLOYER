@@ -6,9 +6,34 @@ import {
   RemoteDeploymentCancelledError,
   RemoteInplaceDeploymentError,
   RemoteDeploymentUncertainError,
+  buildLockHeldMessage,
   type RemoteDeploymentState,
 } from '../src/main/services/remote-deploy-service';
 import type { SshConnection } from '../src/main/services/ssh-service';
+
+describe('buildLockHeldMessage', () => {
+  const controlRoot = '/srv/.site.fe-deployer';
+
+  it('reports the lock holder and age when the preflight exposes them', () => {
+    const message = buildLockHeldMessage('FE_DEPLOYER_LOCK_OWNER release-1730000000-ab12cd34\nFE_DEPLOYER_LOCK_AGE 125\nREMOTE_LOCK_HELD\n', controlRoot);
+    expect(message).toContain('锁持有者：release-1730000000-ab12cd34');
+    expect(message).toContain('已占用 2 分 5 秒');
+    expect(message).toContain('请确认没有另一个 FE Deployer 正在向同一目标发布');
+  });
+
+  it('suggests manual stale-lock removal once the lock age exceeds the threshold', () => {
+    const message = buildLockHeldMessage(`FE_DEPLOYER_LOCK_OWNER stale-1-abc\nFE_DEPLOYER_LOCK_AGE ${31 * 60}\n`, controlRoot);
+    expect(message).toContain('陈旧锁');
+    expect(message).toContain(`${controlRoot}/lock`);
+  });
+
+  it('keeps a generic message when no lock details are available', () => {
+    const message = buildLockHeldMessage('REMOTE_LOCK_HELD\n', controlRoot);
+    expect(message).toContain('远程发布目标已有另一个 FE Deployer 发布任务占用');
+    expect(message).not.toContain('锁持有者');
+    expect(message).not.toContain('陈旧锁');
+  });
+});
 
 describe('RemoteDeployService configuration', () => {
   it('requires a valid URL whenever health checks are enabled', async () => {
