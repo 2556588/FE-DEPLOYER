@@ -1,3 +1,8 @@
+import { execFile } from 'node:child_process';
+import { existsSync, promises as fs } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { promisify } from 'node:util';
 import { DEFAULT_CONFIG } from '../src/shared/config-schema';
 import type { ArtifactInfo } from '../src/shared/config-types';
 import { UserFacingError } from '../src/shared/errors';
@@ -740,5 +745,114 @@ describe('RemoteDeployService remote releases & one-click rollback', () => {
 
     expect(execs.some((command) => command.includes('tar -xzf') && command.includes('.fe-deployer/packages/'))).toBe(true);
     expect(writes.some((path) => path.endsWith('manifests/current.json.part'))).toBe(true);
+  });
+});
+
+describe('RemoteDeployService cleanup command assembly', () => {
+  const execFileAsync = promisify(execFile);
+
+  const resolvePosixShell = (): string => process.platform === 'win32'
+    ? ['D:\\git\\Git\\usr\\bin\\sh.exe', 'C:\\Program Files\\Git\\usr\\bin\\sh.exe', 'sh.exe'].find((candidate) => existsSync(candidate)) || 'sh.exe'
+    : 'sh';
+
+  it('assembles an inplace cleanup command that passes POSIX syntax validation and releases the lock', async () => {
+    const commands: string[] = [];
+    const connection: SshConnection = {
+      fingerprint: 'SHA256:test',
+      exec: async (command) => {
+        commands.push(command);
+        return { code: 0, stdout: '', stderr: '' };
+      },
+      upload: async () => undefined,
+      writeFile: async () => undefined,
+      close: () => undefined,
+    };
+    // 复现现场：inplace 成功发布后的 verified 状态（keepReleases 强制 >=2，retention 必生成）。
+    const state: RemoteDeploymentState = {
+      targetPath: '/srv/site',
+      controlRootPath: '/srv/.site.fe-deployer',
+      lockPath: '/srv/.site.fe-deployer/lock',
+      lockOwner: 'sha256-abc-1796111020564-e58fd679',
+      manifestPath: '/srv/.site.fe-deployer/manifests/release.json',
+      packagePath: '/srv/.site.fe-deployer/packages/fe-deployer-release-1.tar.gz',
+      checksumPath: '/srv/.site.fe-deployer/packages/fe-deployer-release-1.tar.gz.sha256',
+      packageRootPath: '/srv/.site.fe-deployer/packages',
+      keepReleases: 2,
+      strategy: 'inplace',
+      requiredFile: 'index.html',
+      requiredFiles: ['index.html'],
+      phase: 'verified',
+      activated: true,
+      targetMutationStarted: true,
+      releaseId: 'release',
+    };
+
+    await new RemoteDeployService().cleanup(connection, state);
+
+    expect(commands).toHaveLength(1);
+    const command = commands[0]!;
+    // 历史缺陷：三段脚本模板串接后变成 `...; doneset -eu`，bash 报 unexpected end of file，
+    // 锁释放整条未执行，每次成功的 inplace 发布都留下陈旧锁。
+    expect(command).not.toContain('doneset');
+    expect(command).toContain("lock='/srv/.site.fe-deployer/lock'");
+    expect(command).toContain("owner='sha256-abc-1796111020564-e58fd679'");
+    expect(command).toContain('rm -rf -- "$lock"');
+
+    const filePath = path.join(await fs.mkdtemp(path.join(os.tmpdir(), 'fe-deployer-cleanup-syntax-')), 'cleanup.sh');
+    try {
+      await fs.writeFile(filePath, `${command}\n`, 'utf8');
+      await expect(execFileAsync(resolvePosixShell(), ['-n', filePath])).resolves.toBeDefined();
+    } finally {
+      await fs.rm(path.dirname(filePath), { recursive: true, force: true });
+    }
+  });
+
+  it('assembles a versioned cleanup command that passes POSIX syntax validation', async () => {
+    const commands: string[] = [];
+    const connection: SshConnection = {
+      fingerprint: 'SHA256:test',
+      exec: async (command) => {
+        commands.push(command);
+        return { code: 0, stdout: '', stderr: '' };
+      },
+      upload: async () => undefined,
+      writeFile: async () => undefined,
+      close: () => undefined,
+    };
+    const state: RemoteDeploymentState = {
+      targetPath: '/srv/site',
+      controlRootPath: '/srv/.site.fe-deployer',
+      lockPath: '/srv/.site.fe-deployer/lock',
+      lockOwner: 'release-1796111020564-ab12cd34',
+      manifestPath: '/srv/.site.fe-deployer/manifests/release.json',
+      packagePath: '/srv/.site.fe-deployer/incoming/release.tar.gz',
+      checksumPath: '/srv/.site.fe-deployer/incoming/release.tar.gz.sha256',
+      stagePath: '/srv/.site.fe-deployer/stages/release',
+      releaseRootPath: '/srv/.site.fe-deployer/releases',
+      releasePath: '/srv/.site.fe-deployer/releases/release',
+      versioned: true,
+      keepReleases: 3,
+      strategy: 'replace',
+      requiredFile: 'index.html',
+      requiredFiles: ['index.html'],
+      phase: 'verified',
+      activated: true,
+      targetMutationStarted: true,
+      releaseId: 'release',
+    };
+
+    await new RemoteDeployService().cleanup(connection, state);
+
+    expect(commands).toHaveLength(1);
+    const command = commands[0]!;
+    expect(command).toContain("release_root='/srv/.site.fe-deployer/releases'");
+
+    const filePath = path.join(await fs.mkdtemp(path.join(os.tmpdir(), 'fe-deployer-cleanup-syntax-')), 'cleanup.sh');
+    try {
+      await fs.writeFile(filePath, `${command}\n`, 'utf8');
+      await expect(execFileAsync(resolvePosixShell(), ['-n', filePath])).resolves.toBeDefined();
+    } finally {
+      await fs.rm(path.dirname(filePath), { recursive: true, force: true });
+    }
   });
 });

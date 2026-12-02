@@ -41,6 +41,7 @@ const api: FeDeployerApi = {
   recovery: {
     list: () => ipcRenderer.invoke('recovery:list'),
     restore: (sessionId) => ipcRenderer.invoke('recovery:restore', sessionId),
+    discard: (sessionId) => ipcRenderer.invoke('recovery:discard', sessionId),
   },
   history: {
     list: () => ipcRenderer.invoke('history:list'),

@@ -4,6 +4,30 @@ import path from 'node:path';
 import { RecoveryService } from '../src/main/services/recovery-service';
 
 describe('RecoveryService', () => {
+  it('removes the journal file so a discarded recovery task disappears from the banner', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'fe-deployer-recovery-'));
+    const journalDirectory = path.join(root, 'journals');
+    try {
+      const service = new RecoveryService(journalDirectory);
+      const session = await service.create('session-discard', {
+        projectDirectory: path.join(root, 'project'),
+        sessionDirectory: path.join(root, 'app-sessions', 'session-discard'),
+        originalCommit: '',
+        originalDetached: false,
+        targetRef: '',
+        phase: 'recorded',
+      });
+      expect((await service.listActive()).map((item) => item.sessionId)).toContain('session-discard');
+
+      await service.remove(session);
+
+      expect(await fs.stat(session.filePath).catch(() => undefined)).toBeUndefined();
+      expect((await service.listActive()).map((item) => item.sessionId)).not.toContain('session-discard');
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
   it('removes a completed project-side session directory during stale cleanup', async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'fe-deployer-recovery-'));
     const journalDirectory = path.join(root, 'journals');

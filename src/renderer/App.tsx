@@ -49,7 +49,8 @@ type RollbackDialogState = {
 type ConfirmDialogState =
   | { mode: 'discard' }
   | { mode: 'switch'; nextId: string }
-  | { mode: 'delete'; configId: string; displayName: string };
+  | { mode: 'delete'; configId: string; displayName: string }
+  | { mode: 'discard-recovery'; sessionId: string; branchLabel: string };
 
 const emptyInspection: ProjectInspection = {
   exists: false,
@@ -314,6 +315,14 @@ export function App(): JSX.Element {
     } else if (dialog.mode === 'switch') {
       try {
         await loadConfig(dialog.nextId, true);
+      } catch (error) {
+        setNotice({ kind: 'error', text: getErrorMessage(error) });
+      }
+    } else if (dialog.mode === 'discard-recovery') {
+      try {
+        const result = await window.feDeployer.recovery.discard(dialog.sessionId);
+        setNotice({ kind: result.ok ? 'success' : 'error', text: result.message });
+        setRecoverySessions(await window.feDeployer.recovery.list());
       } catch (error) {
         setNotice({ kind: 'error', text: getErrorMessage(error) });
       }
@@ -629,6 +638,15 @@ export function App(): JSX.Element {
     }
   };
 
+  /** 清除恢复任务：二次确认后删除恢复日志与会话备份，本地状态保持当前样子。 */
+  const discardRecovery = (session: RecoverySession): void => {
+    setConfirmDialog({
+      mode: 'discard-recovery',
+      sessionId: session.sessionId,
+      branchLabel: session.state.originalBranch || session.state.originalCommit.slice(0, 8),
+    });
+  };
+
   if (!config) return <div className="loading"><span className="loading-spinner" aria-hidden="true" />正在读取发布配置…</div>;
   const inplaceDeployment = config.deployment.strategy === 'inplace';
   const configWarnings = summaries.find((item) => item.id === selectedId)?.warnings ?? [];
@@ -706,7 +724,12 @@ export function App(): JSX.Element {
       {recoverySessions.length > 0 && <section className="recovery-banner">
         <span className="recovery-icon" aria-hidden="true"><Icon name="alert-circle" size={18} /></span>
         <div><strong>发现未完成的本地恢复任务</strong><span>上次发布可能在切换分支或构建期间中断，请先恢复本地状态。</span></div>
-        <div className="recovery-list">{recoverySessions.map((session) => <button key={session.sessionId} className="button warning" onClick={() => void restoreRecovery(session)}>恢复 {session.state.originalBranch || session.state.originalCommit.slice(0, 8)}</button>)}</div>
+        <div className="recovery-list">{recoverySessions.map((session) => (
+          <span key={session.sessionId} className="recovery-actions">
+            <button className="button warning" onClick={() => void restoreRecovery(session)}>恢复 {session.state.originalBranch || session.state.originalCommit.slice(0, 8)}</button>
+            <button className="button secondary" title="删除这条恢复日志和会话备份，本地状态保持当前样子不再恢复" onClick={() => discardRecovery(session)}>清除</button>
+          </span>
+        ))}</div>
       </section>}
 
       {configWarnings.map((warning) => <div className="notice warning" role="status" key={warning}>
@@ -1038,12 +1061,12 @@ export function App(): JSX.Element {
       {confirmDialog && <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget && !busy) setConfirmDialog(undefined); }} onKeyDown={(event) => { if (event.key === 'Escape' && !busy) setConfirmDialog(undefined); trapModalTab(event); }}>
         <div className="modal-card" role="dialog" aria-modal="true" aria-labelledby="confirm-dialog-title">
           <div className="card-heading">
-            <div><span className="eyebrow">{confirmDialog.mode === 'delete' ? 'DELETE CONFIG' : 'UNSAVED CHANGES'}</span><h2 id="confirm-dialog-title">{confirmDialog.mode === 'discard' ? '放弃临时修改？' : confirmDialog.mode === 'switch' ? '切换配置文件？' : '删除配置文件？'}</h2></div>
+            <div><span className="eyebrow">{confirmDialog.mode === 'delete' ? 'DELETE CONFIG' : confirmDialog.mode === 'discard-recovery' ? 'DISCARD RECOVERY' : 'UNSAVED CHANGES'}</span><h2 id="confirm-dialog-title">{confirmDialog.mode === 'discard' ? '放弃临时修改？' : confirmDialog.mode === 'switch' ? '切换配置文件？' : confirmDialog.mode === 'discard-recovery' ? '清除恢复任务？' : '删除配置文件？'}</h2></div>
           </div>
-          <p className="modal-message">{confirmDialog.mode === 'discard' ? '当前界面的修改尚未保存，确认重新读取配置文件吗？' : confirmDialog.mode === 'switch' ? '切换后会放弃当前界面的临时修改，确认继续吗？' : `配置“${confirmDialog.displayName}”及其本地配置文件将被删除，且无法通过本工具恢复，确认继续吗？`}</p>
+          <p className="modal-message">{confirmDialog.mode === 'discard' ? '当前界面的修改尚未保存，确认重新读取配置文件吗？' : confirmDialog.mode === 'switch' ? '切换后会放弃当前界面的临时修改，确认继续吗？' : confirmDialog.mode === 'discard-recovery' ? `将删除“${confirmDialog.branchLabel}”的恢复日志和会话备份文件，本地分支与产物保持当前样子、不再自动恢复，确认清除吗？` : `配置“${confirmDialog.displayName}”及其本地配置文件将被删除，且无法通过本工具恢复，确认继续吗？`}</p>
           <div className="action-row modal-actions">
             <button type="button" className="button secondary" disabled={busy} autoFocus onClick={() => setConfirmDialog(undefined)}>取消</button>
-            <button type="button" className={confirmDialog.mode === 'delete' ? 'button danger' : 'button primary'} disabled={busy} onClick={() => void submitConfirmDialog()}>{confirmDialog.mode === 'delete' ? '删除' : '确认'}</button>
+            <button type="button" className={confirmDialog.mode === 'delete' || confirmDialog.mode === 'discard-recovery' ? 'button danger' : 'button primary'} disabled={busy} onClick={() => void submitConfirmDialog()}>{confirmDialog.mode === 'delete' ? '删除' : confirmDialog.mode === 'discard-recovery' ? '清除' : '确认'}</button>
           </div>
         </div>
       </div>}

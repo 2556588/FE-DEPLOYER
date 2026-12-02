@@ -55,6 +55,14 @@ export class RecoveryService {
   }
 
   /**
+   * 用户明确选择「清除」时调用：直接删除恢复日志文件，让该任务从横幅消失。
+   * 会话目录（构建备份等）由调用方在路径校验后另行清理，这里只负责日志本体。
+   */
+  async remove(session: RecoverySession): Promise<void> {
+    await fs.unlink(session.filePath).catch(() => undefined);
+  }
+
+  /**
    * Clean up completed/recovered journal files and their associated session
    * directories. Orphaned session directories without a journal are also
    * removed. This is safe to call on application startup.

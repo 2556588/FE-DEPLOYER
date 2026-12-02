@@ -200,6 +200,7 @@ export function registerIpcHandlers(dependencies: IpcDependencies): void {
 
   handle('recovery:list', noArgsSchema, () => dependencies.recovery.listActive());
   handle('recovery:restore', idArgsSchema, async (args) => recoverSession(args[0] as string, dependencies));
+  handle('recovery:discard', idArgsSchema, async (args) => discardSession(args[0] as string, dependencies));
   handle('history:list', noArgsSchema, () => dependencies.history?.list() || Promise.resolve([]));
 }
 
@@ -414,6 +415,25 @@ async function recoverSession(sessionId: string, dependencies: IpcDependencies):
   } finally {
     resourceLock.release();
   }
+}
+
+/**
+ * 用户确认「清除」恢复任务：删除会话目录（构建/产物备份）并移除恢复日志，
+ * 本地项目与产物保持当前状态不再自动恢复。即使路径校验失败也要移除日志，
+ * 避免横幅永远残留；会话目录只在校验通过（属于本工具管理的会话根）时才删除。
+ */
+async function discardSession(sessionId: string, dependencies: IpcDependencies): Promise<{ ok: boolean; message: string }> {
+  const session = (await dependencies.recovery.listActive()).find((item) => item.sessionId === sessionId);
+  if (!session) return { ok: false, message: '找不到需要清除的会话' };
+  let message = '已清除该恢复任务，本地状态保持当前样子';
+  try {
+    const recoveryPaths = validateRecoveryPaths(sessionId, session.state, dependencies.workDirectory);
+    await removeTree(recoveryPaths.sessionDirectory).catch(() => undefined);
+  } catch (error) {
+    message += `；会话目录未清理：${errorMessage(error)}`;
+  }
+  await dependencies.recovery.remove(session);
+  return { ok: true, message };
 }
 
 interface RecoveryPaths {

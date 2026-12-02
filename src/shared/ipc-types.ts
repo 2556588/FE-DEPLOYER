@@ -69,6 +69,8 @@ export interface FeDeployerApi {
   recovery: {
     list(): Promise<RecoverySession[]>;
     restore(sessionId: string): Promise<{ ok: boolean; message: string }>;
+    /** 清除一条恢复任务：删除恢复日志与会话备份目录，本地状态保持当前样子。 */
+    discard(sessionId: string): Promise<{ ok: boolean; message: string }>;
   };
   history: {
     list(): Promise<DeploymentHistoryRecord[]>;

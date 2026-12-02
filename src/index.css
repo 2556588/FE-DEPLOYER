@@ -1132,6 +1132,11 @@ textarea {
   flex-wrap: wrap;
 }
 
+.recovery-actions {
+  display: inline-flex;
+  gap: 7px;
+}
+
 .notice {
   display: flex;
   align-items: flex-start;

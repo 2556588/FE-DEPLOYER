@@ -378,9 +378,12 @@ export class RemoteDeployService {
         ? buildRetentionScript(state.targetPath, state.releaseRootPath, state.keepReleases)
         : '';
     const lockRelease = state.lockPath && state.lockOwner
-      ? `\nlock=${shellQuote(state.lockPath)}\nowner=${shellQuote(state.lockOwner)}\nif [ -f "$lock/owner" ] && [ "$(cat "$lock/owner")" = "$owner" ]; then rm -rf -- "$lock"; fi`
+      ? `lock=${shellQuote(state.lockPath)}\nowner=${shellQuote(state.lockOwner)}\nif [ -f "$lock/owner" ] && [ "$(cat "$lock/owner")" = "$owner" ]; then rm -rf -- "$lock"; fi`
       : '';
-    const command = `${cleanup}${retention}${lockRelease}`;
+    // 三段脚本必须逐行拼接：直接模板串接会把下一段开头粘到上一段末尾
+    // （曾导致 `...; doneset -eu` 使 bash 报 unexpected end of file，
+    // 锁释放整条未执行，每次成功的 inplace 发布都留下陈旧锁）。
+    const command = [cleanup, retention, lockRelease].filter(Boolean).join('\n');
     if (!command.trim()) return;
     const result = await connection.exec(command);
     if (result.code !== 0) throw new Error(`远程临时文件清理失败：${result.stderr || result.stdout}`);

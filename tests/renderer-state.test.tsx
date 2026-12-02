@@ -4,6 +4,7 @@ import { fireEvent, render, screen, waitFor, within } from '@testing-library/rea
 import { App } from '../src/renderer/App';
 import { DEFAULT_CONFIG } from '../src/shared/config-schema';
 import type { FeDeployerApi } from '../src/shared/ipc-types';
+import type { RecoverySession } from '../src/shared/config-types';
 
 function publicConfig(id: string, directory: string) {
   const config = structuredClone(DEFAULT_CONFIG);
@@ -23,6 +24,7 @@ function installApi(
   configs: ReturnType<typeof publicConfig>[],
   load: (id: string) => Promise<ReturnType<typeof publicConfig>>,
   warnings: Partial<Record<string, string[]>> = {},
+  recoverySessions: RecoverySession[] = [],
 ): void {
   const api: FeDeployerApi = {
     config: {
@@ -40,7 +42,7 @@ function installApi(
     git: { status: vi.fn(async () => ({ currentCommit: '', detached: false, dirty: false, modifiedFiles: [], untrackedFiles: [], stagedFiles: [] })), refs: vi.fn(async () => []) },
     ssh: { test: vi.fn(async () => ({ ok: false, message: 'not used', capabilities: [] })) },
     deploy: { start: vi.fn(), cancel: vi.fn(async () => undefined), onProgress: vi.fn(() => () => undefined), preview: vi.fn(async () => ({ target: { name: 'main', commit: 'a'.repeat(40) }, commits: [], dirty: false })), remoteReleases: vi.fn(async () => ({ mode: 'versioned' as const, versioned: true, releases: [] })), rollbackTo: vi.fn(async () => ({ ok: true, message: 'ok' })) },
-    recovery: { list: vi.fn(async () => []), restore: vi.fn(async () => ({ ok: true, message: 'ok' })) },
+    recovery: { list: vi.fn(async () => recoverySessions), restore: vi.fn(async () => ({ ok: true, message: 'ok' })), discard: vi.fn(async () => ({ ok: true, message: '已清除该恢复任务，本地状态保持当前样子' })) },
     history: { list: vi.fn(async () => []) },
   };
   window.feDeployer = api;
@@ -54,6 +56,33 @@ describe('App configuration state', () => {
     render(<App />);
 
     expect(await screen.findByText('source.provider 已废弃并被忽略')).toBeInTheDocument();
+  });
+
+  it('clears a recovery task from the banner after explicit confirmation', async () => {
+    const one = publicConfig('one', 'C:/one');
+    const session: RecoverySession = {
+      sessionId: 'session-1',
+      filePath: 'C:/userData/recovery/session-1.json',
+      state: { projectDirectory: 'C:/one', originalBranch: 'feature/bc-addModule', originalCommit: 'a'.repeat(40), originalDetached: false, targetRef: '', phase: 'needs-recovery' },
+      createdAt: '2026-12-02T00:00:00.000Z',
+      updatedAt: '2026-12-02T00:00:00.000Z',
+      status: 'active',
+    };
+    installApi([one], async () => one, {}, [session]);
+    // 现实语义：清除前 list 返回该任务，清除后再 list 返回空。
+    vi.mocked(window.feDeployer.recovery.list).mockResolvedValueOnce([session]).mockResolvedValue([]);
+    render(<App />);
+
+    expect(await screen.findByText('发现未完成的本地恢复任务')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '清除' }));
+
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByText(/清除恢复任务/)).toBeInTheDocument();
+    fireEvent.click(within(dialog).getByRole('button', { name: '清除' }));
+
+    await waitFor(() => expect(screen.queryByText('发现未完成的本地恢复任务')).not.toBeInTheDocument());
+    expect(window.feDeployer.recovery.discard).toHaveBeenCalledWith('session-1');
+    expect(screen.getByText('已清除该恢复任务，本地状态保持当前样子')).toBeInTheDocument();
   });
 
   it('clears dirty state only after a requested configuration loads successfully', async () => {
