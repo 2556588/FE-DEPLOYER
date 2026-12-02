@@ -32,6 +32,7 @@ function installApi(
       duplicate: vi.fn(async () => configs[0]!),
       delete: vi.fn(async () => undefined),
       importFile: vi.fn(async () => configs[0]!),
+      importJson: vi.fn(async () => configs[0]!),
       save: vi.fn(async (request) => request.config),
     },
     dialog: { chooseDirectory: vi.fn(async () => undefined), chooseFile: vi.fn(async () => undefined) },

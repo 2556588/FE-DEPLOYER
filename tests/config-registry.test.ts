@@ -107,4 +107,21 @@ describe('ConfigRegistry', () => {
       .rejects.toMatchObject({ code: 'config-future-version' });
     expect(await fs.readFile(filePath, 'utf8')).toBe(content);
   });
+
+  it('imports pasted JSON as a new config with a fresh id', async () => {
+    const source = { ...structuredClone(DEFAULT_CONFIG), id: 'mes-web', displayName: 'MES 测试环境' };
+    const imported = await registry.importJson(JSON.stringify(source, null, 2));
+    expect(imported.id).not.toBe('mes-web');
+    expect(imported.displayName).toBe('MES 测试环境');
+    const summaries = await registry.list();
+    expect(summaries).toHaveLength(1);
+    expect(summaries[0]?.displayName).toBe('MES 测试环境');
+  });
+
+  it('rejects invalid JSON and future versions when importing pasted JSON', async () => {
+    await expect(registry.importJson('{ not json')).rejects.toThrow('不是有效 JSON');
+    const future = { ...structuredClone(DEFAULT_CONFIG), schemaVersion: CURRENT_CONFIG_SCHEMA_VERSION + 1, id: 'future', displayName: 'Future' };
+    await expect(registry.importJson(JSON.stringify(future))).rejects.toMatchObject({ code: 'config-future-version' });
+    expect(await registry.list()).toHaveLength(0);
+  });
 });

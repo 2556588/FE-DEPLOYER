@@ -1526,6 +1526,18 @@ textarea {
   line-height: 1.7;
 }
 
+/* 导入 JSON 配置弹窗：更宽的卡片 + 等宽字体文本域，便于阅读整段 JSON。 */
+.modal-card.modal-wide {
+  width: min(640px, 100%);
+}
+
+.json-textarea {
+  font-family: ui-monospace, 'Cascadia Mono', Consolas, 'Courier New', monospace;
+  font-size: 12px;
+  line-height: 1.6;
+  resize: vertical;
+}
+
 /* ---------- 15. 杂项与动画 ---------- */
 .loading {
   display: flex;

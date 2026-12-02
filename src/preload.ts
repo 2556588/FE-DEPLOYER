@@ -9,6 +9,7 @@ const api: FeDeployerApi = {
     duplicate: (id, displayName) => ipcRenderer.invoke('config:duplicate', id, displayName),
     delete: (id) => ipcRenderer.invoke('config:delete', id),
     importFile: (filePath, requestedId) => ipcRenderer.invoke('config:import', filePath, requestedId),
+    importJson: (raw, requestedId) => ipcRenderer.invoke('config:import-json', raw, requestedId),
     save: (request) => ipcRenderer.invoke('config:save', request),
   },
   dialog: {

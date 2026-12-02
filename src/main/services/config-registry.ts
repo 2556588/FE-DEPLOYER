@@ -123,11 +123,18 @@ export class ConfigRegistry {
 
   async importFile(sourceFilePath: string, requestedId?: string): Promise<StoredDeployConfig> {
     const raw = await fs.readFile(sourceFilePath, 'utf8');
-    const input = parseJsonObject(raw, sourceFilePath);
+    return this.importJson(raw, requestedId, sourceFilePath);
+  }
+
+  /**
+   * 从粘贴的 JSON 文本导入配置为新文件：校验 JSON 与 schema 后分配新 id 落盘，
+   * 不覆盖已存在的配置；加密凭据（encryptedPassword 等）不会从文本中带入。
+   */
+  async importJson(raw: string, requestedId?: string, sourceLabel = '粘贴的 JSON 内容'): Promise<StoredDeployConfig> {
+    const input = parseJsonObject(raw, sourceLabel);
     const version = readSchemaVersion(input);
     if (version > CURRENT_CONFIG_SCHEMA_VERSION) {
-      throw new UserFacingError('config-future-version', `配置文件版本 ${version} 高于当前支持的版本 ${CURRENT_CONFIG_SCHEMA_VERSION}`, {
-        filePath: sourceFilePath,
+      throw new UserFacingError('config-future-version', `配置版本 ${version} 高于当前支持的版本 ${CURRENT_CONFIG_SCHEMA_VERSION}`, {
         schemaVersion: version,
       });
     }

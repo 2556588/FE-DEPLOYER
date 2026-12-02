@@ -32,6 +32,7 @@ import {
   duplicateArgsSchema,
   idArgsSchema,
   importArgsSchema,
+  importJsonArgsSchema,
   noArgsSchema,
   optionalDisplayNameArgsSchema,
   parseIpcArgs,
@@ -69,6 +70,7 @@ export function registerIpcHandlers(dependencies: IpcDependencies): void {
   handle('config:duplicate', duplicateArgsSchema, async (args) => dependencies.registry.toPublic(await dependencies.registry.duplicate(args[0] as string, args[1] as string | undefined)));
   handle('config:delete', idArgsSchema, async (args) => dependencies.registry.delete(args[0] as string));
   handle('config:import', importArgsSchema, async (args) => dependencies.registry.toPublic(await dependencies.registry.importFile(args[0] as string, args[1] as string | undefined)));
+  handle('config:import-json', importJsonArgsSchema, async (args) => dependencies.registry.toPublic(await dependencies.registry.importJson(args[0] as string, args[1] as string | undefined)));
   handle('config:save', saveArgsSchema, async (args) => {
     const request = args[0] as SaveConfigRequest;
     const existing = await loadExisting(dependencies.registry, request.config.id);

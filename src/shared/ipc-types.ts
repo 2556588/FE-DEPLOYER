@@ -28,6 +28,8 @@ export interface FeDeployerApi {
     duplicate(id: string, displayName?: string): Promise<PublicDeployConfig>;
     delete(id: string): Promise<void>;
     importFile(filePath: string, requestedId?: string): Promise<PublicDeployConfig>;
+    /** 将粘贴的 JSON 文本导入为新配置文件；校验失败会抛出用户可读的错误。 */
+    importJson(raw: string, requestedId?: string): Promise<PublicDeployConfig>;
     save(request: SaveConfigRequest): Promise<PublicDeployConfig>;
   };
   dialog: {

@@ -23,6 +23,7 @@ export { BranchPicker } from './components/BranchPicker';
 
 type Notice = { kind: 'success' | 'error' | 'warning' | 'info'; text: string };
 type NameDialogState = { mode: 'create' | 'duplicate'; value: string };
+type JsonImportDialogState = { value: string };
 type ConfirmDialogState =
   | { mode: 'discard' }
   | { mode: 'switch'; nextId: string }
@@ -75,6 +76,7 @@ export function App(): JSX.Element {
   const [trustUnknownHost, setTrustUnknownHost] = useState(false);
   const [pendingFingerprint, setPendingFingerprint] = useState('');
   const [nameDialog, setNameDialog] = useState<NameDialogState | undefined>();
+  const [jsonImportDialog, setJsonImportDialog] = useState<JsonImportDialogState | undefined>();
   const [confirmDialog, setConfirmDialog] = useState<ConfirmDialogState | undefined>();
   const [showPassword, setShowPassword] = useState(false);
   const [configMenuOpen, setConfigMenuOpen] = useState(false);
@@ -405,6 +407,57 @@ export function App(): JSX.Element {
     }
   };
 
+  /** 把当前配置（含未保存的临时修改）序列化为 JSON 复制到剪贴板；加密凭据不在界面对象中，天然不会泄露。 */
+  const copyConfigJson = async (): Promise<void> => {
+    if (!config) return;
+    try {
+      await navigator.clipboard.writeText(JSON.stringify(config, null, 2));
+      setNotice({ kind: 'success', text: isDirty ? '已复制当前配置 JSON（包含未保存的临时修改）；加密凭据不会包含在内。' : '已复制当前配置 JSON；加密凭据不会包含在内。' });
+    } catch (error) {
+      setNotice({ kind: 'error', text: `复制 JSON 失败：${getErrorMessage(error)}` });
+    }
+  };
+
+  const submitJsonImport = async (): Promise<void> => {
+    const dialog = jsonImportDialog;
+    if (!dialog || busy) return;
+    const raw = dialog.value.trim();
+    if (!raw) {
+      setNotice({ kind: 'warning', text: '请先粘贴配置 JSON 内容。' });
+      return;
+    }
+    setBusy(true);
+    try {
+      const imported = await window.feDeployer.config.importJson(raw);
+      await refreshSummaries();
+      setConfig(imported);
+      setSelectedId(imported.id);
+      setCredentials({});
+      setPendingFingerprint('');
+      setTrustUnknownHost(false);
+      setIsDirty(false);
+      setJsonImportDialog(undefined);
+      setNotice({ kind: 'success', text: `配置“${imported.displayName}”已从 JSON 导入为新配置。` });
+    } catch (error) {
+      setNotice({ kind: 'error', text: `导入 JSON 失败：${getErrorMessage(error)}` });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const pasteClipboardJson = async (): Promise<void> => {
+    try {
+      const text = await navigator.clipboard.readText();
+      if (!text.trim()) {
+        setNotice({ kind: 'warning', text: '剪贴板中没有文本内容。' });
+        return;
+      }
+      setJsonImportDialog((previous) => previous ? { value: text } : previous);
+    } catch (error) {
+      setNotice({ kind: 'error', text: `读取剪贴板失败：${getErrorMessage(error)}` });
+    }
+  };
+
   const testSsh = async (): Promise<void> => {
     if (!config) return;
     setBusy(true);
@@ -535,7 +588,9 @@ export function App(): JSX.Element {
               {configMenuOpen && <div className="config-menu-dropdown" role="menu" aria-label="配置管理操作" onKeyDown={(event) => { if (event.key === 'Escape' && !busy) setConfigMenuOpen(false); }}>
                 <button role="menuitem" className="config-menu-item" disabled={busy} onClick={() => { setConfigMenuOpen(false); openCreateConfigDialog(); }}>新增配置</button>
                 <button role="menuitem" className="config-menu-item" disabled={busy || !config} onClick={() => { setConfigMenuOpen(false); openDuplicateConfigDialog(); }}>复制配置</button>
+                <button role="menuitem" className="config-menu-item" disabled={busy || !config} title="把当前配置以 JSON 文本复制到剪贴板，便于粘贴分享" onClick={() => { setConfigMenuOpen(false); void copyConfigJson(); }}>复制 JSON 配置</button>
                 <button role="menuitem" className="config-menu-item" disabled={busy} onClick={() => { setConfigMenuOpen(false); void importConfig(); }}>导入配置</button>
+                <button role="menuitem" className="config-menu-item" disabled={busy} title="粘贴 JSON 文本导入为新配置" onClick={() => { setConfigMenuOpen(false); setJsonImportDialog({ value: '' }); }}>导入 JSON 配置</button>
                 <button role="menuitem" className="config-menu-item danger" disabled={busy || summaries.length <= 1} title={summaries.length <= 1 ? '至少保留一个配置文件' : '删除当前配置文件'} onClick={() => { setConfigMenuOpen(false); requestDeleteConfig(); }}>删除配置</button>
               </div>}
             </div>
@@ -727,6 +782,27 @@ export function App(): JSX.Element {
             <div className="action-row modal-actions">
               <button type="button" className="button secondary" disabled={busy} onClick={() => setNameDialog(undefined)}>取消</button>
               <button type="submit" className="button primary" disabled={busy}>{busy ? '处理中…' : '确认'}</button>
+            </div>
+          </form>
+        </div>
+      </div>}
+
+      {jsonImportDialog && <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget && !busy) setJsonImportDialog(undefined); }} onKeyDown={(event) => { if (event.key === 'Escape' && !busy) setJsonImportDialog(undefined); trapModalTab(event); }}>
+        <div className="modal-card modal-wide" role="dialog" aria-modal="true" aria-labelledby="json-import-dialog-title">
+          <div className="card-heading">
+            <div><span className="eyebrow">IMPORT JSON</span><h2 id="json-import-dialog-title">导入 JSON 配置</h2></div>
+          </div>
+          <p className="modal-message">粘贴一份配置 JSON（可使用「复制 JSON 配置」获得），导入后会保存为一个新配置文件，不会覆盖现有配置。</p>
+          <form onSubmit={(event) => { event.preventDefault(); void submitJsonImport(); }}>
+            <div className="field modal-field">
+              <span className="field-label">配置 JSON 内容</span>
+              <textarea autoFocus value={jsonImportDialog.value} rows={12} className="json-textarea" spellCheck={false} placeholder='在此粘贴配置 JSON，例如 { "id": "mes-web", "displayName": "MES 测试环境", ... }' onChange={(event) => setJsonImportDialog((previous) => previous ? { value: event.target.value } : previous)} onKeyDown={(event) => { if (event.key === 'Escape' && !busy) setJsonImportDialog(undefined); }} />
+            </div>
+            <div className="action-row modal-actions">
+              <button type="button" className="button secondary" disabled={busy} onClick={() => void pasteClipboardJson()}>从剪贴板粘贴</button>
+              <span style={{ flex: 1 }} />
+              <button type="button" className="button secondary" disabled={busy} onClick={() => setJsonImportDialog(undefined)}>取消</button>
+              <button type="submit" className="button primary" disabled={busy || !jsonImportDialog.value.trim()}>{busy ? '导入中…' : '导入'}</button>
             </div>
           </form>
         </div>
