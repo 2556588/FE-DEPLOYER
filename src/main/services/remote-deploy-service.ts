@@ -1,6 +1,6 @@
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import type { ArtifactInfo, DeploymentConfig, HealthCheckConfig, ServerConfig } from '../../shared/config-types';
+import type { ArtifactInfo, DeploymentConfig, HealthCheckConfig, RemoteCurrentDeployment, ServerConfig } from '../../shared/config-types';
 import { UserFacingError } from '../../shared/errors';
 import { assertSafeRelativePath, assertSafeRemotePath } from '../../shared/path-utils';
 import type { SshConnection } from './ssh-service';
@@ -49,6 +49,28 @@ export interface RemoteDeploymentState {
   phase?: RemoteDeploymentPhase;
   artifactSha256?: string;
   releaseId: string;
+  commit?: string;
+  branch?: string;
+}
+
+/** 远端控制目录中记录当前线上版本的指针文件内容。 */
+interface CurrentDeploymentPointer {
+  pointerVersion: number;
+  releaseId: string;
+  commit?: string;
+  branch?: string;
+  artifactSha256?: string;
+  strategy?: string;
+  deployedAt: string;
+}
+
+const CURRENT_POINTER_VERSION = 1;
+
+/** 由发布目录推导控制目录：发布与预览必须使用同一约定。 */
+export function resolveControlRootPath(targetPath: string): string {
+  const parent = path.posix.dirname(targetPath);
+  const baseName = path.posix.basename(targetPath);
+  return `${parent}/.${baseName}.fe-deployer`;
 }
 
 export interface RemoteDeployOptions {
@@ -59,6 +81,8 @@ export interface RemoteDeployOptions {
   releaseId: string;
   requiredFile?: string;
   requiredFiles?: string[];
+  commit?: string;
+  branch?: string;
   onProgress?: (transferred: number, total: number) => void;
   onMessage?: (message: string) => void;
   signal?: AbortSignal;
@@ -101,11 +125,9 @@ export class RemoteDeployService {
     const requiredFiles = (options.requiredFiles?.length ? options.requiredFiles : [options.requiredFile || 'index.html'])
       .map((file) => assertSafeRelativePath(file, '远程必需文件'));
     const requiredFile = requiredFiles[0] || 'index.html';
-    const parent = path.posix.dirname(targetPath);
-    const baseName = path.posix.basename(targetPath);
     const safeRelease = options.releaseId.replace(/[^a-zA-Z0-9._-]/g, '-');
     const inplace = options.deployment.strategy === 'inplace';
-    const controlRootPath = `${parent}/.${baseName}.fe-deployer`;
+    const controlRootPath = resolveControlRootPath(targetPath);
     const incomingDirectory = `${controlRootPath}/incoming`;
     const packageRootPath = inplace ? `${controlRootPath}/packages` : undefined;
     const packageId = inplace ? `${safeRelease}-${Date.now()}` : safeRelease;
@@ -148,6 +170,8 @@ export class RemoteDeployService {
       phase: 'preparing',
       artifactSha256: options.artifact.sha256,
       releaseId: safeRelease,
+      commit: options.commit,
+      branch: options.branch,
     };
     if (options.deployment.strategy === 'merge') state.backupPath = backupPath;
     let releaseReused = false;
@@ -417,6 +441,51 @@ export class RemoteDeployService {
     }
     throw lastFailure || new Error(`健康检查超时（${timeoutMs}ms）`);
   }
+
+  /**
+   * 发布成功（健康检查通过）后写入 current 指针：所有策略统一记录当前线上版本，
+   * 供「发布内容预览」读取。原子写（.part → mv），失败由调用方决定是否忽略。
+   */
+  async writeCurrentDeployment(
+    connection: SshConnection,
+    remotePath: string,
+    info: { releaseId: string; commit?: string; branch?: string; artifactSha256?: string; strategy?: string },
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const pointerPath = `${resolveControlRootPath(assertSafeRemotePath(remotePath))}/manifests/current.json`;
+    const payload: CurrentDeploymentPointer = {
+      pointerVersion: CURRENT_POINTER_VERSION,
+      releaseId: info.releaseId,
+      commit: info.commit,
+      branch: info.branch,
+      artifactSha256: info.artifactSha256,
+      strategy: info.strategy,
+      deployedAt: new Date().toISOString(),
+    };
+    const partPath = `${pointerPath}.part`;
+    await connection.writeFile(partPath, `${JSON.stringify(payload, null, 2)}\n`, signal);
+    const result = await connection.exec(`mv -f -- ${shellQuote(partPath)} ${shellQuote(pointerPath)}`, signal);
+    if (result.code !== 0) throw new Error(result.stderr || result.stdout || '当前版本指针重命名失败');
+  }
+
+  /** 读取 current 指针；文件缺失或内容无效时返回 undefined，供预览降级展示，绝不抛错。 */
+  async readCurrentDeployment(connection: SshConnection, remotePath: string, signal?: AbortSignal): Promise<RemoteCurrentDeployment | undefined> {
+    const pointerPath = `${resolveControlRootPath(assertSafeRemotePath(remotePath))}/manifests/current.json`;
+    const result = await connection.exec(`cat -- ${shellQuote(pointerPath)}`, signal);
+    if (result.code !== 0) return undefined;
+    try {
+      const parsed = JSON.parse(result.stdout) as Partial<CurrentDeploymentPointer>;
+      if (typeof parsed.releaseId !== 'string' || !parsed.releaseId) return undefined;
+      return {
+        releaseId: parsed.releaseId,
+        commit: typeof parsed.commit === 'string' ? parsed.commit : undefined,
+        branch: typeof parsed.branch === 'string' ? parsed.branch : undefined,
+        deployedAt: typeof parsed.deployedAt === 'string' ? parsed.deployedAt : undefined,
+      };
+    } catch {
+      return undefined;
+    }
+  }
 }
 
 async function cleanupIncoming(connection: SshConnection, paths: string[], lockPath?: string, lockOwner?: string): Promise<void> {
@@ -444,6 +513,8 @@ async function writeStateManifest(connection: SshConnection, state: RemoteDeploy
     releaseId: state.releaseId,
     artifactSha256: state.artifactSha256,
     strategy: state.strategy,
+    commit: state.commit,
+    branch: state.branch,
     targetPath: state.targetPath,
     packagePath: state.packagePath,
     checksumPath: state.checksumPath,
@@ -469,6 +540,8 @@ function manifestForPreparedState(state: RemoteDeploymentState): Record<string, 
     releaseId: state.releaseId,
     artifactSha256: state.artifactSha256,
     strategy: state.strategy,
+    commit: state.commit,
+    branch: state.branch,
     targetPath: state.targetPath,
     packagePath: state.packagePath,
     checksumPath: state.checksumPath,

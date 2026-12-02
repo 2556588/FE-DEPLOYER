@@ -299,3 +299,28 @@ export interface RecoverySession {
   status: 'active' | 'completed' | 'failed' | 'recovered';
   error?: string;
 }
+
+/** 单条待发布提交信息（来自 git log 当前线上 commit → 目标 commit）。 */
+export interface DeployCommit {
+  fullHash: string;
+  shortHash: string;
+  author: string;
+  date: string;
+  subject: string;
+}
+
+/** 当前线上版本指针内容（远端控制目录 manifests/current.json）。 */
+export interface RemoteCurrentDeployment {
+  releaseId: string;
+  commit?: string;
+  branch?: string;
+  deployedAt?: string;
+}
+
+/** 发布内容预览结果：当前线上版本 + 目标版本之间的提交列表。 */
+export interface DeployPreview {
+  current?: RemoteCurrentDeployment;
+  target: { name: string; commit: string };
+  commits: DeployCommit[];
+  dirty: boolean;
+}

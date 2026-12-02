@@ -577,3 +577,48 @@ describe('RemoteDeployService health checks', () => {
     }
   });
 });
+
+describe('RemoteDeployService current deployment pointer', () => {
+  const fakeConnection = (respond: (command: string) => { code: number; stdout: string; stderr: string }, onWriteFile?: (path: string, content: string) => void): SshConnection => ({
+    fingerprint: 'SHA256:test',
+    exec: async (command) => respond(command),
+    upload: async () => undefined,
+    writeFile: async (filePath, content) => onWriteFile?.(filePath, content),
+    close: () => undefined,
+  });
+
+  it('writes an atomic current pointer and reads it back', async () => {
+    let written: { path: string; content: string } | undefined;
+    const service = new RemoteDeployService();
+    const commit = 'a'.repeat(40);
+    const connection = fakeConnection(
+      () => ({ code: 0, stdout: written?.content ?? '', stderr: '' }),
+      (filePath, content) => { written = { path: filePath, content }; },
+    );
+
+    await service.writeCurrentDeployment(connection, '/srv/app', { releaseId: 'rel-1', commit, branch: 'main', artifactSha256: 'sha', strategy: 'atomic' });
+
+    expect(written?.path).toBe('/srv/.app.fe-deployer/manifests/current.json.part');
+    expect(written?.content).toContain('"pointerVersion": 1');
+    expect(written?.content).toContain('"commit"');
+
+    const current = await service.readCurrentDeployment(connection, '/srv/app');
+    expect(current).toMatchObject({ releaseId: 'rel-1', commit, branch: 'main' });
+  });
+
+  it('returns undefined when the pointer is missing or contains invalid JSON', async () => {
+    const service = new RemoteDeployService();
+    const missing = fakeConnection(() => ({ code: 1, stdout: '', stderr: 'No such file or directory' }));
+    await expect(service.readCurrentDeployment(missing, '/srv/app')).resolves.toBeUndefined();
+
+    const invalid = fakeConnection((command) => command.includes('current.json')
+      ? { code: 0, stdout: 'not json at all', stderr: '' }
+      : { code: 0, stdout: '', stderr: '' });
+    await expect(service.readCurrentDeployment(invalid, '/srv/app')).resolves.toBeUndefined();
+
+    const noReleaseId = fakeConnection((command) => command.includes('current.json')
+      ? { code: 0, stdout: '{"pointerVersion":1,"deployedAt":"2026-12-02T00:00:00.000Z"}', stderr: '' }
+      : { code: 0, stdout: '', stderr: '' });
+    await expect(service.readCurrentDeployment(noReleaseId, '/srv/app')).resolves.toBeUndefined();
+  });
+});

@@ -1,5 +1,6 @@
 import type {
   ConfigSummary,
+  DeployPreview,
   GitRef,
   GitStatus,
   ProjectInspection,
@@ -55,6 +56,8 @@ export interface FeDeployerApi {
     start(request: DeployRequest): Promise<import('./config-types').DeploymentResult>;
     cancel(): Promise<void>;
     onProgress(listener: (progress: import('./config-types').DeployProgress) => void): () => void;
+    /** 发布内容预览：只读远端 current 指针并做本地 git log 对比。 */
+    preview(config: PublicDeployConfig, credentials?: RuntimeCredentials, trustUnknownHost?: boolean): Promise<DeployPreview>;
   };
   recovery: {
     list(): Promise<RecoverySession[]>;

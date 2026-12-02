@@ -8,6 +8,8 @@ import type {
   StoredDeployConfig,
   GitSessionState,
   DeploymentResult,
+  DeployPreview,
+  RemoteCurrentDeployment,
 } from '../../shared/config-types';
 import type { DeployRequest, SaveConfigRequest } from '../../shared/ipc-types';
 import { parseDeployConfig } from '../../shared/config-schema';
@@ -15,12 +17,13 @@ import { errorMessage, UserFacingError } from '../../shared/errors';
 import { ConfigRegistry } from '../services/config-registry';
 import { removeTree } from '../services/build-service';
 import { DeploymentOrchestrator } from '../services/deployment-orchestrator';
-import { GitService } from '../services/git-service';
+import { GitService, isFullCommitHash } from '../services/git-service';
 import { ProjectInspector } from '../services/project-inspector';
 import { RecoveryService } from '../services/recovery-service';
 import { restoreDirectoryFromBackup } from '../services/recovery-paths';
 import { ElectronSecretStorage, type SecretStorageAdapter } from '../services/secret-storage';
 import { SshService } from '../services/ssh-service';
+import { RemoteDeployService } from '../services/remote-deploy-service';
 import { DeploymentHistoryService } from '../services/deployment-history';
 import { buildDeployNotificationContent, shouldNotifyDeployResult } from '../services/deploy-notify-content';
 import { defaultResourceLockService, type ResourceLockService } from '../services/resource-lock';
@@ -138,6 +141,17 @@ export function registerIpcHandlers(dependencies: IpcDependencies): void {
     activeController?.abort();
   });
 
+  // 发布内容预览：读取远端 current 指针 + 本地 git log diff，纯只读操作。
+  handle('deploy:preview', sshTestArgsSchema, async (args) => {
+    const config = args[0] as PublicDeployConfig;
+    const credentials = args[1] as RuntimeCredentials | undefined;
+    const trustUnknownHost = args[2] as boolean | undefined;
+    const existing = await loadExisting(dependencies.registry, config.id);
+    const stored = await editableToStored(config, existing, credentials, secretStorage, false);
+    const resolvedCredentials = await resolveCredentials(stored, credentials, secretStorage);
+    return previewDeployment(dependencies, stored, resolvedCredentials, { trustUnknownHost });
+  });
+
   handle('recovery:list', noArgsSchema, () => dependencies.recovery.listActive());
   handle('recovery:restore', idArgsSchema, async (args) => recoverSession(args[0] as string, dependencies));
   handle('history:list', noArgsSchema, () => dependencies.history?.list() || Promise.resolve([]));
@@ -236,8 +250,51 @@ async function resolveCredentials(config: StoredDeployConfig, runtime: RuntimeCr
   return runtime || {};
 }
 
-async function loadExisting(registry: ConfigRegistry, id: string): Promise<StoredDeployConfig | undefined> {
+/**
+ * 发布内容预览：连接远端读取 current 指针，结合本地 Git 解析目标版本并列出之间的提交。
+ * 远端读取失败会抛出（由渲染层展示）；指针缺失则返回不含 current 的降级结果。
+ */
+async function previewDeployment(
+  dependencies: IpcDependencies,
+  config: StoredDeployConfig,
+  credentials: RuntimeCredentials,
+  options: { trustUnknownHost?: boolean },
+): Promise<DeployPreview> {
+  const remoteDeploy = new RemoteDeployService();
+  const connection = await dependencies.ssh.connect(config.server, credentials, { trustUnknownHost: options.trustUnknownHost });
+  let current: RemoteCurrentDeployment | undefined;
   try {
+    current = await remoteDeploy.readCurrentDeployment(connection, config.server.remotePath);
+  } finally {
+    connection.close();
+  }
+
+  const directory = config.project.directory;
+  const remote = config.source.remote || 'origin';
+  const status = await dependencies.git.tryGetStatus(directory);
+  const dirty = status?.dirty ?? false;
+
+  let targetCommit: string;
+  let targetName: string;
+  if (config.source.refType === 'workspace') {
+    targetCommit = status?.currentCommit || '';
+    targetName = '当前工作区';
+  } else {
+    const ref = config.source.defaultRef.trim() || status?.currentBranch || '';
+    if (!ref) throw new UserFacingError('deploy-preview-invalid', '没有可用的目标版本：请填写目标分支/标签，或确认项目位于 Git 仓库中');
+    const resolved = await dependencies.git.resolveRef(directory, ref, config.source.refType, remote);
+    targetCommit = resolved.commit;
+    targetName = resolved.name;
+  }
+
+  // 远端指针里的 commit 必须是完整 40 位 hash 才参与对比；无效（旧指针/被篡改）时按“无法获取线上版本”降级。
+  const commits = current?.commit && isFullCommitHash(current.commit) && isFullCommitHash(targetCommit)
+    ? await dependencies.git.listCommits(directory, current.commit, targetCommit)
+    : [];
+  return { current, target: { name: targetName, commit: targetCommit }, commits, dirty };
+}
+
+async function loadExisting(registry: ConfigRegistry, id: string): Promise<StoredDeployConfig | undefined> {  try {
     return await registry.load(id);
   } catch (error) {
     // A future-version file is deliberately read-only. Do not let a crafted

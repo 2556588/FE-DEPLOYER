@@ -9,6 +9,7 @@ import {
 } from '../shared/config-schema';
 import type {
   ConfigSummary,
+  DeployPreview,
   DeployProgress,
   DeploymentResult,
   GitRef,
@@ -29,6 +30,14 @@ type JsonImportDialogState = { value: string };
 type DeployConfirmDialogState = { value: string };
 type ApkQrDialogState = { url: string; dataUrl: string };
 type LastDeployState = DeploymentResult & { configId: string };
+type PreviewDialogState = {
+  loading: boolean;
+  error?: string;
+  current?: DeployPreview['current'];
+  target?: DeployPreview['target'];
+  commits?: DeployPreview['commits'];
+  dirty?: boolean;
+};
 type ConfirmDialogState =
   | { mode: 'discard' }
   | { mode: 'switch'; nextId: string }
@@ -85,6 +94,7 @@ export function App(): JSX.Element {
   const [deployConfirmDialog, setDeployConfirmDialog] = useState<DeployConfirmDialogState | undefined>();
   const [apkQrDialog, setApkQrDialog] = useState<ApkQrDialogState | undefined>();
   const [lastDeploy, setLastDeploy] = useState<LastDeployState | undefined>();
+  const [previewDialog, setPreviewDialog] = useState<PreviewDialogState | undefined>();
   const [confirmDialog, setConfirmDialog] = useState<ConfirmDialogState | undefined>();
   const [showPassword, setShowPassword] = useState(false);
   const [configMenuOpen, setConfigMenuOpen] = useState(false);
@@ -541,6 +551,21 @@ export function App(): JSX.Element {
     }
   };
 
+  /** 发布内容预览：读取远端 current 指针并列出当前线上 → 目标版本之间的提交。 */
+  const openPreview = async (): Promise<void> => {
+    if (!config || busy || deploying) return;
+    setPreviewDialog({ loading: true });
+    setBusy(true);
+    try {
+      const preview = await window.feDeployer.deploy.preview(config, credentials, trustUnknownHost);
+      setPreviewDialog({ loading: false, ...preview });
+    } catch (error) {
+      setPreviewDialog((previous) => previous ? { ...previous, loading: false, error: getErrorMessage(error) } : previous);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const cancelDeploy = async (): Promise<void> => {
     if (!deploying) return;
     try {
@@ -804,6 +829,7 @@ export function App(): JSX.Element {
         </div>
         <div className="execution-actions">
           {deploying && <button className="button danger" onClick={() => void cancelDeploy()}>取消任务</button>}
+          <button className="button secondary" disabled={busy || deploying} title="查看当前线上版本到目标版本之间的提交列表" onClick={() => void openPreview()}><Icon name="git-branch" size={13} />预览发布内容</button>
           <button className="button primary" disabled={busy} onClick={() => startDeploy()}><Icon name="send" size={14} />{deploying ? '任务执行中…' : '开始构建并发布'}</button>
         </div>
       </div>
@@ -830,6 +856,35 @@ export function App(): JSX.Element {
               <button type="submit" className="button primary" disabled={busy || deploying || deployConfirmDialog.value !== config.displayName}>确认发布</button>
             </div>
           </form>
+        </div>
+      </div>}
+
+      {previewDialog && config && <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget && !previewDialog.loading) setPreviewDialog(undefined); }} onKeyDown={(event) => { if (event.key === 'Escape' && !previewDialog.loading) setPreviewDialog(undefined); trapModalTab(event); }}>
+        <div className="modal-card modal-wide" role="dialog" aria-modal="true" aria-labelledby="deploy-preview-dialog-title">
+          <div className="card-heading">
+            <div><span className="eyebrow">REVIEW</span><h2 id="deploy-preview-dialog-title">预览发布内容</h2></div>
+          </div>
+          {previewDialog.loading && <div className="loading preview-loading"><span className="loading-spinner" aria-hidden="true" /><span>正在读取远端当前版本并对比提交…</span></div>}
+          {!previewDialog.loading && previewDialog.error && <p className="modal-message preview-error">{previewDialog.error}</p>}
+          {!previewDialog.loading && !previewDialog.error && <>
+            <p className="modal-message">
+              {previewDialog.current?.commit
+                ? <>当前线上版本 <strong className="commit-hash">{previewDialog.current.commit.slice(0, 8)}</strong>{previewDialog.current.branch && <>（{previewDialog.current.branch}）</>}，目标版本 <strong className="commit-hash">{previewDialog.target?.commit.slice(0, 8)}</strong>（{previewDialog.target?.name}）：以下提交将被发布。</>
+                : <>无法获取当前线上版本（完成一次成功发布后可用）。目标版本 <strong className="commit-hash">{previewDialog.target?.commit.slice(0, 8)}</strong>（{previewDialog.target?.name}）。</>}
+            </p>
+            {previewDialog.dirty && config.source.includeUncommittedChanges && <p className="modal-message preview-warning">当前工作区有未提交修改，且配置允许带入发布；下方列表不含这部分内容。</p>}
+            {previewDialog.commits && previewDialog.commits.length > 0 && <div className="preview-commit-list">
+              {previewDialog.commits.map((commit) => <div className="preview-commit" key={commit.fullHash}>
+                <span className="commit-hash">{commit.shortHash}</span>
+                <span className="commit-subject">{commit.subject}</span>
+                <span className="commit-meta">{commit.author} · {commit.date.slice(0, 10)}</span>
+              </div>)}
+            </div>}
+            {previewDialog.commits && previewDialog.commits.length === 0 && previewDialog.current?.commit && <p className="modal-message">目标版本与当前线上一致，没有新增提交。</p>}
+            <div className="action-row modal-actions">
+              <button type="button" className="button primary" onClick={() => setPreviewDialog(undefined)}>知道了</button>
+            </div>
+          </>}
         </div>
       </div>}
 

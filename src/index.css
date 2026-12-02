@@ -1591,6 +1591,63 @@ textarea {
   word-break: break-all;
 }
 
+/* 发布内容预览弹窗。 */
+.preview-loading {
+  min-height: 120px;
+}
+
+.preview-error {
+  color: var(--danger, #d92d20);
+  word-break: break-all;
+}
+
+.preview-warning {
+  margin-top: 10px;
+  color: #b45309;
+}
+
+.preview-commit-list {
+  margin-top: 14px;
+  max-height: 320px;
+  overflow-y: auto;
+  border: 1px solid var(--gray-3);
+  border-radius: var(--radius-md, 10px);
+}
+
+.preview-commit {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  padding: 7px 12px;
+  font-size: 12px;
+}
+
+.preview-commit + .preview-commit {
+  border-top: 1px solid var(--gray-2, #eee);
+}
+
+.commit-hash {
+  font-family: ui-monospace, 'Cascadia Mono', Consolas, 'Courier New', monospace;
+}
+
+.preview-commit .commit-hash {
+  flex: 0 0 auto;
+  color: var(--gray-6);
+}
+
+.preview-commit .commit-subject {
+  flex: 1;
+  min-width: 0;
+  word-break: break-all;
+}
+
+.preview-commit .commit-meta {
+  flex: 0 0 auto;
+  color: var(--gray-5);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
 /* ---------- 15. 杂项与动画 ---------- */
 .loading {
   display: flex;

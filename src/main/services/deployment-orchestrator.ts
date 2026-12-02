@@ -306,6 +306,8 @@ export class DeploymentOrchestrator {
         releaseId: actualReleaseId,
         requiredFile: config.project.requiredFiles[0] || 'index.html',
         requiredFiles: config.project.requiredFiles,
+        commit,
+        branch,
         onProgress: (transferred: number, total: number) => progress('uploading', `已上传 ${transferred}/${total} 字节`, 76 + Math.floor((transferred / Math.max(total, 1)) * 12)),
         onMessage: (message: string) => progress('deploying', message, 90),
         signal: options.signal,
@@ -352,6 +354,20 @@ export class DeploymentOrchestrator {
       await this.remote.healthCheck(config.deployment.healthCheck, options.signal);
       throwIfCancelled(options.signal);
       if (remoteState) remoteState = { ...remoteState, phase: 'verified' };
+      // 健康检查通过后记录 current 指针，供下次发布前预览 diff；失败不影响本次发布。
+      if (typeof (this.remote as Partial<RemoteDeployService>).writeCurrentDeployment === 'function') {
+        try {
+          await this.remote.writeCurrentDeployment(connection, config.server.remotePath, {
+            releaseId: actualReleaseId,
+            commit,
+            branch,
+            artifactSha256: artifact.sha256,
+            strategy: config.deployment.strategy,
+          }, options.signal);
+        } catch (pointerError) {
+          progress('health-checking', `当前版本指针写入失败（不影响本次发布）：${errorMessage(pointerError)}`);
+        }
+      }
       try {
         await this.remote.cleanup(connection, remoteState);
       } catch (cleanupError) {

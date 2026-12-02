@@ -132,3 +132,37 @@ describe('GitService', () => {
       .rejects.toMatchObject({ code: 'git-command-failed', exitCode: 129 });
   });
 });
+
+describe('GitService listCommits (deploy preview)', () => {
+  it('lists commits between two hashes and rejects invalid hashes', async () => {
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'fe-deployer-git-log-'));
+    const runner = new CommandRunner();
+    const run = (args: string[]) => runner.run({ program: 'git', args }, { cwd: directory });
+    try {
+      await run(['init', '-b', 'main']);
+      await run(['config', 'user.email', 'fe-deployer@example.invalid']);
+      await run(['config', 'user.name', 'FE Deployer Test']);
+      await fs.writeFile(path.join(directory, 'a.txt'), 'a');
+      await run(['add', '.']);
+      await run(['commit', '-m', 'first']);
+      const first = (await run(['rev-parse', 'HEAD'])).stdout.trim();
+      await fs.writeFile(path.join(directory, 'b.txt'), 'b');
+      await run(['add', '.']);
+      await run(['commit', '-m', 'second change']);
+      const second = (await run(['rev-parse', 'HEAD'])).stdout.trim();
+
+      const service = new GitService(runner);
+      const commits = await service.listCommits(directory, first, second);
+      expect(commits).toHaveLength(1);
+      expect(commits[0]).toMatchObject({ fullHash: second, author: 'FE Deployer Test', subject: 'second change' });
+      expect(commits[0]!.shortHash.length).toBeGreaterThan(3);
+      expect(commits[0]!.date).toContain(String(new Date().getFullYear()));
+
+      expect(await service.listCommits(directory, second, second)).toEqual([]);
+      await expect(service.listCommits(directory, 'not-a-hash', second)).rejects.toMatchObject({ code: 'deploy-preview-invalid' });
+      await expect(service.listCommits(directory, first, '../escape')).rejects.toMatchObject({ code: 'deploy-preview-invalid' });
+    } finally {
+      await fs.rm(directory, { recursive: true, force: true });
+    }
+  });
+});

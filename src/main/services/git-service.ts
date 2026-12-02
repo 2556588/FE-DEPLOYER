@@ -1,6 +1,6 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import type { CommandSpec, GitRef, GitSessionState, GitStatus } from '../../shared/config-types';
+import type { CommandSpec, DeployCommit, GitRef, GitSessionState, GitStatus } from '../../shared/config-types';
 import { GitCommandError, UserFacingError } from '../../shared/errors';
 import { CommandRunner, formatCommand, type CommandResult } from './command-runner';
 
@@ -94,6 +94,26 @@ export class GitService {
     if (includeSubmodules) {
       await this.run(directory, ['submodule', 'update', '--init', '--recursive'], signal);
     }
+  }
+
+  /**
+   * 列出 fromCommit..toCommit 之间的提交（不含 fromCommit）。
+   * fromCommit 来自远端指针文件，必须校验为完整 40 位十六进制 hash 后才允许进入 git 参数。
+   */
+  async listCommits(directory: string, fromCommit: string, toCommit: string, signal?: AbortSignal): Promise<DeployCommit[]> {
+    if (!isFullCommitHash(fromCommit)) throw new UserFacingError('deploy-preview-invalid', '当前线上版本不是有效的完整提交 hash，已拒绝对比');
+    if (!isFullCommitHash(toCommit)) throw new UserFacingError('deploy-preview-invalid', '目标版本不是有效的完整提交 hash，已拒绝对比');
+    const result = await this.run(directory, [
+      'log',
+      '--max-count=50',
+      '--no-decorate',
+      '--date=iso-strict',
+      '--pretty=format:%H%x1f%h%x1f%an%x1f%ad%x1f%s',
+      `${fromCommit}..${toCommit}`,
+    ], signal);
+    return result.stdout.split('\n').map((line) => line.split('\x1f')).filter((parts): parts is [string, string, string, string, string] =>
+      parts.length === 5 && parts.every((part) => part.length > 0),
+    ).map(([fullHash, shortHash, author, date, subject]) => ({ fullHash, shortHash, author, date, subject }));
   }
 
   async listRefs(directory: string, remote = 'origin', signal?: AbortSignal): Promise<GitRef[]> {
@@ -300,4 +320,9 @@ function rethrowIfCancelled(error: unknown): void {
 
 function isGitExitCode(error: unknown, exitCode: number): boolean {
   return error instanceof GitCommandError && error.exitCode === exitCode;
+}
+
+/** 完整 40 位十六进制提交 hash；远端指针内容必须通过该校验才允许进入 git 参数。 */
+export function isFullCommitHash(value: string): boolean {
+  return /^[0-9a-f]{40}$/iu.test(value);
 }

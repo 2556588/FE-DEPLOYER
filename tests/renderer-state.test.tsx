@@ -39,7 +39,7 @@ function installApi(
     project: { inspect: vi.fn(async (directory) => ({ exists: true, isDirectory: true, packageJsonExists: true, isGitRepository: false, availableBuildScripts: [], detectedArtifactDirectories: [], dirty: false, warnings: [], currentBranch: undefined, currentCommit: undefined, ...{ directory } })) },
     git: { status: vi.fn(async () => ({ currentCommit: '', detached: false, dirty: false, modifiedFiles: [], untrackedFiles: [], stagedFiles: [] })), refs: vi.fn(async () => []) },
     ssh: { test: vi.fn(async () => ({ ok: false, message: 'not used', capabilities: [] })) },
-    deploy: { start: vi.fn(), cancel: vi.fn(async () => undefined), onProgress: vi.fn(() => () => undefined) },
+    deploy: { start: vi.fn(), cancel: vi.fn(async () => undefined), onProgress: vi.fn(() => () => undefined), preview: vi.fn(async () => ({ target: { name: 'main', commit: 'a'.repeat(40) }, commits: [], dirty: false })) },
     recovery: { list: vi.fn(async () => []), restore: vi.fn(async () => ({ ok: true, message: 'ok' })) },
     history: { list: vi.fn(async () => []) },
   };
@@ -137,5 +137,35 @@ describe('App configuration state', () => {
     expect(within(dialog).getByText('http://192.168.1.20:8080/apk/app-release.apk')).toBeInTheDocument();
     expect(within(dialog).getByRole('img', { name: 'APK 下载二维码' })).toBeInTheDocument();
     expect(within(dialog).getByRole('link', { name: '保存 PNG' })).toHaveAttribute('download', 'apk-download-qr.png');
+  });
+
+  it('shows the deploy preview dialog with commit list and graceful fallback', async () => {
+    const one = publicConfig('one', 'C:/one');
+    installApi([one], async () => one);
+    const fromCommit = 'b'.repeat(40);
+    const toCommit = 'a'.repeat(40);
+    const preview = window.feDeployer.deploy.preview as unknown as { mockResolvedValue: (value: unknown) => unknown };
+    preview.mockResolvedValue({
+      current: { releaseId: 'rel-1', commit: fromCommit, branch: 'main' },
+      target: { name: 'main', commit: toCommit },
+      commits: [{ fullHash: toCommit, shortHash: 'aaaaaaa', author: 'Dev', date: '2026-12-02T09:00:00+08:00', subject: '修复登录页样式' }],
+      dirty: true,
+    });
+
+    render(<App />);
+    await screen.findByDisplayValue('C:/one');
+    fireEvent.click(screen.getByRole('button', { name: /预览发布内容/u }));
+
+    const dialog = await screen.findByRole('dialog', { name: '预览发布内容' });
+    expect(await within(dialog).findByText('修复登录页样式')).toBeInTheDocument();
+    expect(within(dialog).getByText('aaaaaaa')).toBeInTheDocument();
+    expect(window.feDeployer.deploy.preview).toHaveBeenCalledWith(one, {}, false);
+
+    // 指针缺失时降级展示目标版本
+    preview.mockResolvedValue({ target: { name: 'main', commit: toCommit }, commits: [], dirty: false });
+    fireEvent.click(within(dialog).getByRole('button', { name: '知道了' }));
+    fireEvent.click(screen.getByRole('button', { name: /预览发布内容/u }));
+    const fallbackDialog = await screen.findByRole('dialog', { name: '预览发布内容' });
+    expect(await within(fallbackDialog).findByText(/无法获取当前线上版本/u)).toBeInTheDocument();
   });
 });

@@ -29,6 +29,7 @@ const api: FeDeployerApi = {
   deploy: {
     start: (request) => ipcRenderer.invoke('deploy:start', request),
     cancel: () => ipcRenderer.invoke('deploy:cancel'),
+    preview: (config, credentials, trustUnknownHost) => ipcRenderer.invoke('deploy:preview', config, credentials, trustUnknownHost),
     onProgress: (listener) => {
       const handler = (_event: Electron.IpcRendererEvent, progress: Parameters<typeof listener>[0]): void => listener(progress);
       ipcRenderer.on('deploy:progress', handler);
