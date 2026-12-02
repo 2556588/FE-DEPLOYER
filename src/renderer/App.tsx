@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import QRCode from 'qrcode';
 import {
   applyNextjsOutputMode,
   applyProjectTypePreset,
@@ -9,6 +10,7 @@ import {
 import type {
   ConfigSummary,
   DeployProgress,
+  DeploymentResult,
   GitRef,
   NextjsOutputMode,
   ProjectInspection,
@@ -25,6 +27,8 @@ type Notice = { kind: 'success' | 'error' | 'warning' | 'info'; text: string };
 type NameDialogState = { mode: 'create' | 'duplicate'; value: string };
 type JsonImportDialogState = { value: string };
 type DeployConfirmDialogState = { value: string };
+type ApkQrDialogState = { url: string; dataUrl: string };
+type LastDeployState = DeploymentResult & { configId: string };
 type ConfirmDialogState =
   | { mode: 'discard' }
   | { mode: 'switch'; nextId: string }
@@ -79,6 +83,8 @@ export function App(): JSX.Element {
   const [nameDialog, setNameDialog] = useState<NameDialogState | undefined>();
   const [jsonImportDialog, setJsonImportDialog] = useState<JsonImportDialogState | undefined>();
   const [deployConfirmDialog, setDeployConfirmDialog] = useState<DeployConfirmDialogState | undefined>();
+  const [apkQrDialog, setApkQrDialog] = useState<ApkQrDialogState | undefined>();
+  const [lastDeploy, setLastDeploy] = useState<LastDeployState | undefined>();
   const [confirmDialog, setConfirmDialog] = useState<ConfirmDialogState | undefined>();
   const [showPassword, setShowPassword] = useState(false);
   const [configMenuOpen, setConfigMenuOpen] = useState(false);
@@ -509,6 +515,7 @@ export function App(): JSX.Element {
     setNotice({ kind: 'info', text: '发布任务已开始。界面临时修改会用于本次任务，但不会自动写入配置文件。' });
     try {
       const result = await window.feDeployer.deploy.start({ config, credentials, trustUnknownHost });
+      setLastDeploy({ ...result, configId: config.id });
       setNotice({
         kind: result.status === 'success' ? 'success' : result.status === 'cancelled' ? 'warning' : 'error',
         text: result.message,
@@ -521,6 +528,16 @@ export function App(): JSX.Element {
     } finally {
       setDeploying(false);
       setBusy(false);
+    }
+  };
+
+  /** RN 发布成功后打开 APK 下载二维码：在打开时生成 dataURL，供展示与保存 PNG。 */
+  const openApkQr = async (url: string): Promise<void> => {
+    try {
+      const dataUrl = await QRCode.toDataURL(url, { width: 512, margin: 2 });
+      setApkQrDialog({ url, dataUrl });
+    } catch (error) {
+      setNotice({ kind: 'error', text: `生成二维码失败：${getErrorMessage(error)}` });
     }
   };
 
@@ -736,6 +753,7 @@ export function App(): JSX.Element {
             {saveCredentialsToggle}
           </div></>}
           <Field label="远程发布目录" hint="必须是绝对路径，例如 /home/mes-sass/mes.bc"><input value={config.server.remotePath} placeholder="/home/mes-sass/mes.bc" onChange={(event) => updateConfig((previous) => ({ ...previous, server: { ...previous.server, remotePath: event.target.value } }))} /></Field>
+          {config.project.type === 'reactNative' && <Field label="APK 下载地址（可选）" hint="APK 对外可访问的完整 URL；发布成功后用于生成下载二维码，取决于服务器 Web 服务配置，需显式填写"><input value={config.server.downloadUrl || ''} placeholder="http://192.168.1.20:8080/apk/app-release.apk" onChange={(event) => updateConfig((previous) => ({ ...previous, server: { ...previous.server, downloadUrl: event.target.value.trim() || undefined } }))} /></Field>}
           <Field label="服务器主机指纹" hint="首次测试连接后确认并保存，防止连接到伪装服务器"><div className="input-with-button"><input className="fingerprint-input" value={config.server.hostFingerprint || ''} placeholder="SHA256:..." onChange={(event) => updateConfig((previous) => ({ ...previous, server: { ...previous.server, hostFingerprint: event.target.value || undefined } }))} /><button className="button secondary" onClick={() => { if (config.server.hostFingerprint) { void navigator.clipboard.writeText(config.server.hostFingerprint); } else { void testSsh(); } }}>{config.server.hostFingerprint ? <><Icon name="copy" size={13} />复制</> : <><Icon name="shield" size={13} />测试连接</>}</button></div></Field>
           {pendingFingerprint && <div className="fingerprint-confirm"><span>检测到指纹：{pendingFingerprint}</span><button className="button secondary" onClick={() => { updateConfig((previous) => ({ ...previous, server: { ...previous.server, hostFingerprint: pendingFingerprint } })); setTrustUnknownHost(false); setPendingFingerprint(''); }}>信任并保存此指纹</button></div>}
           <label className="checkbox-row"><input type="checkbox" checked={trustUnknownHost} onChange={(event) => setTrustUnknownHost(event.target.checked)} /><span>本次允许未保存的主机指纹（仅建议首次测试，确认后请保存指纹）</span></label>
@@ -759,7 +777,7 @@ export function App(): JSX.Element {
       </main>
 
       <section className="bottom-grid">
-        <div className="card progress-card"><div className="card-heading"><div><span className="eyebrow">LIVE</span><h2>执行进度</h2></div>{progress && <span className="phase-label">{phaseLabel(progress.phase)}{progress.percent !== undefined ? ` · ${progress.percent}%` : ''}</span>}</div><div className="progress-track" role="progressbar" aria-label="发布进度" aria-valuemin={0} aria-valuemax={100} aria-valuenow={progress?.percent ?? 0}><div className={`progress-value${progress?.phase === 'completed' ? ' is-done' : ''}`} style={{ width: `${progress?.percent || 0}%` }} /></div><div className="log-window" ref={logWindowRef} role="log" aria-label="任务日志" onScroll={(event) => { const element = event.currentTarget; logStickBottomRef.current = element.scrollHeight - element.scrollTop - element.clientHeight < 32; }}>{logs.length ? logs.map((line, index) => {
+        <div className="card progress-card"><div className="card-heading"><div><span className="eyebrow">LIVE</span><h2>执行进度</h2></div>{lastDeploy?.status === 'success' && lastDeploy.configId === config.id && config.project.type === 'reactNative' && config.server.downloadUrl && <button className="button secondary" onClick={() => void openApkQr(config.server.downloadUrl!)}><Icon name="qr-code" size={13} />APK 下载二维码</button>}{progress && <span className="phase-label">{phaseLabel(progress.phase)}{progress.percent !== undefined ? ` · ${progress.percent}%` : ''}</span>}</div><div className="progress-track" role="progressbar" aria-label="发布进度" aria-valuemin={0} aria-valuemax={100} aria-valuenow={progress?.percent ?? 0}><div className={`progress-value${progress?.phase === 'completed' ? ' is-done' : ''}`} style={{ width: `${progress?.percent || 0}%` }} /></div><div className="log-window" ref={logWindowRef} role="log" aria-label="任务日志" onScroll={(event) => { const element = event.currentTarget; logStickBottomRef.current = element.scrollHeight - element.scrollTop - element.clientHeight < 32; }}>{logs.length ? logs.map((line, index) => {
           const info = parseLogLine(line);
           return <div className={`log-line${info.className}`} key={`${index}-${line}`}>{info.tag && <span className="log-tag">{info.tag}</span>}{info.message}</div>;
         }) : <div className="log-empty"><Icon name="terminal" size={20} /><span>任务日志会显示在这里</span></div>}</div></div>
@@ -812,6 +830,21 @@ export function App(): JSX.Element {
               <button type="submit" className="button primary" disabled={busy || deploying || deployConfirmDialog.value !== config.displayName}>确认发布</button>
             </div>
           </form>
+        </div>
+      </div>}
+
+      {apkQrDialog && <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setApkQrDialog(undefined); }} onKeyDown={(event) => { if (event.key === 'Escape') setApkQrDialog(undefined); trapModalTab(event); }}>
+        <div className="modal-card modal-wide" role="dialog" aria-modal="true" aria-labelledby="apk-qr-dialog-title">
+          <div className="card-heading">
+            <div><span className="eyebrow">DISTRIBUTE</span><h2 id="apk-qr-dialog-title">APK 下载二维码</h2></div>
+          </div>
+          <div className="qr-image-wrap"><img src={apkQrDialog.dataUrl} alt="APK 下载二维码" width={220} height={220} /></div>
+          <p className="modal-message qr-url">{apkQrDialog.url}</p>
+          <div className="action-row modal-actions">
+            <button type="button" className="button secondary" onClick={() => void navigator.clipboard.writeText(apkQrDialog.url)}><Icon name="copy" size={13} />复制链接</button>
+            <a className="button secondary" href={apkQrDialog.dataUrl} download="apk-download-qr.png">保存 PNG</a>
+            <button type="button" className="button primary" onClick={() => setApkQrDialog(undefined)}>关闭</button>
+          </div>
         </div>
       </div>}
 
@@ -915,7 +948,7 @@ function phaseLabel(phase: DeployProgress['phase']): string {
   return labels[phase] || phase;
 }
 
-type IconName = 'folder' | 'git-branch' | 'server' | 'send' | 'shield' | 'check' | 'close' | 'check-circle' | 'alert-circle' | 'alert' | 'info' | 'terminal' | 'copy' | 'refresh' | 'chevron-down';
+type IconName = 'folder' | 'git-branch' | 'server' | 'send' | 'shield' | 'check' | 'close' | 'check-circle' | 'alert-circle' | 'alert' | 'info' | 'terminal' | 'copy' | 'refresh' | 'chevron-down' | 'download' | 'qr-code';
 
 const ICONS: Record<IconName, JSX.Element> = {
   folder: <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />,
@@ -933,6 +966,8 @@ const ICONS: Record<IconName, JSX.Element> = {
   refresh: <><path d="M21 12a9 9 0 1 1-2.64-6.36" /><path d="M21 3v6h-6" /></>,
   'chevron-down': <path d="m6 9 6 6 6-6" />,
   alert: <><path d="M12 8v5" /><path d="M12 16.5h.01" /></>,
+  download: <><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" /><path d="m7 10 5 5 5-5" /><path d="M12 15V3" /></>,
+  'qr-code': <><rect x="3" y="3" width="7" height="7" rx="1" /><rect x="14" y="3" width="7" height="7" rx="1" /><rect x="3" y="14" width="7" height="7" rx="1" /><path d="M14 14h3v3h-3z" /><path d="M21 14v.01" /><path d="M14 21v.01" /><path d="M17 17h4" /><path d="M21 21h-3" /></>,
 };
 
 function Icon({ name, size = 16, className }: { name: IconName; size?: number; className?: string }): JSX.Element {

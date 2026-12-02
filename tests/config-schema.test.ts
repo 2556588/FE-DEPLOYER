@@ -58,6 +58,16 @@ describe('deploy config schema', () => {
     expect(fallback.deployment.requireDeployConfirm).toBeUndefined();
   });
 
+  it('round-trips the optional server download url', () => {
+    const configured = parseDeployConfig({
+      ...structuredClone(DEFAULT_CONFIG),
+      id: 'apk',
+      server: { ...structuredClone(DEFAULT_CONFIG.server), downloadUrl: 'http://example.com/apk/app-release.apk' },
+    });
+    expect(configured.server.downloadUrl).toBe('http://example.com/apk/app-release.apk');
+    expect(parseDeployConfig({ ...structuredClone(DEFAULT_CONFIG), id: 'apk' }).server.downloadUrl).toBeUndefined();
+  });
+
   it('keeps the checked-in JSON Schema aligned with the Zod authority', () => {
     const jsonSchema = JSON.parse(readFileSync(path.join(process.cwd(), 'schemas', 'fe-deploy.schema.json'), 'utf8')) as {
       properties: Record<string, { default?: unknown; type?: string; minimum?: number; maximum?: number; enum?: string[] }>;

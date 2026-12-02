@@ -51,6 +51,7 @@ const serverSchema = z.object({
   authentication: publicAuthenticationSchema,
   remotePath: z.string().max(4096),
   hostFingerprint: z.string().max(512).optional(),
+  downloadUrl: z.string().max(4096).optional(),
 }).passthrough();
 const healthCheckSchema = z.object({
   enabled: z.boolean(),

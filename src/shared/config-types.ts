@@ -91,6 +91,8 @@ export interface ServerConfig {
   authentication: ServerAuthentication;
   remotePath: string;
   hostFingerprint?: string;
+  /** 产物下载地址（可选）；reactNative 类型发布成功后用于生成下载二维码。取决于服务器 Web 服务配置，需显式填写。 */
+  downloadUrl?: string;
 }
 
 export interface HealthCheckConfig {

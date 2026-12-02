@@ -1569,6 +1569,28 @@ textarea {
   word-break: break-all;
 }
 
+/* APK 下载二维码弹窗。 */
+.qr-image-wrap {
+  display: flex;
+  justify-content: center;
+  margin-top: 16px;
+}
+
+.qr-image-wrap img {
+  border: 1px solid var(--gray-3);
+  border-radius: var(--radius-md, 10px);
+  background: #fff;
+  padding: 8px;
+}
+
+.qr-url {
+  margin-top: 12px;
+  text-align: center;
+  font-family: ui-monospace, 'Cascadia Mono', Consolas, 'Courier New', monospace;
+  font-size: 12px;
+  word-break: break-all;
+}
+
 /* ---------- 15. 杂项与动画 ---------- */
 .loading {
   display: flex;

@@ -79,6 +79,7 @@ const serverSchema = z.object({
     .default({ type: 'password', savePassword: false }),
   remotePath: z.string().default(''),
   hostFingerprint: z.string().optional(),
+  downloadUrl: z.string().optional(),
 }).passthrough();
 
 const healthCheckSchema = z.object({

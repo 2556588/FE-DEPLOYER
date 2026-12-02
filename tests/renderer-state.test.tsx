@@ -116,4 +116,26 @@ describe('App configuration state', () => {
     await waitFor(() => expect(window.feDeployer.deploy.start).toHaveBeenCalledTimes(1));
     expect(screen.queryByRole('dialog', { name: '确认发布' })).not.toBeInTheDocument();
   });
+
+  it('shows the APK download QR dialog after a successful reactNative deploy', async () => {
+    const base = publicConfig('apk-app', 'C:/apk');
+    const apk = {
+      ...base,
+      project: { ...base.project, type: 'reactNative' as const },
+      server: { ...base.server, downloadUrl: 'http://192.168.1.20:8080/apk/app-release.apk' },
+    };
+    installApi([apk], async () => apk);
+    const start = window.feDeployer.deploy.start as unknown as { mockResolvedValue: (value: unknown) => unknown };
+    start.mockResolvedValue({ sessionId: 's', releaseId: 'r', status: 'success', message: '发布成功' });
+
+    render(<App />);
+    await screen.findByDisplayValue('C:/apk');
+    fireEvent.click(screen.getByRole('button', { name: '开始构建并发布' }));
+
+    fireEvent.click(await screen.findByRole('button', { name: /APK 下载二维码/u }));
+    const dialog = await screen.findByRole('dialog', { name: 'APK 下载二维码' });
+    expect(within(dialog).getByText('http://192.168.1.20:8080/apk/app-release.apk')).toBeInTheDocument();
+    expect(within(dialog).getByRole('img', { name: 'APK 下载二维码' })).toBeInTheDocument();
+    expect(within(dialog).getByRole('link', { name: '保存 PNG' })).toHaveAttribute('download', 'apk-download-qr.png');
+  });
 });

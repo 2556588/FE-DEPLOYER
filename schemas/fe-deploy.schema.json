@@ -410,6 +410,9 @@
         },
         "hostFingerprint": {
           "type": "string"
+        },
+        "downloadUrl": {
+          "type": "string"
         }
       },
       "required": [
