@@ -169,25 +169,27 @@ export function registerIpcHandlers(dependencies: IpcDependencies): void {
     }
   });
 
-  // 一键回滚：切换 target 符号链接到指定历史版本并更新 current 指针。
+  // 一键回滚：版本目录原子切换符号链接，或原地历史包叠加解压，并更新 current 指针。
   handle('deploy:remote-rollback', rollbackArgsSchema, async (args) => {
     const config = args[0] as PublicDeployConfig;
     const credentials = args[1] as RuntimeCredentials | undefined;
     const trustUnknownHost = args[2] as boolean | undefined;
     const releaseId = args[3] as string;
+    const kind = args[4] as 'release' | 'package';
     const stored = await loadExisting(dependencies.registry, config.id);
     const resolvedStored = stored ?? await editableToStored(config, undefined, credentials, secretStorage, false);
     const resolvedCredentials = await resolveCredentials(resolvedStored, credentials, secretStorage);
     const connection = await dependencies.ssh.connect(resolvedStored.server, resolvedCredentials, { trustUnknownHost });
     try {
       await new RemoteDeployService().rollbackToRelease(connection, resolvedStored.server.remotePath, releaseId, {
+        kind,
         requiredFile: resolvedStored.project.requiredFiles[0],
         requiredFiles: resolvedStored.project.requiredFiles,
       });
     } finally {
       connection.close();
     }
-    return { ok: true, message: `已切换到历史版本 ${releaseId}` };
+    return { ok: true, message: `已回滚到历史版本 ${releaseId}` };
   });
 
   handle('recovery:list', noArgsSchema, () => dependencies.recovery.listActive());

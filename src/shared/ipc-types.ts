@@ -61,8 +61,8 @@ export interface FeDeployerApi {
     preview(config: PublicDeployConfig, credentials?: RuntimeCredentials, trustUnknownHost?: boolean): Promise<DeployPreview>;
     /** 列出远端保留的历史版本（一键回滚数据源，只读）。 */
     remoteReleases(config: PublicDeployConfig, credentials?: RuntimeCredentials, trustUnknownHost?: boolean): Promise<RemoteReleasesResult>;
-    /** 一键回滚：把远端发布目录符号链接切换到指定历史版本。 */
-    rollbackTo(config: PublicDeployConfig, credentials: RuntimeCredentials | undefined, trustUnknownHost: boolean | undefined, releaseId: string): Promise<{ ok: boolean; message: string }>;
+    /** 一键回滚：版本目录原子切换（kind=release）或原地历史包叠加解压（kind=package）。 */
+    rollbackTo(config: PublicDeployConfig, credentials: RuntimeCredentials | undefined, trustUnknownHost: boolean | undefined, releaseId: string, kind: 'release' | 'package'): Promise<{ ok: boolean; message: string }>;
   };
   recovery: {
     list(): Promise<RecoverySession[]>;

@@ -102,12 +102,13 @@ export const sshTestArgsSchema = z.tuple([
   runtimeCredentialsSchema.optional(),
   z.boolean().optional(),
 ]);
-/** 一键回滚：config/凭据/信任指纹 + 目标版本 ID（与远端 releases 目录同名约定）。 */
+/** 一键回滚：config/凭据/信任指纹 + 目标版本 ID + 类型（release=版本目录切换，package=原地历史包叠加解压）。 */
 export const rollbackArgsSchema = z.tuple([
   publicDeployConfigSchema,
   runtimeCredentialsSchema.optional(),
   z.boolean().optional(),
-  z.string().regex(/^[a-zA-Z0-9._-]{1,200}$/u),
+  z.string().regex(/^[a-zA-Z0-9._-]{1,300}$/u),
+  z.enum(['release', 'package']),
 ]);
 export const deployStartArgsSchema = z.tuple([
   z.object({

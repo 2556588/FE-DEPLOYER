@@ -325,14 +325,16 @@ export interface DeployPreview {
   dirty: boolean;
 }
 
-/** 远端保留的一个历史版本目录（releases/<releaseId>）。 */
+/** 远端保留的一个历史版本：versioned 为版本目录，package 为原地解压保留的历史包。 */
 export interface RemoteReleaseInfo {
   releaseId: string;
-  /** 是否为当前激活版本（target 符号链接指向的版本）。 */
+  /** release=符号链接切换的版本目录；package=原地解压策略保留的历史包（回滚为叠加解压）。 */
+  kind: 'release' | 'package';
+  /** 是否为当前激活版本（版本目录为 target 符号链接指向；原地包为 current 指针记录）。 */
   active: boolean;
-  /** 版本目录修改时间（epoch 秒），用于排序与展示。 */
+  /** 目录/文件修改时间（epoch 秒），用于排序与展示。 */
   mtime?: number;
-  /** 发布包 SHA-256（来自版本目录内的 marker 文件）。 */
+  /** 发布包 SHA-256。 */
   sha256?: string;
   commit?: string;
   branch?: string;
@@ -340,7 +342,9 @@ export interface RemoteReleaseInfo {
 
 /** 远端历史版本列表（一键回滚弹窗数据源）。 */
 export interface RemoteReleasesResult {
-  /** 是否为版本化部署（远端存在 releases 目录 + 符号链接）；false 时无法一键回滚。 */
+  /** versioned=版本目录+符号链接；inplace=保留历史包+叠加解压；none=远端没有可回滚内容。 */
+  mode: 'versioned' | 'inplace' | 'none';
+  /** 兼容字段：mode !== 'none'。 */
   versioned: boolean;
   activeReleaseId?: string;
   current?: RemoteCurrentDeployment;

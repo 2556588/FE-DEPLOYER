@@ -39,7 +39,7 @@ function installApi(
     project: { inspect: vi.fn(async (directory) => ({ exists: true, isDirectory: true, packageJsonExists: true, isGitRepository: false, availableBuildScripts: [], detectedArtifactDirectories: [], dirty: false, warnings: [], currentBranch: undefined, currentCommit: undefined, ...{ directory } })) },
     git: { status: vi.fn(async () => ({ currentCommit: '', detached: false, dirty: false, modifiedFiles: [], untrackedFiles: [], stagedFiles: [] })), refs: vi.fn(async () => []) },
     ssh: { test: vi.fn(async () => ({ ok: false, message: 'not used', capabilities: [] })) },
-    deploy: { start: vi.fn(), cancel: vi.fn(async () => undefined), onProgress: vi.fn(() => () => undefined), preview: vi.fn(async () => ({ target: { name: 'main', commit: 'a'.repeat(40) }, commits: [], dirty: false })), remoteReleases: vi.fn(async () => ({ versioned: true, releases: [] })), rollbackTo: vi.fn(async () => ({ ok: true, message: 'ok' })) },
+    deploy: { start: vi.fn(), cancel: vi.fn(async () => undefined), onProgress: vi.fn(() => () => undefined), preview: vi.fn(async () => ({ target: { name: 'main', commit: 'a'.repeat(40) }, commits: [], dirty: false })), remoteReleases: vi.fn(async () => ({ mode: 'versioned' as const, versioned: true, releases: [] })), rollbackTo: vi.fn(async () => ({ ok: true, message: 'ok' })) },
     recovery: { list: vi.fn(async () => []), restore: vi.fn(async () => ({ ok: true, message: 'ok' })) },
     history: { list: vi.fn(async () => []) },
   };
@@ -178,23 +178,25 @@ describe('App configuration state', () => {
     installApi([one], async () => one);
     const fromCommit = 'b'.repeat(40);
     const releases = {
+      mode: 'versioned',
       versioned: true,
       activeReleaseId: 'rel-new',
       current: { releaseId: 'rel-new', commit: fromCommit, branch: 'main' },
       releases: [
-        { releaseId: 'rel-new', active: true, mtime: 1764648000, commit: fromCommit, branch: 'main' },
-        { releaseId: 'rel-old', active: false, mtime: 1764561600, sha256: 'f'.repeat(64) },
+        { releaseId: 'rel-new', kind: 'release', active: true, mtime: 1764648000, commit: fromCommit, branch: 'main' },
+        { releaseId: 'rel-old', kind: 'release', active: false, mtime: 1764561600, sha256: 'f'.repeat(64) },
       ],
     };
     const releasesMock = window.feDeployer.deploy.remoteReleases as unknown as { mockResolvedValueOnce: (value: unknown) => unknown };
     releasesMock.mockResolvedValueOnce(releases);
     releasesMock.mockResolvedValueOnce({
+      mode: 'versioned',
       versioned: true,
       activeReleaseId: 'rel-old',
       current: { releaseId: 'rel-old' },
       releases: [
-        { releaseId: 'rel-old', active: true, mtime: 1764561600, sha256: 'f'.repeat(64) },
-        { releaseId: 'rel-new', active: false, mtime: 1764648000, commit: fromCommit, branch: 'main' },
+        { releaseId: 'rel-old', kind: 'release', active: true, mtime: 1764561600, sha256: 'f'.repeat(64) },
+        { releaseId: 'rel-new', kind: 'release', active: false, mtime: 1764648000, commit: fromCommit, branch: 'main' },
       ],
     });
     const rollbackMock = window.feDeployer.deploy.rollbackTo as unknown as { mockResolvedValue: (value: unknown) => unknown };
@@ -211,7 +213,7 @@ describe('App configuration state', () => {
 
     fireEvent.click(within(dialog).getByRole('button', { name: '切换到此版本' }));
     fireEvent.click(within(dialog).getByRole('button', { name: '确认回滚' }));
-    await waitFor(() => expect(window.feDeployer.deploy.rollbackTo).toHaveBeenCalledWith(one, {}, false, 'rel-old'));
+    await waitFor(() => expect(window.feDeployer.deploy.rollbackTo).toHaveBeenCalledWith(one, {}, false, 'rel-old', 'release'));
     // 回滚成功：出现结果提示；刷新后的列表中 rel-old 成为当前版本（badge），rel-new 重新可切换。
     await waitFor(() => expect(screen.getByText('已切换到历史版本 rel-old')).toBeInTheDocument());
     await waitFor(() => expect(within(dialog).getAllByText('当前版本')).toHaveLength(1));

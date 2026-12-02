@@ -6,6 +6,7 @@ const RELEASE_MARKER = '.fe-deployer-release-sha256';
 
 /** listReleases 脚本的输出标记；remote-deploy-service 的解析器必须与这里保持一致。 */
 export const RELEASE_LIST_MARKERS = {
+  mode: 'FE_DEPLOYER_MODE',
   active: 'FE_DEPLOYER_ACTIVE',
   currentBegin: 'FE_DEPLOYER_CURRENT_BEGIN',
   currentEnd: 'FE_DEPLOYER_CURRENT_END',
@@ -511,6 +512,7 @@ export function shellQuote(value: string): string {
   return `'${value.replaceAll("'", "'\\''")}'`;
 }
 
+const RELEASES_MODE = RELEASE_LIST_MARKERS.mode;
 const RELEASES_ACTIVE_MARKER = RELEASE_LIST_MARKERS.active;
 const RELEASES_CURRENT_BEGIN = RELEASE_LIST_MARKERS.currentBegin;
 const RELEASES_CURRENT_END = RELEASE_LIST_MARKERS.currentEnd;
@@ -520,7 +522,7 @@ const RELEASES_ROWS_BEGIN = RELEASE_LIST_MARKERS.rowsBegin;
 const RELEASES_ROWS_END = RELEASE_LIST_MARKERS.rowsEnd;
 const RELEASES_NO_CONTROL = RELEASE_LIST_MARKERS.noControl;
 
-/** 一次性输出历史版本信息：激活版本、current 指针、各版本 manifest、releases 目录清单。 */
+/** 一次性输出历史版本信息：模式、激活版本、current 指针、各版本 manifest、版本/历史包清单。 */
 export function buildListReleasesScript(options: {
   targetPath: string;
   controlRootPath: string;
@@ -528,18 +530,45 @@ export function buildListReleasesScript(options: {
   const target = shellQuote(options.targetPath);
   const manifests = shellQuote(`${options.controlRootPath}/manifests`);
   const releaseRoot = shellQuote(`${options.controlRootPath}/releases`);
+  const packageRoot = shellQuote(`${options.controlRootPath}/packages`);
   const current = shellQuote(`${options.controlRootPath}/manifests/current.json`);
   return `set -eu
 target=${target}
 manifests=${manifests}
 release_root=${releaseRoot}
+package_root=${packageRoot}
 current=${current}
-if [ ! -d "$manifests" ] || [ ! -d "$release_root" ]; then
+if [ ! -d "$manifests" ]; then
   printf '%s\\n' '${RELEASES_NO_CONTROL}'
   exit 0
 fi
-if [ -L "$target" ]; then
-  printf '%s %s\\n' '${RELEASES_ACTIVE_MARKER}' "$(basename "$(readlink "$target")")"
+if [ -d "$release_root" ] && [ -L "$target" ]; then
+  printf '%s %s\\n' '${RELEASES_MODE}' 'versioned'
+  if [ -L "$target" ]; then
+    printf '%s %s\\n' '${RELEASES_ACTIVE_MARKER}' "$(basename "$(readlink "$target")")"
+  fi
+  printf '%s\\n' '${RELEASES_ROWS_BEGIN}'
+  for release in $(find "$release_root" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort); do
+    name=$(basename "$release")
+    mtime=$(stat -c %Y "$release" 2>/dev/null || date -r "$release" +%s 2>/dev/null || printf '0')
+    sha=''
+    if [ -f "$release/${RELEASE_MARKER}" ]; then sha=$(cat "$release/${RELEASE_MARKER}"); fi
+    printf '%s\\t%s\\t%s\\n' "$name" "$mtime" "$sha"
+  done
+  printf '%s\\n' '${RELEASES_ROWS_END}'
+elif [ -d "$package_root" ]; then
+  printf '%s %s\\n' '${RELEASES_MODE}' 'inplace'
+  printf '%s\\n' '${RELEASES_ROWS_BEGIN}'
+  for package in $(find "$package_root" -mindepth 1 -maxdepth 1 -type f -name 'fe-deployer-*.tar.gz' 2>/dev/null | sort); do
+    name=$(basename "$package" .tar.gz)
+    mtime=$(stat -c %Y "$package" 2>/dev/null || date -r "$package" +%s 2>/dev/null || printf '0')
+    sha=''
+    if [ -f "$package.sha256" ]; then sha=$(cut -d ' ' -f1 "$package.sha256" 2>/dev/null || printf ''); fi
+    printf '%s\\t%s\\t%s\\n' "$name" "$mtime" "$sha"
+  done
+  printf '%s\\n' '${RELEASES_ROWS_END}'
+else
+  printf '%s %s\\n' '${RELEASES_MODE}' 'none'
 fi
 printf '%s\\n' '${RELEASES_CURRENT_BEGIN}'
 if [ -f "$current" ]; then cat -- "$current"; fi
@@ -551,16 +580,7 @@ for manifest in "$manifests"/*.json; do
   printf '%s %s\\n' '${RELEASES_MANIFEST_BEGIN}' "$name"
   cat -- "$manifest"
   printf '\\n%s\\n' '${RELEASES_MANIFEST_END}'
-done
-printf '%s\\n' '${RELEASES_ROWS_BEGIN}'
-for release in $(find "$release_root" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort); do
-  name=$(basename "$release")
-  mtime=$(stat -c %Y "$release" 2>/dev/null || date -r "$release" +%s 2>/dev/null || printf '0')
-  sha=''
-  if [ -f "$release/${RELEASE_MARKER}" ]; then sha=$(cat "$release/${RELEASE_MARKER}"); fi
-  printf '%s\\t%s\\t%s\\n' "$name" "$mtime" "$sha"
-done
-printf '%s\\n' '${RELEASES_ROWS_END}'`;
+done`;
 }
 
 /**
@@ -593,7 +613,7 @@ if ! mkdir -- "$lock" 2>/dev/null; then
   printf '%s\\n' 'REMOTE_LOCK_HELD' >&2
   exit 75
 fi
-cleanup() { rm -rf -- "$link"; rm -rf -- "$lock"; }
+  cleanup() { rm -rf -- "$link"; rm -rf -- "$lock"; }
 trap cleanup 0 1 2 15
 printf '%s\\n' "$owner" > "$lock/owner"
 test -d "$release"
@@ -602,5 +622,51 @@ if [ "$(readlink "$target")" = "$release" ]; then printf '%s\\n' 'REMOTE_ALREADY
 ${required}
 ln -s "$release" "$link"
 mv -- "$link" "$target"
+printf 'FE_DEPLOYER_ROLLBACK_SWITCHED\\n'`;
+}
+
+/**
+ * 原地解压策略的回滚脚本：校验历史包 SHA-256 后叠加解压回发布目录，
+ * 与原地解压发布相同的覆盖语义（同名覆盖、旧文件保留）。无快照，失败可能出现混合状态。
+ */
+export function buildInplaceRollbackScript(options: {
+  targetPath: string;
+  packagePath: string;
+  lockPath: string;
+  lockOwner: string;
+  requiredFile: string;
+  requiredFiles?: string[];
+}): string {
+  if (!/^[a-zA-Z0-9._-]+$/u.test(options.lockOwner)) {
+    throw new Error('远程锁所有者只能包含字母、数字、点、下划线和短横线');
+  }
+  const target = shellQuote(options.targetPath);
+  const packagePath = shellQuote(options.packagePath);
+  const checksum = shellQuote(`${options.packagePath}.sha256`);
+  const lock = shellQuote(options.lockPath);
+  const owner = shellQuote(options.lockOwner);
+  const required = buildRequiredChecks(options.targetPath, options.requiredFile, options.requiredFiles);
+  return `set -eu
+target=${target}
+package=${packagePath}
+checksum=${checksum}
+lock=${lock}
+owner=${owner}
+if ! mkdir -- "$lock" 2>/dev/null; then
+  printf '%s\\n' 'REMOTE_LOCK_HELD' >&2
+  exit 75
+fi
+cleanup() { rm -rf -- "$lock"; }
+trap cleanup 0 1 2 15
+printf '%s\\n' "$owner" > "$lock/owner"
+test -f "$package"
+test -d "$target"
+if [ -f "$checksum" ]; then
+  if command -v sha256sum >/dev/null 2>&1; then actual=$(sha256sum "$package" | cut -d ' ' -f1); else actual=$(shasum -a 256 "$package" | cut -d ' ' -f1); fi
+  expected=$(cut -d ' ' -f1 "$checksum")
+  test "$actual" = "$expected"
+fi
+tar -xzf "$package" -C "$target"
+${required}
 printf 'FE_DEPLOYER_ROLLBACK_SWITCHED\\n'`;
 }
