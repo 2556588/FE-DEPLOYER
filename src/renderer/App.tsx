@@ -870,7 +870,7 @@ export function App(): JSX.Element {
         </div>
         <div className="execution-actions">
           {deploying && <button className="button danger" onClick={() => void cancelDeploy()}>取消任务</button>}
-          {rollbackSupported && <button className="button secondary" disabled={busy || deploying} title="把远端发布目录切换回保留的历史版本" onClick={() => void openRollbackDialog()}><Icon name="refresh" size={13} />回滚到历史版本</button>}
+          <button className="button secondary" disabled={busy || deploying || !rollbackSupported} title={rollbackSupported ? '把远端发布目录切换回保留的历史版本' : '当前替换策略不保留可回滚的版本目录：仅“安全替换/原子切换”且保留版本数 > 0 时支持一键回滚'} onClick={() => void openRollbackDialog()}><Icon name="refresh" size={13} />回滚到历史版本</button>
           <button className="button secondary" disabled={busy || deploying} title="查看当前线上版本到目标版本之间的提交列表" onClick={() => void openPreview()}><Icon name="git-branch" size={13} />预览发布内容</button>
           <button className="button primary" disabled={busy} onClick={() => startDeploy()}><Icon name="send" size={14} />{deploying ? '任务执行中…' : '开始构建并发布'}</button>
         </div>
