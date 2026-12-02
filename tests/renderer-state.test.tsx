@@ -89,4 +89,31 @@ describe('App configuration state', () => {
     expect(screen.getByText('load failed')).toBeInTheDocument();
     expect(screen.getByText(/当前有未保存的临时修改/u)).toBeInTheDocument();
   });
+
+  it('requires typing the configuration name before deploying when requireDeployConfirm is enabled', async () => {
+    const base = publicConfig('one', 'C:/one');
+    const one = {
+      ...base,
+      deployment: { ...base.deployment, requireDeployConfirm: true },
+    };
+    installApi([one], async () => one);
+    const start = window.feDeployer.deploy.start as unknown as { mockResolvedValue: (value: unknown) => unknown };
+    start.mockResolvedValue({ sessionId: 's', releaseId: 'r', status: 'success', message: '发布成功' });
+
+    render(<App />);
+    await screen.findByDisplayValue('C:/one');
+    fireEvent.click(screen.getByRole('button', { name: '开始构建并发布' }));
+
+    const dialog = await screen.findByRole('dialog', { name: '确认发布' });
+    expect(window.feDeployer.deploy.start).not.toHaveBeenCalled();
+
+    const nameInput = within(dialog).getByPlaceholderText('one');
+    fireEvent.change(nameInput, { target: { value: 'wrong-name' } });
+    expect(within(dialog).getByRole('button', { name: '确认发布' })).toBeDisabled();
+
+    fireEvent.change(nameInput, { target: { value: 'one' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: '确认发布' }));
+    await waitFor(() => expect(window.feDeployer.deploy.start).toHaveBeenCalledTimes(1));
+    expect(screen.queryByRole('dialog', { name: '确认发布' })).not.toBeInTheDocument();
+  });
 });

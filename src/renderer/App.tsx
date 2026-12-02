@@ -24,6 +24,7 @@ export { BranchPicker } from './components/BranchPicker';
 type Notice = { kind: 'success' | 'error' | 'warning' | 'info'; text: string };
 type NameDialogState = { mode: 'create' | 'duplicate'; value: string };
 type JsonImportDialogState = { value: string };
+type DeployConfirmDialogState = { value: string };
 type ConfirmDialogState =
   | { mode: 'discard' }
   | { mode: 'switch'; nextId: string }
@@ -77,6 +78,7 @@ export function App(): JSX.Element {
   const [pendingFingerprint, setPendingFingerprint] = useState('');
   const [nameDialog, setNameDialog] = useState<NameDialogState | undefined>();
   const [jsonImportDialog, setJsonImportDialog] = useState<JsonImportDialogState | undefined>();
+  const [deployConfirmDialog, setDeployConfirmDialog] = useState<DeployConfirmDialogState | undefined>();
   const [confirmDialog, setConfirmDialog] = useState<ConfirmDialogState | undefined>();
   const [showPassword, setShowPassword] = useState(false);
   const [configMenuOpen, setConfigMenuOpen] = useState(false);
@@ -480,7 +482,25 @@ export function App(): JSX.Element {
     }
   };
 
-  const startDeploy = async (): Promise<void> => {
+  /** 发布入口：开启 requireDeployConfirm 的配置先要求输入配置名称确认，每次发布都重新确认。 */
+  const startDeploy = (): void => {
+    if (!config) return;
+    if (config.deployment.requireDeployConfirm) {
+      setDeployConfirmDialog({ value: '' });
+      return;
+    }
+    void runDeploy();
+  };
+
+  const confirmDeploy = (): void => {
+    const dialog = deployConfirmDialog;
+    if (!dialog || !config) return;
+    if (dialog.value !== config.displayName) return;
+    setDeployConfirmDialog(undefined);
+    void runDeploy();
+  };
+
+  const runDeploy = async (): Promise<void> => {
     if (!config) return;
     setBusy(true);
     setDeploying(true);
@@ -732,6 +752,7 @@ export function App(): JSX.Element {
           </Field>}
           <Toggle label="启用发布后健康检查" checked={config.deployment.healthCheck.enabled} onChange={(checked) => updateConfig((previous) => ({ ...previous, deployment: { ...previous.deployment, healthCheck: { ...previous.deployment.healthCheck, enabled: checked } } }))} />
           {config.deployment.healthCheck.enabled && <div className="two-columns"><Field label="检查 URL"><input value={config.deployment.healthCheck.url || ''} placeholder="https://example.com/health" onChange={(event) => updateConfig((previous) => ({ ...previous, deployment: { ...previous.deployment, healthCheck: { ...previous.deployment.healthCheck, url: event.target.value } } }))} /></Field><Field label="预期 HTTP 状态"><input type="number" value={config.deployment.healthCheck.expectedStatus} onChange={(event) => updateConfig((previous) => ({ ...previous, deployment: { ...previous.deployment, healthCheck: { ...previous.deployment.healthCheck, expectedStatus: Number(event.target.value) } } }))} /></Field></div>}
+          <Toggle label="发布前需输入配置名称确认" hint="开启后每次点击发布都要完整输入配置名称才会执行；建议生产环境配置开启，防止误发。" checked={Boolean(config.deployment.requireDeployConfirm)} onChange={(checked) => updateConfig((previous) => ({ ...previous, deployment: { ...previous.deployment, requireDeployConfirm: checked || undefined } }))} />
           <div className="action-row"><button className="button secondary" disabled={busy || !isDirty} onClick={discardChanges}>放弃临时修改</button><button className={`button secondary${isDirty ? ' warning-pulse' : ''}`} disabled={busy} onClick={() => void saveConfig()}>保存配置</button></div>
           {isDirty && <div className="unsaved">● 当前有未保存的临时修改</div>}
         </section>
@@ -765,9 +786,34 @@ export function App(): JSX.Element {
         </div>
         <div className="execution-actions">
           {deploying && <button className="button danger" onClick={() => void cancelDeploy()}>取消任务</button>}
-          <button className="button primary" disabled={busy} onClick={() => void startDeploy()}><Icon name="send" size={14} />{deploying ? '任务执行中…' : '开始构建并发布'}</button>
+          <button className="button primary" disabled={busy} onClick={() => startDeploy()}><Icon name="send" size={14} />{deploying ? '任务执行中…' : '开始构建并发布'}</button>
         </div>
       </div>
+
+      {deployConfirmDialog && config && <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget && !busy && !deploying) setDeployConfirmDialog(undefined); }} onKeyDown={(event) => { if (event.key === 'Escape' && !busy && !deploying) setDeployConfirmDialog(undefined); trapModalTab(event); }}>
+        <div className="modal-card" role="dialog" aria-modal="true" aria-labelledby="deploy-confirm-dialog-title">
+          <div className="card-heading">
+            <div><span className="eyebrow">CONFIRM</span><h2 id="deploy-confirm-dialog-title">确认发布</h2></div>
+          </div>
+          <p className="modal-message">此配置已开启发布确认。请核对目标信息，并完整输入配置名称后才能执行发布。</p>
+          <ul className="deploy-confirm-list">
+            <li><span>配置</span><strong>{config.displayName}</strong></li>
+            <li><span>发布目标</span><strong>{config.source.refType === 'workspace' ? '当前工作区' : config.source.defaultRef || '当前分支'}</strong></li>
+            <li><span>服务器</span><strong>{config.server.host}:{config.server.port}</strong></li>
+            <li><span>远程目录</span><strong>{config.server.remotePath || '（未填写）'}</strong></li>
+          </ul>
+          <form onSubmit={(event) => { event.preventDefault(); confirmDeploy(); }}>
+            <div className="field modal-field">
+              <span className="field-label">输入「{config.displayName}」以确认</span>
+              <input autoFocus value={deployConfirmDialog.value} autoComplete="off" placeholder={config.displayName} onChange={(event) => setDeployConfirmDialog((previous) => previous ? { value: event.target.value } : previous)} onKeyDown={(event) => { if (event.key === 'Escape' && !busy && !deploying) setDeployConfirmDialog(undefined); }} />
+            </div>
+            <div className="action-row modal-actions">
+              <button type="button" className="button secondary" disabled={busy || deploying} onClick={() => setDeployConfirmDialog(undefined)}>取消</button>
+              <button type="submit" className="button primary" disabled={busy || deploying || deployConfirmDialog.value !== config.displayName}>确认发布</button>
+            </div>
+          </form>
+        </div>
+      </div>}
 
       {nameDialog && <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget && !busy) setNameDialog(undefined); }} onKeyDown={(event) => { if (event.key === 'Escape' && !busy) setNameDialog(undefined); trapModalTab(event); }}>
         <div className="modal-card" role="dialog" aria-modal="true" aria-labelledby="name-dialog-title">

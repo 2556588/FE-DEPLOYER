@@ -47,6 +47,17 @@ describe('deploy config schema', () => {
     expect(safeParseDeployConfig({ ...DEFAULT_CONFIG, schemaVersion: CURRENT_CONFIG_SCHEMA_VERSION + 1 }).success).toBe(false);
   });
 
+  it('round-trips the optional requireDeployConfirm deployment flag', () => {
+    const enabled = parseDeployConfig({
+      ...structuredClone(DEFAULT_CONFIG),
+      id: 'confirm',
+      deployment: { ...structuredClone(DEFAULT_CONFIG.deployment), requireDeployConfirm: true },
+    });
+    expect(enabled.deployment.requireDeployConfirm).toBe(true);
+    const fallback = parseDeployConfig({ ...structuredClone(DEFAULT_CONFIG), id: 'confirm' });
+    expect(fallback.deployment.requireDeployConfirm).toBeUndefined();
+  });
+
   it('keeps the checked-in JSON Schema aligned with the Zod authority', () => {
     const jsonSchema = JSON.parse(readFileSync(path.join(process.cwd(), 'schemas', 'fe-deploy.schema.json'), 'utf8')) as {
       properties: Record<string, { default?: unknown; type?: string; minimum?: number; maximum?: number; enum?: string[] }>;

@@ -65,6 +65,7 @@ const deploymentSchema = z.object({
   healthCheck: healthCheckSchema,
   maxArtifactBytes: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
   remoteRestartCommand: z.string().max(4096).optional(),
+  requireDeployConfirm: z.boolean().optional(),
 }).passthrough();
 
 export const publicDeployConfigSchema = z.object({

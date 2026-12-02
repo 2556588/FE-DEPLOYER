@@ -499,6 +499,9 @@
         },
         "remoteRestartCommand": {
           "type": "string"
+        },
+        "requireDeployConfirm": {
+          "type": "boolean"
         }
       },
       "required": [

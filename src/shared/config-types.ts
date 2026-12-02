@@ -108,6 +108,8 @@ export interface DeploymentConfig {
   maxArtifactBytes: number;
   /** 发布目录切换完成后通过 SSH 执行的命令（例如 pm2/systemd 重启），用于 Next.js 等需要 Node 进程的项目。 */
   remoteRestartCommand?: string;
+  /** 开启后每次发布都要求在界面完整输入配置名称确认；建议生产环境开启。 */
+  requireDeployConfirm?: boolean;
 }
 
 export interface StoredDeployConfig {

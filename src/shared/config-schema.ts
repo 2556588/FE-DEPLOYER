@@ -99,6 +99,7 @@ const deploymentSchema = z.object({
   }),
   maxArtifactBytes: z.number().int().positive().default(1024 * 1024 * 1024),
   remoteRestartCommand: z.string().optional(),
+  requireDeployConfirm: z.boolean().optional(),
 }).passthrough();
 
 export const deployConfigSchema = z.object({
