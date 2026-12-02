@@ -116,6 +116,7 @@ export const deployStartArgsSchema = z.tuple([
     credentials: runtimeCredentialsSchema.optional(),
     trustUnknownHost: z.boolean().optional(),
     releaseNotes: z.string().max(4096).optional(),
+    skipBuild: z.boolean().optional(),
   }),
 ]);
 export const defaultPathArgsSchema = z.tuple([pathSchema.optional()]);

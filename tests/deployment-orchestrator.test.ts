@@ -147,6 +147,111 @@ describe('DeploymentOrchestrator', () => {
     }
   });
 
+  it('skips branch switch, install and build when skipBuild is requested, publishing the existing artifact as-is', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'fe-deployer-orchestrator-skip-build-'));
+    const projectDirectory = path.join(root, 'project');
+    const artifactFile = path.join(projectDirectory, 'build', 'index.html');
+    const progressPhases: Array<{ phase: string; message: string }> = [];
+    await fs.mkdir(path.join(projectDirectory, 'build'), { recursive: true });
+    await fs.writeFile(artifactFile, '<h1>pre-built</h1>');
+    const connection: SshConnection = {
+      fingerprint: 'SHA256:test',
+      exec: async () => ({ code: 0, stdout: 'ok', stderr: '' }),
+      upload: async () => undefined,
+      writeFile: async () => undefined,
+      close: () => undefined,
+    };
+    const switchAndRecord = async (): Promise<never> => {
+      throw new Error('skipBuild mode must not switch branches');
+    };
+    const fakeGit = {
+      isRepository: async () => true,
+      getStatus: async () => ({
+        currentBranch: 'main',
+        currentCommit: 'a'.repeat(40),
+        detached: false,
+        dirty: true,
+        modifiedFiles: ['src/app.tsx'],
+        untrackedFiles: [],
+        stagedFiles: [],
+      }),
+      switchAndRecord,
+    } as unknown as GitService;
+    const fakeSsh = { connect: async () => connection } as unknown as SshService;
+    const config: StoredDeployConfig = {
+      ...structuredClone(DEFAULT_CONFIG),
+      id: 'skip-build',
+      displayName: 'SkipBuild',
+      project: { ...structuredClone(DEFAULT_CONFIG.project), directory: projectDirectory },
+      server: { ...structuredClone(DEFAULT_CONFIG.server), host: 'test', username: 'deploy', remotePath: '/srv/site' },
+      source: { ...structuredClone(DEFAULT_CONFIG.source), defaultRef: '', refType: 'workspace' },
+    };
+    const recovery = new RecoveryService(path.join(root, 'recovery'));
+    try {
+      const result = await new DeploymentOrchestrator({
+        workDirectory: path.join(root, 'sessions'),
+        recovery,
+        git: fakeGit,
+        ssh: fakeSsh,
+        remote: new RemoteDeployService(),
+      }).execute({
+        runtime: { config, credentials: { password: 'not-used-by-fake' } },
+        skipBuild: true,
+        onProgress: ({ phase, message }) => progressPhases.push({ phase, message }),
+      });
+
+      expect(result.status).toBe('success');
+      expect(result.message).toContain('跳过构建');
+      // 产物目录原样保留，未被暂存、清理或移动。
+      expect(await fs.readFile(artifactFile, 'utf8')).toContain('pre-built');
+      // 脏工作区在跳过构建模式下不阻断，但会提示确认产物内容。
+      expect(progressPhases.some(({ message }) => message.includes('未提交变更'))).toBe(true);
+      expect(progressPhases.some(({ message }) => message.includes('跳过依赖安装与构建'))).toBe(true);
+      // 本地没有被改动，不应留下“未完成的本地恢复任务”。
+      expect(await recovery.listActive()).toHaveLength(0);
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects skipBuild when a branch/tag/commit ref is selected', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'fe-deployer-orchestrator-skip-build-ref-'));
+    const projectDirectory = path.join(root, 'project');
+    await fs.mkdir(path.join(projectDirectory, 'build'), { recursive: true });
+    await fs.writeFile(path.join(projectDirectory, 'build', 'index.html'), '<h1>pre-built</h1>');
+    const fakeGit = {
+      isRepository: async () => true,
+      getStatus: async () => ({ currentBranch: 'main', currentCommit: 'a'.repeat(40), detached: false, dirty: false, modifiedFiles: [], untrackedFiles: [], stagedFiles: [] }),
+      switchAndRecord: async (): Promise<never> => {
+        throw new Error('skipBuild rejection must happen before any branch operation');
+      },
+    } as unknown as GitService;
+    const config: StoredDeployConfig = {
+      ...structuredClone(DEFAULT_CONFIG),
+      id: 'skip-build-ref',
+      displayName: 'SkipBuildRef',
+      project: { ...structuredClone(DEFAULT_CONFIG.project), directory: projectDirectory },
+      server: { ...structuredClone(DEFAULT_CONFIG.server), host: 'test', username: 'deploy', remotePath: '/srv/site' },
+      source: { ...structuredClone(DEFAULT_CONFIG.source), defaultRef: 'release', refType: 'branch' },
+    };
+    try {
+      const result = await new DeploymentOrchestrator({
+        workDirectory: path.join(root, 'sessions'),
+        recovery: new RecoveryService(path.join(root, 'recovery')),
+        git: fakeGit,
+        ssh: { connect: async (): Promise<never> => { throw new Error('must not connect'); } } as unknown as SshService,
+        remote: new RemoteDeployService(),
+      }).execute({
+        runtime: { config, credentials: { password: 'not-used-by-fake' } },
+        skipBuild: true,
+      });
+      expect(result.status).toBe('failed');
+      expect(result.message).toContain('跳过构建只支持');
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
   it('builds and archives a package-less static project without deleting its output', async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'fe-deployer-orchestrator-'));
     const projectDirectory = path.join(root, 'project');

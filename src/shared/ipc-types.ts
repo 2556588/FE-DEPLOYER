@@ -22,6 +22,11 @@ export interface DeployRequest {
   trustUnknownHost?: boolean;
   /** 用户手填的更新说明，随本次发布固化到远端 manifest 与本地历史。 */
   releaseNotes?: string;
+  /**
+   * 一次性跳过构建：不切分支、不装依赖、不执行构建命令，
+   * 直接校验并打包项目里现有的构建产物发布；仅在本次任务生效，不写入配置。
+   */
+  skipBuild?: boolean;
 }
 
 export interface FeDeployerApi {

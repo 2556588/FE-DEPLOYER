@@ -1485,7 +1485,65 @@ textarea {
 
 .execution-actions {
   display: flex;
+  align-items: center;
   gap: 8px;
+}
+
+.skip-build-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: var(--control-h);
+  padding: 0 12px;
+  border: 1px solid var(--gray-3);
+  border-radius: var(--radius-sm);
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--gray-7);
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+  transition: all var(--dur) var(--ease);
+}
+
+.skip-build-toggle:hover {
+  border-color: var(--brand-600);
+  color: var(--brand-600);
+}
+
+.skip-build-toggle.checked {
+  border-color: var(--brand-600);
+  color: var(--brand-600);
+  background: rgba(79, 70, 229, .08);
+}
+
+/* 全局 input 样式（min-height/padding/字段底色）会把原生 checkbox 拉成竖条，这里全部重置 */
+.skip-build-toggle input {
+  flex: 0 0 auto;
+  width: 15px;
+  height: 15px;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  border: none;
+  background: transparent;
+  accent-color: var(--brand-500);
+  cursor: pointer;
+}
+
+.skip-build-toggle input:hover:not(:disabled):not(:focus) {
+  background: transparent;
+}
+
+.skip-build-toggle input:focus {
+  border-color: transparent;
+  background: transparent;
+  box-shadow: none;
+}
+
+.skip-build-toggle input:disabled {
+  background: transparent;
+  cursor: not-allowed;
 }
 
 /* ---------- 14. 模态 ---------- */

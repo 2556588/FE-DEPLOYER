@@ -106,6 +106,7 @@ export function App(): JSX.Element {
   const [previewDialog, setPreviewDialog] = useState<PreviewDialogState | undefined>();
   const [rollbackDialog, setRollbackDialog] = useState<RollbackDialogState | undefined>();
   const [releaseNotes, setReleaseNotes] = useState('');
+  const [skipBuild, setSkipBuild] = useState(false);
   const [confirmDialog, setConfirmDialog] = useState<ConfirmDialogState | undefined>();
   const [showPassword, setShowPassword] = useState(false);
   const [configMenuOpen, setConfigMenuOpen] = useState(false);
@@ -545,7 +546,9 @@ export function App(): JSX.Element {
     setProgress(undefined);
     setNotice({ kind: 'info', text: '发布任务已开始。界面临时修改会用于本次任务，但不会自动写入配置文件。' });
     try {
-      const result = await window.feDeployer.deploy.start({ config, credentials, trustUnknownHost, releaseNotes: releaseNotes.trim() || undefined });
+      // 发送前按“workspace 或目标分支留空”收敛：引用类型中途被切换时，隐藏的勾选不会把 skipBuild 带出去。
+      const usesCurrentWorkspace = config.source.refType === 'workspace' || !config.source.defaultRef.trim();
+      const result = await window.feDeployer.deploy.start({ config, credentials, trustUnknownHost, releaseNotes: releaseNotes.trim() || undefined, skipBuild: skipBuild && usesCurrentWorkspace ? true : undefined });
       setLastDeploy({ ...result, configId: config.id });
       setNotice({
         kind: result.status === 'success' ? 'success' : result.status === 'cancelled' ? 'warning' : 'error',
@@ -649,6 +652,9 @@ export function App(): JSX.Element {
 
   if (!config) return <div className="loading"><span className="loading-spinner" aria-hidden="true" />正在读取发布配置…</div>;
   const inplaceDeployment = config.deployment.strategy === 'inplace';
+  // 跳过构建只在“工作区当前状态”（或目标分支留空）语义下开放，与“发布现有产物”的语义严格对齐。
+  const usesCurrentWorkspace = config.source.refType === 'workspace' || !config.source.defaultRef.trim();
+  const skipBuildActive = skipBuild && usesCurrentWorkspace;
   const configWarnings = summaries.find((item) => item.id === selectedId)?.warnings ?? [];
   const dependencyInstallNever = config.source.dependencyInstallPolicy === 'never';
   const suggestedType = inspection.suggestedType;
@@ -900,7 +906,11 @@ export function App(): JSX.Element {
           {deploying && <button className="button danger" onClick={() => void cancelDeploy()}>取消任务</button>}
           <button className="button secondary" disabled={busy || deploying} title="把远端发布目录切换回保留的历史版本（数据以远端实际保留内容为准）" onClick={() => void openRollbackDialog()}><Icon name="refresh" size={13} />回滚到历史版本</button>
           <button className="button secondary" disabled={busy || deploying} title="查看当前线上版本到目标版本之间的提交列表" onClick={() => void openPreview()}><Icon name="git-branch" size={13} />预览发布内容</button>
-          <button className="button primary" disabled={busy} onClick={() => startDeploy()}><Icon name="send" size={14} />{deploying ? '任务执行中…' : '开始构建并发布'}</button>
+          {usesCurrentWorkspace && <label className={`skip-build-toggle${skipBuild ? ' checked' : ''}`} title="不安装依赖、不执行构建命令，直接把项目里现有的构建产物打包上传发布；仅本次生效，不会写入配置文件。需要先把本地代码构建好。">
+            <input type="checkbox" checked={skipBuild} disabled={busy || deploying} onChange={(event) => setSkipBuild(event.target.checked)} />
+            <span>跳过构建</span>
+          </label>}
+          <button className="button primary" disabled={busy} onClick={() => startDeploy()}><Icon name="send" size={14} />{deploying ? '任务执行中…' : skipBuildActive ? '跳过构建并发布' : '开始构建并发布'}</button>
         </div>
       </div>
 

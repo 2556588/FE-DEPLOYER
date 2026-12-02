@@ -47,6 +47,11 @@ export interface DeployExecutionOptions {
   trustUnknownHost?: boolean;
   /** 用户手填的更新说明，写入远端 manifest 与本地发布历史。 */
   releaseNotes?: string;
+  /**
+   * 一次性跳过构建：不切分支、不装依赖、不执行构建命令，
+   * 直接校验并打包项目里现有的构建产物发布；仅在本次任务生效，不写入配置。
+   */
+  skipBuild?: boolean;
   onProgress?: (progress: DeployProgress) => void;
 }
 
@@ -98,6 +103,7 @@ export class DeploymentOrchestrator {
 
   private async executeUnlocked(options: DeployExecutionOptions): Promise<DeploymentResult> {
     const config = options.runtime.config;
+    const skipBuild = options.skipBuild === true;
     const sessionId = randomUUID();
     const releaseId = createReleaseId(config.source.defaultRef || undefined, undefined);
     const sessionRoot = resolveSessionRoot(config.project.directory, this.dependencies.workDirectory);
@@ -127,6 +133,7 @@ export class DeploymentOrchestrator {
     let state: GitSessionState | undefined;
     let journal: RecoverySession | undefined;
     let preparation: ArtifactPreparation | undefined;
+    let branchSwitched = false;
     let artifact: Awaited<ReturnType<ArchiveService['create']>> | undefined;
     let connection: SshConnection | undefined;
     let remoteState: RemoteDeploymentState | undefined;
@@ -144,6 +151,9 @@ export class DeploymentOrchestrator {
     try {
       progress('validating', '校验项目、分支、产物目录和服务器参数', 3);
       validateConfig(config);
+      if (skipBuild && config.source.refType !== 'workspace' && config.source.defaultRef.trim()) {
+        throw new UserFacingError('skip-build-ref', '跳过构建只支持“工作区当前状态”（或目标分支留空）模式；请把打包引用类型切换为工作区当前状态，或清空目标分支');
+      }
       throwIfCancelled(options.signal);
       const projectDirectory = path.resolve(config.project.directory);
       const gitAvailable = await this.git.isRepository(projectDirectory, options.signal);
@@ -159,13 +169,14 @@ export class DeploymentOrchestrator {
           stagedFiles: [],
         };
       const usesCurrentWorkspace = config.source.refType === 'workspace' || !config.source.defaultRef.trim();
-      if (status.dirty && usesCurrentWorkspace && !config.source.includeUncommittedChanges) {
+      // 跳过构建模式不消费源码、不切换分支，脏工作区不构成发布风险，只做提示不阻断。
+      if (!skipBuild && status.dirty && usesCurrentWorkspace && !config.source.includeUncommittedChanges) {
         throw new UserFacingError('dirty-worktree', '当前配置禁止把未提交内容带入当前工作区发布，请提交变更或启用 includeUncommittedChanges');
       }
-      if (status.dirty && config.source.defaultRef && config.source.dirtyWorkspacePolicy === 'allow' && !config.source.includeUncommittedChanges) {
+      if (!skipBuild && status.dirty && config.source.defaultRef && config.source.dirtyWorkspacePolicy === 'allow' && !config.source.includeUncommittedChanges) {
         throw new UserFacingError('dirty-worktree', '允许切换脏工作区时必须明确启用 includeUncommittedChanges');
       }
-      if (status.dirty && config.source.dirtyWorkspacePolicy !== 'allow' && config.source.refType !== 'workspace' && config.source.defaultRef) {
+      if (!skipBuild && status.dirty && config.source.dirtyWorkspacePolicy !== 'allow' && config.source.refType !== 'workspace' && config.source.defaultRef) {
         throw new UserFacingError('dirty-worktree', '当前项目有未提交变更，默认禁止切换分支；请先提交/清理后再发布');
       }
       state = {
@@ -181,7 +192,7 @@ export class DeploymentOrchestrator {
       journal = await this.dependencies.recovery.create(sessionId, state);
 
       throwIfCancelled(options.signal);
-      if (config.source.defaultRef && config.source.refType !== 'workspace') {
+      if (!skipBuild && config.source.defaultRef && config.source.refType !== 'workspace') {
         if (!gitAvailable) throw new UserFacingError('git-required', '选择了分支/标签/提交，但项目目录不是 Git 仓库');
         if (config.source.fetchBeforeBuild) progress('fetching', `从 ${config.source.remote || 'origin'} 获取分支和标签更新`, 10);
         progress('switching-branch', `准备切换到 ${config.source.defaultRef}`, 12);
@@ -197,50 +208,79 @@ export class DeploymentOrchestrator {
           signal: options.signal,
         });
         state = { ...state, ...switched, phase: 'switched' };
+        branchSwitched = true;
         journal = await this.dependencies.recovery.update(journal, { state });
       }
       throwIfCancelled(options.signal);
+
+      // 跳过构建模式的安全提示：不重算产物，只发布现有产物，因此提醒产物可能过期。
+      if (skipBuild && status.dirty) {
+        progress('backing-up-artifact', '提示：当前工作区有未提交变更，且本次跳过构建现有产物；请确认产物已包含需要的变更', 20);
+      } else if (skipBuild && gitAvailable) {
+        try {
+          const artifactDirectory = resolveInside(projectDirectory, config.project.artifactDirectory, '产物目录');
+          const [artifactStat, headTime] = await Promise.all([
+            fs.stat(artifactDirectory).catch(() => undefined),
+            this.git.lastCommitTime(projectDirectory, options.signal),
+          ]);
+          if (artifactStat?.isDirectory() && headTime && artifactStat.mtimeMs < headTime * 1000) {
+            progress('backing-up-artifact', '提示：最后一次提交晚于产物目录的修改时间，产物可能不是最新代码构建的结果；如需发布最新代码请先重新构建', 20);
+          }
+        } catch {
+          // 提示失败不影响发布流程。
+        }
+      }
 
       // Next.js standalone 的发布 payload 在会话目录内单独组装，项目里的 .next 只是可再生的构建输出，
       // 没有必要整体暂存/恢复，统一按“清理旧产物”处理；
       // 静态导出（out/）与 Web 类型一致，走常规产物备份流程。
       const nextjsAssembly = (config.project.type || 'web') === 'nextjs'
         && resolveNextjsOutputMode(config.project) === 'standalone';
-      progress('backing-up-artifact', config.source.artifactPolicy === 'clean'
-        ? '清理旧产物目录，避免不同分支产物混用'
-        : '暂存原有产物目录，避免不同分支产物混用', 20);
-      preparation = await this.build.prepareArtifact(
-        config.project,
-        sessionDirectory,
-        config.source.restoreDependencies,
-        options.signal,
-        (message) => progress('backing-up-artifact', message, 20),
-        nextjsAssembly ? 'clean' : config.source.artifactPolicy,
-        config.source.dependencyInstallPolicy,
-      );
-      dependencyCacheHit = preparation.dependenciesReused;
-      state = { ...state, artifactBackupDirectory: preparation.backupDirectory, dependenciesBackupDirectory: preparation.dependenciesBackupDirectory, artifactDirectory: preparation.outputDirectory, phase: 'artifact-prepared' };
-      journal = await this.dependencies.recovery.update(journal, { state });
+      if (skipBuild) {
+        // 跳过构建时产物目录就是要发布的内容，绝不暂存/清理（clean 策略会删掉它），
+        // 也不做依赖暂存——后续没有安装和构建步骤。
+        progress('backing-up-artifact', '跳过构建：保留现有产物目录，直接用于打包发布', 30);
+      } else {
+        progress('backing-up-artifact', config.source.artifactPolicy === 'clean'
+          ? '清理旧产物目录，避免不同分支产物混用'
+          : '暂存原有产物目录，避免不同分支产物混用', 20);
+        preparation = await this.build.prepareArtifact(
+          config.project,
+          sessionDirectory,
+          config.source.restoreDependencies,
+          options.signal,
+          (message) => progress('backing-up-artifact', message, 20),
+          nextjsAssembly ? 'clean' : config.source.artifactPolicy,
+          config.source.dependencyInstallPolicy,
+        );
+        dependencyCacheHit = preparation.dependenciesReused;
+        state = { ...state, artifactBackupDirectory: preparation.backupDirectory, dependenciesBackupDirectory: preparation.dependenciesBackupDirectory, artifactDirectory: preparation.outputDirectory, phase: 'artifact-prepared' };
+        journal = await this.dependencies.recovery.update(journal, { state });
+      }
 
-      progress('installing',
-        config.project.installDependencies === false
-          ? '跳过依赖安装（已配置为不安装项目依赖）'
-          : config.source.dependencyInstallPolicy === 'never' ? '跳过依赖安装（策略为从不安装）' : '安装项目依赖',
-        25);
-      let buildStarted = false;
-      await this.build.installAndBuild({
-        project: config.project,
-        gitState: state,
-        sessionDirectory,
-        signal: options.signal,
-        dependencyInstallPolicy: config.source.dependencyInstallPolicy,
-        dependencyRuntime: preparation.dependencyRuntime,
-        onBuildStart: () => {
-          buildStarted = true;
-          progress('building', '构建前端项目', 42);
-        },
-        onOutput: (message) => progress(buildStarted ? 'building' : 'installing', message, buildStarted ? 42 : 28),
-      });
+      if (skipBuild) {
+        progress('building', '跳过依赖安装与构建命令，直接使用现有构建产物', 45);
+      } else {
+        progress('installing',
+          config.project.installDependencies === false
+            ? '跳过依赖安装（已配置为不安装项目依赖）'
+            : config.source.dependencyInstallPolicy === 'never' ? '跳过依赖安装（策略为从不安装）' : '安装项目依赖',
+          25);
+        let buildStarted = false;
+        await this.build.installAndBuild({
+          project: config.project,
+          gitState: state,
+          sessionDirectory,
+          signal: options.signal,
+          dependencyInstallPolicy: config.source.dependencyInstallPolicy,
+          dependencyRuntime: preparation?.dependencyRuntime,
+          onBuildStart: () => {
+            buildStarted = true;
+            progress('building', '构建前端项目', 42);
+          },
+          onOutput: (message) => progress(buildStarted ? 'building' : 'installing', message, buildStarted ? 42 : 28),
+        });
+      }
       throwIfCancelled(options.signal);
       // Next.js 不预校验 .next（必需文件在组装后的 payload 里，且 .next 体积大、无需统计大小），
       // 组装 standalone payload 时会自行校验 standalone/static 目录存在。
@@ -316,14 +356,20 @@ export class DeploymentOrchestrator {
         signal: options.signal,
       };
       const restoreLocal = async (): Promise<void> => {
-        progress('restoring-local', config.source.artifactPolicy === 'clean'
-          ? '构建完成，清理本地临时状态'
-          : '构建完成，先恢复本地项目和原有产物', 65);
-        await this.build.restoreArtifact(preparation!, (message) => progress('restoring-local', message, 65));
-        artifactRestored = true;
-        await this.build.cleanupDependencies(preparation!, config.source.restoreDependencies, (message) => progress('restoring-local', message, 65));
-        dependenciesRestored = true;
-        if (config.source.restoreOriginalBranch && state && gitAvailable) await this.git.restore(state);
+        if (preparation) {
+          progress('restoring-local', config.source.artifactPolicy === 'clean'
+            ? '构建完成，清理本地临时状态'
+            : '构建完成，先恢复本地项目和原有产物', 65);
+          await this.build.restoreArtifact(preparation, (message) => progress('restoring-local', message, 65));
+          artifactRestored = true;
+          await this.build.cleanupDependencies(preparation, config.source.restoreDependencies, (message) => progress('restoring-local', message, 65));
+          dependenciesRestored = true;
+        } else {
+          progress('restoring-local', '跳过构建模式：本地产物和依赖未做暂存，无需恢复', 65);
+        }
+        // 只有真正切换过分支才需要恢复；跳过构建/工作区模式下不触碰分支，
+        // 避免 restore() 的脏工作区检查误伤允许脏工作区的发布。
+        if (branchSwitched && config.source.restoreOriginalBranch && state && gitAvailable) await this.git.restore(state);
         localRestored = true;
         journal = await this.dependencies.recovery.update(journal!, { status: 'active', state: { ...state!, phase: 'local-restored' } });
       };
@@ -379,17 +425,21 @@ export class DeploymentOrchestrator {
         progress('completed', `发布已成功，但远程临时文件清理失败：${errorMessage(cleanupError)}`, 98);
       }
       resultStatus = 'success';
-      progress('completed', config.source.artifactPolicy === 'clean'
-        ? '发布成功，本地分支已恢复，旧生成产物未暂存'
-        : '发布成功，本地分支和原有产物已恢复', 100, { releaseId: actualReleaseId });
+      progress('completed', skipBuild
+        ? '发布成功（跳过构建，使用现有产物），本地分支和产物未被改动'
+        : config.source.artifactPolicy === 'clean'
+          ? '发布成功，本地分支已恢复，旧生成产物未暂存'
+          : '发布成功，本地分支和原有产物已恢复', 100, { releaseId: actualReleaseId });
       journal = await this.dependencies.recovery.update(journal, { status: 'completed', state: { ...state, phase: 'completed' } });
       return {
         sessionId,
         releaseId: actualReleaseId,
         status: resultStatus,
-        message: config.source.artifactPolicy === 'clean'
-          ? '构建、上传、解压和健康检查均已完成（未暂存旧本地产物）'
-          : '构建、上传、解压和健康检查均已完成',
+        message: skipBuild
+          ? '已跳过构建，将现有产物打包上传并完成部署和健康检查'
+          : config.source.artifactPolicy === 'clean'
+            ? '构建、上传、解压和健康检查均已完成（未暂存旧本地产物）'
+            : '构建、上传、解压和健康检查均已完成',
         releaseNotes: options.releaseNotes?.trim() || undefined,
         artifact,
         branch,
@@ -414,7 +464,7 @@ export class DeploymentOrchestrator {
           await this.build.cleanupDependencies(preparation, config.source.restoreDependencies, (message) => progress('restoring-local', message));
           dependenciesRestored = true;
         }
-        if (state && !localRestored && config.source.restoreOriginalBranch && await this.git.isRepository(state.projectDirectory)) {
+        if (branchSwitched && state && !localRestored && config.source.restoreOriginalBranch && await this.git.isRepository(state.projectDirectory)) {
           progress('restoring-local', '恢复本地分支和提交', undefined);
           await this.git.restore(state);
           localRestored = true;
@@ -462,11 +512,13 @@ export class DeploymentOrchestrator {
           }
         }
       }
+      // 本地是否还需要恢复：跳过构建且未切分支/未暂存任何内容时，本地无需任何恢复动作。
+      const localSettled = localRestored || !(branchSwitched || preparation);
       if (journal) {
         journal = await this.dependencies.recovery.update(journal, {
-          status: localRestored && !remoteOutcomeUncertain ? 'completed' : 'failed',
-          error: localRestored && !remoteOutcomeUncertain ? undefined : failureMessage,
-          state: state ? { ...state, phase: remoteOutcomeUncertain ? 'remote-uncertain' : localRestored ? 'cancelled' : 'failed' } : journal.state,
+          status: localSettled && !remoteOutcomeUncertain ? 'completed' : 'failed',
+          error: localSettled && !remoteOutcomeUncertain ? undefined : failureMessage,
+          state: state ? { ...state, phase: remoteOutcomeUncertain ? 'remote-uncertain' : localSettled ? 'cancelled' : 'failed' } : journal.state,
         });
       }
       return {
@@ -479,11 +531,13 @@ export class DeploymentOrchestrator {
       };
     } finally {
       connection?.close();
-      if (state && !localRestored && journal) {
+      // 只有本地状态真的被改动过（切分支/产物或依赖暂存）才需要留恢复任务；
+      // 跳过构建模式本地未被触碰，失败时不显示误导性的“未完成恢复任务”。
+      if (state && !localRestored && journal && (branchSwitched || preparation)) {
         // Leave an active/failed journal for the recovery screen if automatic restoration did not complete.
         await this.dependencies.recovery.update(journal, { status: 'failed', error: failureMessage || '本地恢复未完成', state: { ...state, phase: 'needs-recovery' } }).catch(() => undefined);
       }
-      if ((localRestored && !remoteOutcomeUncertain) || !journal) {
+      if (((localRestored || !(branchSwitched || preparation)) && !remoteOutcomeUncertain) || !journal) {
         await removeTree(sessionDirectory).catch(() => undefined);
       }
     }

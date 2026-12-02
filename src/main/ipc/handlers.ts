@@ -130,6 +130,7 @@ export function registerIpcHandlers(dependencies: IpcDependencies): void {
         signal: controller.signal,
         trustUnknownHost: request.trustUnknownHost,
         releaseNotes: request.releaseNotes,
+        skipBuild: request.skipBuild,
         onProgress: (progress) => {
           for (const window of BrowserWindow.getAllWindows()) window.webContents.send('deploy:progress', progress);
         },

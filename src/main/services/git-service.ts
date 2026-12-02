@@ -116,6 +116,21 @@ export class GitService {
     ).map(([fullHash, shortHash, author, date, subject]) => ({ fullHash, shortHash, author, date, subject }));
   }
 
+  /**
+   * 最近一次提交的 epoch 秒；仓库无提交或命令失败时返回 undefined。
+   * 仅用于“跳过构建”模式下提示产物可能过期，不参与任何分支操作。
+   */
+  async lastCommitTime(directory: string, signal?: AbortSignal): Promise<number | undefined> {
+    try {
+      const result = await this.run(directory, ['log', '-1', '--format=%ct'], signal);
+      const value = Number.parseInt(result.stdout.trim(), 10);
+      return Number.isFinite(value) ? value : undefined;
+    } catch (error) {
+      rethrowIfCancelled(error);
+      return undefined;
+    }
+  }
+
   async listRefs(directory: string, remote = 'origin', signal?: AbortSignal): Promise<GitRef[]> {
     const format = '%(refname)%09%(objectname)%09%(subject)%09%(authordate:iso-strict)%09%(upstream:short)';
     const result = await this.run(directory, [
