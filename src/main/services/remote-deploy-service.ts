@@ -491,73 +491,73 @@ export class RemoteDeployService {
     }
   }
 
-/**
- * 列出远端保留的历史版本（一键回滚数据源）。versioned=版本目录+符号链接；
- * inplace=保留的历史包（叠加解压回滚）；none=远端没有可回滚内容。
- * 连接或权限异常则抛出由调用方展示。
- */
-async listRemoteDeployments(connection: SshConnection, remotePath: string, signal?: AbortSignal): Promise<RemoteReleasesResult> {
-  const targetPath = assertSafeRemotePath(remotePath);
-  const controlRootPath = resolveControlRootPath(targetPath);
-  const result = await connection.exec(buildListReleasesScript({ targetPath, controlRootPath }), signal);
-  if (result.code !== 0) {
-    throw new UserFacingError('remote-releases-failed', `读取远端历史版本失败：${result.stderr || result.stdout}`);
-  }
-  return parseReleasesOutput(result.stdout);
-}
-
-/**
- * 一键回滚到指定历史版本：
- * - kind=release：持锁原子切换 target 符号链接；
- * - kind=package：持锁校验历史包 SHA-256 后叠加解压回发布目录（原地解压语义）。
- * 成功后把该版本的 commit/branch 写回 current 指针。
- */
-async rollbackToRelease(
-  connection: SshConnection,
-  remotePath: string,
-  targetReleaseId: string,
-  options: { kind: 'release' | 'package'; requiredFile?: string; requiredFiles?: string[]; signal?: AbortSignal },
-): Promise<void> {
-  if (!/^[a-zA-Z0-9._-]{1,300}$/u.test(targetReleaseId)) {
-    throw new UserFacingError('rollback-invalid', '目标版本标识无效，已拒绝回滚');
-  }
-  const targetPath = assertSafeRemotePath(remotePath);
-  const controlRootPath = resolveControlRootPath(targetPath);
-  if (options.kind === 'package') {
-    if (!targetReleaseId.startsWith('fe-deployer-')) {
-      throw new UserFacingError('rollback-invalid', '原地回滚的目标必须是保留的历史包（fe-deployer-*.tar.gz）');
+  /**
+   * 列出远端保留的历史版本（一键回滚数据源）。versioned=版本目录+符号链接；
+   * inplace=保留的历史包（叠加解压回滚）；none=远端没有可回滚内容。
+   * 连接或权限异常则抛出由调用方展示。
+   */
+  async listRemoteDeployments(connection: SshConnection, remotePath: string, signal?: AbortSignal): Promise<RemoteReleasesResult> {
+    const targetPath = assertSafeRemotePath(remotePath);
+    const controlRootPath = resolveControlRootPath(targetPath);
+    const result = await connection.exec(buildListReleasesScript({ targetPath, controlRootPath }), signal);
+    if (result.code !== 0) {
+      throw new UserFacingError('remote-releases-failed', `读取远端历史版本失败：${result.stderr || result.stdout}`);
     }
-    const packagePath = `${controlRootPath}/packages/${targetReleaseId}.tar.gz`;
+    return parseReleasesOutput(result.stdout);
+  }
+
+  /**
+   * 一键回滚到指定历史版本：
+   * - kind=release：持锁原子切换 target 符号链接；
+   * - kind=package：持锁校验历史包 SHA-256 后叠加解压回发布目录（原地解压语义）。
+   * 成功后把该版本的 commit/branch 写回 current 指针。
+   */
+  async rollbackToRelease(
+    connection: SshConnection,
+    remotePath: string,
+    targetReleaseId: string,
+    options: { kind: 'release' | 'package'; requiredFile?: string; requiredFiles?: string[]; signal?: AbortSignal },
+  ): Promise<void> {
+    if (!/^[a-zA-Z0-9._-]{1,300}$/u.test(targetReleaseId)) {
+      throw new UserFacingError('rollback-invalid', '目标版本标识无效，已拒绝回滚');
+    }
+    const targetPath = assertSafeRemotePath(remotePath);
+    const controlRootPath = resolveControlRootPath(targetPath);
+    if (options.kind === 'package') {
+      if (!targetReleaseId.startsWith('fe-deployer-')) {
+        throw new UserFacingError('rollback-invalid', '原地回滚的目标必须是保留的历史包（fe-deployer-*.tar.gz）');
+      }
+      const packagePath = `${controlRootPath}/packages/${targetReleaseId}.tar.gz`;
+      const lockOwner = `rollback-${Date.now()}-${randomUUID().slice(0, 8)}`;
+      const result = await connection.exec(buildInplaceRollbackScript({
+        targetPath,
+        packagePath,
+        lockPath: `${controlRootPath}/lock`,
+        lockOwner,
+        requiredFile: options.requiredFile || 'index.html',
+        requiredFiles: options.requiredFiles,
+      }), options.signal);
+      if (result.code !== 0) this.throwRollbackFailure(result);
+      // 历史包名 = fe-deployer-<releaseId>-<时间戳>，manifest 按剥离时间戳后的 releaseId 记录。
+      const manifestId = targetReleaseId.replace(/^fe-deployer-/u, '').replace(/-\d{13}$/u, '');
+      await this.writePointerFromManifest(connection, remotePath, manifestId, options.signal);
+      return;
+    }
+    const releasePath = `${controlRootPath}/releases/${targetReleaseId}`;
     const lockOwner = `rollback-${Date.now()}-${randomUUID().slice(0, 8)}`;
-    const result = await connection.exec(buildInplaceRollbackScript({
+    const result = await connection.exec(buildRollbackToReleaseScript({
       targetPath,
-      packagePath,
+      releasePath,
       lockPath: `${controlRootPath}/lock`,
       lockOwner,
       requiredFile: options.requiredFile || 'index.html',
       requiredFiles: options.requiredFiles,
     }), options.signal);
     if (result.code !== 0) this.throwRollbackFailure(result);
-    // 历史包名 = fe-deployer-<releaseId>-<时间戳>，manifest 按剥离时间戳后的 releaseId 记录。
-    const manifestId = targetReleaseId.replace(/^fe-deployer-/u, '').replace(/-\d{13}$/u, '');
-    await this.writePointerFromManifest(connection, remotePath, manifestId, options.signal);
-    return;
+    await this.writePointerFromManifest(connection, remotePath, targetReleaseId, options.signal);
   }
-  const releasePath = `${controlRootPath}/releases/${targetReleaseId}`;
-  const lockOwner = `rollback-${Date.now()}-${randomUUID().slice(0, 8)}`;
-  const result = await connection.exec(buildRollbackToReleaseScript({
-    targetPath,
-    releasePath,
-    lockPath: `${controlRootPath}/lock`,
-    lockOwner,
-    requiredFile: options.requiredFile || 'index.html',
-    requiredFiles: options.requiredFiles,
-  }), options.signal);
-  if (result.code !== 0) this.throwRollbackFailure(result);
-  await this.writePointerFromManifest(connection, remotePath, targetReleaseId, options.signal);
-}
 
-private throwRollbackFailure(result: { code: number; stdout: string; stderr: string }): never {
+  private throwRollbackFailure(result: { code: number | null; stdout: string; stderr: string }): never {
   const output = `${result.stdout}\n${result.stderr}`;
   if (output.includes('REMOTE_LOCK_HELD')) {
     throw new UserFacingError('remote-lock-held', '远端发布锁被占用，可能有另一个发布任务正在进行，请稍后再试回滚');
