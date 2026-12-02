@@ -1666,6 +1666,11 @@ textarea {
   font-size: 12px;
 }
 
+/* 发布说明字段与上方开关行之间留出间距（说明框紧跟「发布前需输入配置名称确认」开关）。 */
+.deploy-card .toggle-row + .field {
+  margin-top: 16px;
+}
+
 .rollback-release-body {
   min-width: 0;
   flex: 1;
