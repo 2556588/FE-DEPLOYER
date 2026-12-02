@@ -55,6 +55,7 @@ export interface RemoteDeploymentState {
   releaseId: string;
   commit?: string;
   branch?: string;
+  releaseNotes?: string;
 }
 
 /** 远端控制目录中记录当前线上版本的指针文件内容。 */
@@ -65,6 +66,7 @@ interface CurrentDeploymentPointer {
   branch?: string;
   artifactSha256?: string;
   strategy?: string;
+  releaseNotes?: string;
   deployedAt: string;
 }
 
@@ -87,6 +89,7 @@ export interface RemoteDeployOptions {
   requiredFiles?: string[];
   commit?: string;
   branch?: string;
+  releaseNotes?: string;
   onProgress?: (transferred: number, total: number) => void;
   onMessage?: (message: string) => void;
   signal?: AbortSignal;
@@ -176,6 +179,7 @@ export class RemoteDeployService {
       releaseId: safeRelease,
       commit: options.commit,
       branch: options.branch,
+      releaseNotes: options.releaseNotes,
     };
     if (options.deployment.strategy === 'merge') state.backupPath = backupPath;
     let releaseReused = false;
@@ -453,7 +457,7 @@ export class RemoteDeployService {
   async writeCurrentDeployment(
     connection: SshConnection,
     remotePath: string,
-    info: { releaseId: string; commit?: string; branch?: string; artifactSha256?: string; strategy?: string },
+    info: { releaseId: string; commit?: string; branch?: string; artifactSha256?: string; strategy?: string; releaseNotes?: string },
     signal?: AbortSignal,
   ): Promise<void> {
     const pointerPath = `${resolveControlRootPath(assertSafeRemotePath(remotePath))}/manifests/current.json`;
@@ -464,6 +468,7 @@ export class RemoteDeployService {
       branch: info.branch,
       artifactSha256: info.artifactSha256,
       strategy: info.strategy,
+      releaseNotes: info.releaseNotes,
       deployedAt: new Date().toISOString(),
     };
     const partPath = `${pointerPath}.part`;
@@ -485,6 +490,7 @@ export class RemoteDeployService {
         commit: typeof parsed.commit === 'string' ? parsed.commit : undefined,
         branch: typeof parsed.branch === 'string' ? parsed.branch : undefined,
         deployedAt: typeof parsed.deployedAt === 'string' ? parsed.deployedAt : undefined,
+        releaseNotes: typeof parsed.releaseNotes === 'string' ? parsed.releaseNotes : undefined,
       };
     } catch {
       return undefined;
@@ -571,16 +577,18 @@ export class RemoteDeployService {
   throw new UserFacingError('rollback-failed', `远程回滚失败：${result.stderr || result.stdout}`);
 }
 
-  /** 回滚切换成功后，从该版本的 manifest 读回 commit/branch 并写入 current 指针；manifest 缺失则只写 releaseId。 */
+  /** 回滚切换成功后，从该版本的 manifest 读回 commit/branch/说明并写入 current 指针；manifest 缺失则只写 releaseId。 */
   private async writePointerFromManifest(connection: SshConnection, remotePath: string, targetReleaseId: string, signal?: AbortSignal): Promise<void> {
     const controlRootPath = resolveControlRootPath(assertSafeRemotePath(remotePath));
     let commit: string | undefined;
     let branch: string | undefined;
+    let releaseNotes: string | undefined;
     try {
       const manifest = await connection.exec(`cat -- ${shellQuote(`${controlRootPath}/manifests/${targetReleaseId}.json`)}`, signal);
-      const parsed = JSON.parse(manifest.stdout) as { commit?: unknown; branch?: unknown };
+      const parsed = JSON.parse(manifest.stdout) as { commit?: unknown; branch?: unknown; releaseNotes?: unknown };
       if (typeof parsed.commit === 'string') commit = parsed.commit;
       if (typeof parsed.branch === 'string') branch = parsed.branch;
+      if (typeof parsed.releaseNotes === 'string') releaseNotes = parsed.releaseNotes;
     } catch {
       // manifest 缺失或损坏时不阻塞回滚，指针只记录 releaseId。
     }
@@ -588,6 +596,7 @@ export class RemoteDeployService {
       releaseId: targetReleaseId,
       commit,
       branch,
+      releaseNotes,
     }, signal);
   }
 }
@@ -619,6 +628,7 @@ async function writeStateManifest(connection: SshConnection, state: RemoteDeploy
     strategy: state.strategy,
     commit: state.commit,
     branch: state.branch,
+    releaseNotes: state.releaseNotes,
     targetPath: state.targetPath,
     packagePath: state.packagePath,
     checksumPath: state.checksumPath,
@@ -646,6 +656,7 @@ function manifestForPreparedState(state: RemoteDeploymentState): Record<string, 
     strategy: state.strategy,
     commit: state.commit,
     branch: state.branch,
+    releaseNotes: state.releaseNotes,
     targetPath: state.targetPath,
     packagePath: state.packagePath,
     checksumPath: state.checksumPath,
@@ -684,7 +695,7 @@ function parseReleasesOutput(stdout: string): RemoteReleasesResult {
   let mode: 'versioned' | 'inplace' | 'none' = 'none';
   let activeReleaseId: string | undefined;
   let current: RemoteCurrentDeployment | undefined;
-  const manifests = new Map<string, { commit?: string; branch?: string }>();
+  const manifests = new Map<string, { commit?: string; branch?: string; releaseNotes?: string }>();
   const releases: RemoteReleaseInfo[] = [];
   let section: 'none' | 'current' | 'manifest' = 'none';
   let manifestId = '';
@@ -720,10 +731,11 @@ function parseReleasesOutput(stdout: string): RemoteReleasesResult {
     }
     if (line.startsWith(markers.manifestEnd)) {
       try {
-        const parsed = JSON.parse(buffer) as { commit?: unknown; branch?: unknown };
+        const parsed = JSON.parse(buffer) as { commit?: unknown; branch?: unknown; releaseNotes?: unknown };
         manifests.set(manifestId, {
           commit: typeof parsed.commit === 'string' ? parsed.commit : undefined,
           branch: typeof parsed.branch === 'string' ? parsed.branch : undefined,
+          releaseNotes: typeof parsed.releaseNotes === 'string' ? parsed.releaseNotes : undefined,
         });
       } catch {
         // 单个 manifest 损坏不影响其它版本展示。
@@ -756,6 +768,7 @@ function parseReleasesOutput(stdout: string): RemoteReleasesResult {
         sha256: sha || undefined,
         commit: meta?.commit,
         branch: meta?.branch,
+        releaseNotes: meta?.releaseNotes,
       });
     }
   }
@@ -783,6 +796,7 @@ function tryParsePointer(content: string): RemoteCurrentDeployment | undefined {
       commit: typeof parsed.commit === 'string' ? parsed.commit : undefined,
       branch: typeof parsed.branch === 'string' ? parsed.branch : undefined,
       deployedAt: typeof parsed.deployedAt === 'string' ? parsed.deployedAt : undefined,
+      releaseNotes: typeof parsed.releaseNotes === 'string' ? parsed.releaseNotes : undefined,
     };
   } catch {
     return undefined;

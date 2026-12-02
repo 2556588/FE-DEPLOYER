@@ -7,9 +7,11 @@ import type {
   ServerAuthentication,
   StoredDeployConfig,
   GitSessionState,
+  DeploymentHistoryRecord,
   DeploymentResult,
   DeployPreview,
   RemoteCurrentDeployment,
+  RemoteReleasesResult,
 } from '../../shared/config-types';
 import type { DeployRequest, SaveConfigRequest } from '../../shared/ipc-types';
 import { parseDeployConfig } from '../../shared/config-schema';
@@ -127,6 +129,7 @@ export function registerIpcHandlers(dependencies: IpcDependencies): void {
         runtime: { config: stored, credentials },
         signal: controller.signal,
         trustUnknownHost: request.trustUnknownHost,
+        releaseNotes: request.releaseNotes,
         onProgress: (progress) => {
           for (const window of BrowserWindow.getAllWindows()) window.webContents.send('deploy:progress', progress);
         },
@@ -153,7 +156,7 @@ export function registerIpcHandlers(dependencies: IpcDependencies): void {
     return previewDeployment(dependencies, stored, resolvedCredentials, { trustUnknownHost });
   });
 
-  // 一键回滚数据源：列出远端保留的历史版本（只读）。
+  // 一键回滚数据源：列出远端保留的历史版本（只读），并用本地发布历史按 SHA 回填提交/说明。
   handle('deploy:remote-releases', sshTestArgsSchema, async (args) => {
     const config = args[0] as PublicDeployConfig;
     const credentials = args[1] as RuntimeCredentials | undefined;
@@ -162,11 +165,14 @@ export function registerIpcHandlers(dependencies: IpcDependencies): void {
     const resolvedStored = stored ?? await editableToStored(config, undefined, credentials, secretStorage, false);
     const resolvedCredentials = await resolveCredentials(resolvedStored, credentials, secretStorage);
     const connection = await dependencies.ssh.connect(resolvedStored.server, resolvedCredentials, { trustUnknownHost });
+    let snapshot;
     try {
-      return await new RemoteDeployService().listRemoteDeployments(connection, resolvedStored.server.remotePath);
+      snapshot = await new RemoteDeployService().listRemoteDeployments(connection, resolvedStored.server.remotePath);
     } finally {
       connection.close();
     }
+    const history = dependencies.history ? await dependencies.history.list().catch(() => []) : [];
+    return joinHistory(snapshot, history);
   });
 
   // 一键回滚：版本目录原子切换符号链接，或原地历史包叠加解压，并更新 current 指针。
@@ -288,6 +294,32 @@ async function resolveCredentials(config: StoredDeployConfig, runtime: RuntimeCr
   if (authentication.type === 'password' && authentication.encryptedPassword) return { password: await secretStorage.decrypt(authentication.encryptedPassword) };
   if (authentication.type === 'privateKey' && authentication.encryptedPrivateKey) return { privateKey: await secretStorage.decrypt(authentication.encryptedPrivateKey), passphrase: runtime?.passphrase };
   return runtime || {};
+}
+
+/**
+ * 用本地发布历史回填远端版本行的提交/说明信息：远端 manifest 优先（只回填缺失字段），
+ * 历史 join 键优先 artifact.sha256，其次 releaseId（inplace 包名剥离 fe-deployer 前缀和时间戳）。
+ */
+function joinHistory(snapshot: RemoteReleasesResult, history: DeploymentHistoryRecord[]): RemoteReleasesResult {
+  const bySha = new Map<string, DeploymentHistoryRecord>();
+  const byReleaseId = new Map<string, DeploymentHistoryRecord>();
+  for (const record of history) {
+    if (record.artifact?.sha256) bySha.set(record.artifact.sha256, record);
+    if (record.releaseId && !byReleaseId.has(record.releaseId)) byReleaseId.set(record.releaseId, record);
+  }
+  const releases = snapshot.releases.map((release) => {
+    const manifestId = release.kind === 'package'
+      ? release.releaseId.replace(/^fe-deployer-/u, '').replace(/-\d{13}$/u, '')
+      : release.releaseId;
+    const record = (release.sha256 ? bySha.get(release.sha256) : undefined) ?? byReleaseId.get(manifestId);
+    return {
+      ...release,
+      commit: release.commit ?? record?.commit,
+      branch: release.branch ?? record?.branch,
+      releaseNotes: release.releaseNotes ?? record?.releaseNotes,
+    };
+  });
+  return { ...snapshot, releases };
 }
 
 /**

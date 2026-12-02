@@ -27,6 +27,19 @@ function result(index: number): DeploymentResult {
 }
 
 describe('DeploymentHistoryService', () => {
+  it('keeps the user-authored release notes on the record', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'fe-deployer-history-notes-'));
+    try {
+      const service = new DeploymentHistoryService(path.join(root, 'history', 'deployments.json'));
+      const recorded = await service.record({ ...result(1), releaseNotes: '更新：1. 修复样式\n2. 新增导出' }, new Date('2026-01-01T00:00:00.000Z'));
+      expect(recorded.releaseNotes).toBe('更新：1. 修复样式\n2. 新增导出');
+      const records = await service.list();
+      expect(records[0]?.releaseNotes).toBe('更新：1. 修复样式\n2. 新增导出');
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
   it('redacts sensitive/local data and enforces the record limit', async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'fe-deployer-history-'));
     try {

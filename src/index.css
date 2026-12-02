@@ -1666,6 +1666,27 @@ textarea {
   font-size: 12px;
 }
 
+.rollback-release-body {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.rollback-notes {
+  white-space: pre-wrap;
+  word-break: break-all;
+  color: var(--gray-7);
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.rollback-notes.empty {
+  color: var(--gray-5);
+  font-size: 11px;
+}
+
 .rollback-release + .rollback-release {
   border-top: 1px solid var(--gray-2, #eee);
 }

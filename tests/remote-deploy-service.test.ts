@@ -596,14 +596,15 @@ describe('RemoteDeployService current deployment pointer', () => {
       (filePath, content) => { written = { path: filePath, content }; },
     );
 
-    await service.writeCurrentDeployment(connection, '/srv/app', { releaseId: 'rel-1', commit, branch: 'main', artifactSha256: 'sha', strategy: 'atomic' });
+    await service.writeCurrentDeployment(connection, '/srv/app', { releaseId: 'rel-1', commit, branch: 'main', artifactSha256: 'sha', strategy: 'atomic', releaseNotes: '更新：1. 修复样式' });
 
     expect(written?.path).toBe('/srv/.app.fe-deployer/manifests/current.json.part');
     expect(written?.content).toContain('"pointerVersion": 1');
     expect(written?.content).toContain('"commit"');
+    expect(written?.content).toContain('更新：1. 修复样式');
 
     const current = await service.readCurrentDeployment(connection, '/srv/app');
-    expect(current).toMatchObject({ releaseId: 'rel-1', commit, branch: 'main' });
+    expect(current).toMatchObject({ releaseId: 'rel-1', commit, branch: 'main', releaseNotes: '更新：1. 修复样式' });
   });
 
   it('returns undefined when the pointer is missing or contains invalid JSON', async () => {

@@ -63,6 +63,7 @@ function toHistoryRecord(result: DeploymentResult, recordedAt: Date, events: str
     releaseId: result.releaseId,
     status: result.status,
     message: result.message,
+    releaseNotes: result.releaseNotes,
     branch: result.branch,
     commit: result.commit,
     artifact: result.artifact
@@ -95,6 +96,7 @@ function redactRecord(record: DeploymentHistoryRecord): DeploymentHistoryRecord 
     releaseId: boundText(record.releaseId),
     status: record.status,
     message: boundText(redactText(record.message)),
+    releaseNotes: record.releaseNotes ? boundText(record.releaseNotes) : undefined,
     branch: record.branch ? boundText(redactText(record.branch)) : undefined,
     commit: record.commit ? boundText(redactText(record.commit)) : undefined,
     artifact: record.artifact ? {

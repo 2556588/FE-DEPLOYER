@@ -266,6 +266,8 @@ export interface DeploymentResult {
   releaseId: string;
   status: 'success' | 'failed' | 'rolledBack' | 'partialSuccess' | 'cancelled' | 'uncertain';
   message: string;
+  /** 用户在发布前手填的更新说明，随版本固化到远端 manifest 与本地历史。 */
+  releaseNotes?: string;
   artifact?: ArtifactInfo;
   branch?: string;
   commit?: string;
@@ -277,6 +279,8 @@ export interface DeploymentHistoryRecord {
   releaseId: string;
   status: DeploymentResult['status'];
   message: string;
+  /** 用户手填的更新说明。 */
+  releaseNotes?: string;
   branch?: string;
   commit?: string;
   artifact?: {
@@ -315,6 +319,7 @@ export interface RemoteCurrentDeployment {
   commit?: string;
   branch?: string;
   deployedAt?: string;
+  releaseNotes?: string;
 }
 
 /** 发布内容预览结果：当前线上版本 + 目标版本之间的提交列表。 */
@@ -338,6 +343,8 @@ export interface RemoteReleaseInfo {
   sha256?: string;
   commit?: string;
   branch?: string;
+  /** 用户手填的更新说明（远端 manifest 或本地历史回填）。 */
+  releaseNotes?: string;
 }
 
 /** 远端历史版本列表（一键回滚弹窗数据源）。 */

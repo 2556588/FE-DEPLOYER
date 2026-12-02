@@ -20,6 +20,8 @@ export interface DeployRequest {
   config: PublicDeployConfig;
   credentials?: RuntimeCredentials;
   trustUnknownHost?: boolean;
+  /** 用户手填的更新说明，随本次发布固化到远端 manifest 与本地历史。 */
+  releaseNotes?: string;
 }
 
 export interface FeDeployerApi {

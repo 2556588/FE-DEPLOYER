@@ -104,6 +104,7 @@ export function App(): JSX.Element {
   const [lastDeploy, setLastDeploy] = useState<LastDeployState | undefined>();
   const [previewDialog, setPreviewDialog] = useState<PreviewDialogState | undefined>();
   const [rollbackDialog, setRollbackDialog] = useState<RollbackDialogState | undefined>();
+  const [releaseNotes, setReleaseNotes] = useState('');
   const [confirmDialog, setConfirmDialog] = useState<ConfirmDialogState | undefined>();
   const [showPassword, setShowPassword] = useState(false);
   const [configMenuOpen, setConfigMenuOpen] = useState(false);
@@ -154,6 +155,8 @@ export function App(): JSX.Element {
     setInspection(emptyInspection);
     setLogs([]);
     setNotice(undefined);
+    // 发布说明按配置记忆在 localStorage，下次发布自动带出、可修改。
+    try { setReleaseNotes(localStorage.getItem(`fe-deployer.notes.${id}`) || ''); } catch { setReleaseNotes(''); }
     if (clearDirty) setIsDirty(false);
     if (loaded.project.directory) {
       void inspectProject(loaded.project.directory, (next) => {
@@ -533,7 +536,7 @@ export function App(): JSX.Element {
     setProgress(undefined);
     setNotice({ kind: 'info', text: '发布任务已开始。界面临时修改会用于本次任务，但不会自动写入配置文件。' });
     try {
-      const result = await window.feDeployer.deploy.start({ config, credentials, trustUnknownHost });
+      const result = await window.feDeployer.deploy.start({ config, credentials, trustUnknownHost, releaseNotes: releaseNotes.trim() || undefined });
       setLastDeploy({ ...result, configId: config.id });
       setNotice({
         kind: result.status === 'success' ? 'success' : result.status === 'cancelled' ? 'warning' : 'error',
@@ -836,6 +839,9 @@ export function App(): JSX.Element {
           <Toggle label="启用发布后健康检查" checked={config.deployment.healthCheck.enabled} onChange={(checked) => updateConfig((previous) => ({ ...previous, deployment: { ...previous.deployment, healthCheck: { ...previous.deployment.healthCheck, enabled: checked } } }))} />
           {config.deployment.healthCheck.enabled && <div className="two-columns"><Field label="检查 URL"><input value={config.deployment.healthCheck.url || ''} placeholder="https://example.com/health" onChange={(event) => updateConfig((previous) => ({ ...previous, deployment: { ...previous.deployment, healthCheck: { ...previous.deployment.healthCheck, url: event.target.value } } }))} /></Field><Field label="预期 HTTP 状态"><input type="number" value={config.deployment.healthCheck.expectedStatus} onChange={(event) => updateConfig((previous) => ({ ...previous, deployment: { ...previous.deployment, healthCheck: { ...previous.deployment.healthCheck, expectedStatus: Number(event.target.value) } } }))} /></Field></div>}
           <Toggle label="发布前需输入配置名称确认" hint="开启后每次点击发布都要完整输入配置名称才会执行；建议生产环境配置开启，防止误发。" checked={Boolean(config.deployment.requireDeployConfirm)} onChange={(checked) => updateConfig((previous) => ({ ...previous, deployment: { ...previous.deployment, requireDeployConfirm: checked || undefined } }))} />
+          <Field label="发布说明（可选）" hint="本次更新内容，例如：更新：1. xxx 2. xxx。会随版本固化，回滚列表里可看到每个版本当时填的说明；按配置自动记忆上次内容">
+            <textarea value={releaseNotes} rows={3} placeholder={'更新：1. 修复xx页面样式\n     2. 新增xx导出功能'} onChange={(event) => { const value = event.target.value; setReleaseNotes(value); try { localStorage.setItem(`fe-deployer.notes.${config.id}`, value); } catch { /* 忽略存储失败 */ } }} />
+          </Field>
           <div className="action-row"><button className="button secondary" disabled={busy || !isDirty} onClick={discardChanges}>放弃临时修改</button><button className={`button secondary${isDirty ? ' warning-pulse' : ''}`} disabled={busy} onClick={() => void saveConfig()}>保存配置</button></div>
           {isDirty && <div className="unsaved">● 当前有未保存的临时修改</div>}
         </section>
@@ -942,12 +948,17 @@ export function App(): JSX.Element {
             {rollbackDialog.result.mode === 'none' && <p className="modal-message">远端没有保留可回滚的内容（既没有版本目录，也没有历史包）。首次成功发布后这里会显示历史版本。</p>}
             {(rollbackDialog.result.mode === 'versioned' || rollbackDialog.result.mode === 'inplace') && rollbackDialog.result.releases.length > 0 && <div className="rollback-release-list">
               {rollbackDialog.result.releases.map((release) => <div className="rollback-release" key={release.releaseId}>
-                <div className="rollback-release-main">
-                  <span className="commit-hash">{release.releaseId.slice(0, 28)}</span>
-                  {release.active && <span className="rollback-badge">当前版本</span>}
-                  {release.commit && <span className="commit-meta">commit {release.commit.slice(0, 8)}</span>}
-                  {release.branch && <span className="commit-meta">{release.branch}</span>}
-                  {release.mtime && <span className="commit-meta">{new Date(release.mtime * 1000).toLocaleString()}</span>}
+                <div className="rollback-release-body">
+                  <div className="rollback-release-main">
+                    <span className="commit-hash">{displayReleaseId(release)}</span>
+                    {release.active && <span className="rollback-badge">当前版本</span>}
+                    {release.commit && <span className="commit-meta">commit {release.commit.slice(0, 8)}</span>}
+                    {release.branch && <span className="commit-meta">{release.branch}</span>}
+                    {release.mtime && <span className="commit-meta">{new Date(release.mtime * 1000).toLocaleString()}</span>}
+                  </div>
+                  {release.releaseNotes
+                    ? <div className="rollback-notes">{release.releaseNotes}</div>
+                    : <div className="rollback-notes empty">无发布说明（该版本发布时未填写或发布自旧版本程序）</div>}
                 </div>
                 <div className="rollback-release-actions">
                   {release.active
@@ -1080,8 +1091,15 @@ function ChecklistItem({ ok, text }: { ok: boolean; text: string }): JSX.Element
   return <div className={`check-item${ok ? ' is-ok' : ''}`}><span className={ok ? 'check ok' : 'check'} aria-hidden="true">{ok ? <Icon name="check" size={11} /> : <Icon name="alert" size={11} />}</span>{text}</div>;
 }
 
-function phaseLabel(phase: DeployProgress['phase']): string {
-  const labels: Partial<Record<DeployProgress['phase'], string>> = { validating: '参数校验', 'recording-state': '记录本地状态', fetching: '获取远端更新', 'switching-branch': '切换分支', 'backing-up-artifact': '暂存旧产物', installing: '安装依赖', building: '构建项目', packaging: '打包产物', 'restoring-local': '恢复本地', connecting: '连接 SSH', uploading: '上传产物', deploying: '切换远程目录', 'health-checking': '健康检查', 'rolling-back': '远程回滚', completed: '已完成', failed: '失败', cancelled: '已取消' };
+/** 回滚列表的版本显示名：原地包剥离 fe-deployer 前缀和时间戳，长 id 截短。 */
+function displayReleaseId(release: { releaseId: string; kind: 'release' | 'package' }): string {
+  const id = release.kind === 'package'
+    ? release.releaseId.replace(/^fe-deployer-/u, '').replace(/-\d{13}$/u, '')
+    : release.releaseId;
+  return id.length > 19 ? `${id.slice(0, 16)}…` : id;
+}
+
+function phaseLabel(phase: DeployProgress['phase']): string {  const labels: Partial<Record<DeployProgress['phase'], string>> = { validating: '参数校验', 'recording-state': '记录本地状态', fetching: '获取远端更新', 'switching-branch': '切换分支', 'backing-up-artifact': '暂存旧产物', installing: '安装依赖', building: '构建项目', packaging: '打包产物', 'restoring-local': '恢复本地', connecting: '连接 SSH', uploading: '上传产物', deploying: '切换远程目录', 'health-checking': '健康检查', 'rolling-back': '远程回滚', completed: '已完成', failed: '失败', cancelled: '已取消' };
   return labels[phase] || phase;
 }
 

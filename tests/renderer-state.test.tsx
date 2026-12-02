@@ -114,6 +114,7 @@ describe('App configuration state', () => {
     fireEvent.change(nameInput, { target: { value: 'one' } });
     fireEvent.click(within(dialog).getByRole('button', { name: '确认发布' }));
     await waitFor(() => expect(window.feDeployer.deploy.start).toHaveBeenCalledTimes(1));
+    expect(window.feDeployer.deploy.start).toHaveBeenCalledWith({ config: one, credentials: {}, trustUnknownHost: false, releaseNotes: undefined });
     expect(screen.queryByRole('dialog', { name: '确认发布' })).not.toBeInTheDocument();
   });
 
@@ -184,7 +185,7 @@ describe('App configuration state', () => {
       current: { releaseId: 'rel-new', commit: fromCommit, branch: 'main' },
       releases: [
         { releaseId: 'rel-new', kind: 'release', active: true, mtime: 1764648000, commit: fromCommit, branch: 'main' },
-        { releaseId: 'rel-old', kind: 'release', active: false, mtime: 1764561600, sha256: 'f'.repeat(64) },
+        { releaseId: 'rel-old', kind: 'release', active: false, mtime: 1764561600, sha256: 'f'.repeat(64), releaseNotes: '更新：1. 修复样式 2. 新增导出' },
       ],
     };
     const releasesMock = window.feDeployer.deploy.remoteReleases as unknown as { mockResolvedValueOnce: (value: unknown) => unknown };
@@ -210,6 +211,9 @@ describe('App configuration state', () => {
     expect(await within(dialog).findByText('rel-new')).toBeInTheDocument();
     expect(within(dialog).getByText('当前版本')).toBeInTheDocument();
     expect(within(dialog).getAllByRole('button', { name: '切换到此版本' })).toHaveLength(1);
+    // 有说明的版本显示说明，没有的显示占位
+    expect(within(dialog).getByText('更新：1. 修复样式 2. 新增导出')).toBeInTheDocument();
+    expect(within(dialog).getByText(/无发布说明/)).toBeInTheDocument();
 
     fireEvent.click(within(dialog).getByRole('button', { name: '切换到此版本' }));
     fireEvent.click(within(dialog).getByRole('button', { name: '确认回滚' }));
