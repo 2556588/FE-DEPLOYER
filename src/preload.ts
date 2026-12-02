@@ -30,6 +30,8 @@ const api: FeDeployerApi = {
     start: (request) => ipcRenderer.invoke('deploy:start', request),
     cancel: () => ipcRenderer.invoke('deploy:cancel'),
     preview: (config, credentials, trustUnknownHost) => ipcRenderer.invoke('deploy:preview', config, credentials, trustUnknownHost),
+    remoteReleases: (config, credentials, trustUnknownHost) => ipcRenderer.invoke('deploy:remote-releases', config, credentials, trustUnknownHost),
+    rollbackTo: (config, credentials, trustUnknownHost, releaseId) => ipcRenderer.invoke('deploy:remote-rollback', config, credentials, trustUnknownHost, releaseId),
     onProgress: (listener) => {
       const handler = (_event: Electron.IpcRendererEvent, progress: Parameters<typeof listener>[0]): void => listener(progress);
       ipcRenderer.on('deploy:progress', handler);

@@ -18,6 +18,7 @@ import type {
   ProjectType,
   PublicDeployConfig,
   RecoverySession,
+  RemoteReleasesResult,
   RuntimeCredentials,
 } from '../shared/config-types';
 import { BranchPicker } from './components/BranchPicker';
@@ -37,6 +38,13 @@ type PreviewDialogState = {
   target?: DeployPreview['target'];
   commits?: DeployPreview['commits'];
   dirty?: boolean;
+};
+type RollbackDialogState = {
+  loading: boolean;
+  rollingReleaseId?: string;
+  pendingReleaseId?: string;
+  error?: string;
+  result?: RemoteReleasesResult;
 };
 type ConfirmDialogState =
   | { mode: 'discard' }
@@ -95,6 +103,7 @@ export function App(): JSX.Element {
   const [apkQrDialog, setApkQrDialog] = useState<ApkQrDialogState | undefined>();
   const [lastDeploy, setLastDeploy] = useState<LastDeployState | undefined>();
   const [previewDialog, setPreviewDialog] = useState<PreviewDialogState | undefined>();
+  const [rollbackDialog, setRollbackDialog] = useState<RollbackDialogState | undefined>();
   const [confirmDialog, setConfirmDialog] = useState<ConfirmDialogState | undefined>();
   const [showPassword, setShowPassword] = useState(false);
   const [configMenuOpen, setConfigMenuOpen] = useState(false);
@@ -566,6 +575,37 @@ export function App(): JSX.Element {
     }
   };
 
+  /** 一键回滚弹窗：列出远端保留的历史版本。 */
+  const openRollbackDialog = async (): Promise<void> => {
+    if (!config || busy || deploying) return;
+    setRollbackDialog({ loading: true });
+    setBusy(true);
+    try {
+      const result = await window.feDeployer.deploy.remoteReleases(config, credentials, trustUnknownHost);
+      setRollbackDialog({ loading: false, result });
+    } catch (error) {
+      setRollbackDialog((previous) => previous ? { ...previous, loading: false, error: getErrorMessage(error) } : previous);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const confirmRollback = async (releaseId: string): Promise<void> => {
+    if (!config || busy || deploying) return;
+    setRollbackDialog((previous) => previous ? { ...previous, rollingReleaseId: releaseId } : previous);
+    setBusy(true);
+    try {
+      const outcome = await window.feDeployer.deploy.rollbackTo(config, credentials, trustUnknownHost, releaseId);
+      setNotice({ kind: 'success', text: outcome.message });
+      const result = await window.feDeployer.deploy.remoteReleases(config, credentials, trustUnknownHost);
+      setRollbackDialog({ loading: false, result });
+    } catch (error) {
+      setRollbackDialog((previous) => previous ? { ...previous, rollingReleaseId: undefined, error: getErrorMessage(error) } : previous);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const cancelDeploy = async (): Promise<void> => {
     if (!deploying) return;
     try {
@@ -588,6 +628,7 @@ export function App(): JSX.Element {
 
   if (!config) return <div className="loading"><span className="loading-spinner" aria-hidden="true" />正在读取发布配置…</div>;
   const inplaceDeployment = config.deployment.strategy === 'inplace';
+  const rollbackSupported = !inplaceDeployment && config.deployment.strategy !== 'merge' && config.deployment.keepReleases > 0;
   const configWarnings = summaries.find((item) => item.id === selectedId)?.warnings ?? [];
   const dependencyInstallNever = config.source.dependencyInstallPolicy === 'never';
   const suggestedType = inspection.suggestedType;
@@ -829,6 +870,7 @@ export function App(): JSX.Element {
         </div>
         <div className="execution-actions">
           {deploying && <button className="button danger" onClick={() => void cancelDeploy()}>取消任务</button>}
+          {rollbackSupported && <button className="button secondary" disabled={busy || deploying} title="把远端发布目录切换回保留的历史版本" onClick={() => void openRollbackDialog()}><Icon name="refresh" size={13} />回滚到历史版本</button>}
           <button className="button secondary" disabled={busy || deploying} title="查看当前线上版本到目标版本之间的提交列表" onClick={() => void openPreview()}><Icon name="git-branch" size={13} />预览发布内容</button>
           <button className="button primary" disabled={busy} onClick={() => startDeploy()}><Icon name="send" size={14} />{deploying ? '任务执行中…' : '开始构建并发布'}</button>
         </div>
@@ -883,6 +925,45 @@ export function App(): JSX.Element {
             {previewDialog.commits && previewDialog.commits.length === 0 && previewDialog.current?.commit && <p className="modal-message">目标版本与当前线上一致，没有新增提交。</p>}
             <div className="action-row modal-actions">
               <button type="button" className="button primary" onClick={() => setPreviewDialog(undefined)}>知道了</button>
+            </div>
+          </>}
+        </div>
+      </div>}
+
+      {rollbackDialog && config && <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget && !rollbackDialog.loading && !rollbackDialog.rollingReleaseId) setRollbackDialog(undefined); }} onKeyDown={(event) => { if (event.key === 'Escape' && !rollbackDialog.loading && !rollbackDialog.rollingReleaseId) setRollbackDialog(undefined); trapModalTab(event); }}>
+        <div className="modal-card modal-wide" role="dialog" aria-modal="true" aria-labelledby="rollback-dialog-title">
+          <div className="card-heading">
+            <div><span className="eyebrow">ROLLBACK</span><h2 id="rollback-dialog-title">回滚到历史版本</h2></div>
+          </div>
+          {rollbackDialog.loading && <div className="loading preview-loading"><span className="loading-spinner" aria-hidden="true" /><span>正在读取远端保留的历史版本…</span></div>}
+          {!rollbackDialog.loading && rollbackDialog.error && <p className="modal-message preview-error">{rollbackDialog.error}</p>}
+          {!rollbackDialog.loading && !rollbackDialog.error && rollbackDialog.result && <>
+            {rollbackDialog.result.versioned ? <p className="modal-message">远端保留的历史版本如下（按时间倒序）。切换会原子替换发布目录的符号链接，当前线上版本会继续保留，可再次回滚。</p> : <p className="modal-message">当前配置的远端部署方式不保留版本目录（replace/merge 且 keepReleases=0，或原地解压），无法一键回滚；请重新发布或手工处理。</p>}
+            {rollbackDialog.result.versioned && rollbackDialog.result.releases.length > 0 && <div className="rollback-release-list">
+              {rollbackDialog.result.releases.map((release) => <div className="rollback-release" key={release.releaseId}>
+                <div className="rollback-release-main">
+                  <span className="commit-hash">{release.releaseId.slice(0, 16)}</span>
+                  {release.active && <span className="rollback-badge">当前版本</span>}
+                  {release.commit && <span className="commit-meta">commit {release.commit.slice(0, 8)}</span>}
+                  {release.branch && <span className="commit-meta">{release.branch}</span>}
+                  {release.mtime && <span className="commit-meta">{new Date(release.mtime * 1000).toLocaleString()}</span>}
+                </div>
+                <div className="rollback-release-actions">
+                  {release.active
+                    ? null
+                    : rollbackDialog.pendingReleaseId === release.releaseId
+                      ? <>
+                        <button type="button" className="button danger" disabled={Boolean(rollbackDialog.rollingReleaseId)} onClick={() => void confirmRollback(release.releaseId)}>{rollbackDialog.rollingReleaseId === release.releaseId ? '回滚中…' : '确认回滚'}</button>
+                        <button type="button" className="button secondary" disabled={Boolean(rollbackDialog.rollingReleaseId)} onClick={() => setRollbackDialog((previous) => previous ? { ...previous, pendingReleaseId: undefined } : previous)}>取消</button>
+                      </>
+                      : <button type="button" className="button secondary" disabled={Boolean(rollbackDialog.rollingReleaseId)} onClick={() => setRollbackDialog((previous) => previous ? { ...previous, pendingReleaseId: release.releaseId } : previous)}>切换到此版本</button>}
+                </div>
+              </div>)}
+            </div>}
+            {rollbackDialog.result.versioned && rollbackDialog.result.releases.length === 0 && <p className="modal-message">远端还没有保留任何版本目录，发布成功后这里会显示历史版本。</p>}
+            <div className="action-row modal-actions">
+              <button type="button" className="button secondary" disabled={Boolean(rollbackDialog.rollingReleaseId)} onClick={() => void openRollbackDialog()}>刷新</button>
+              <button type="button" className="button primary" disabled={Boolean(rollbackDialog.rollingReleaseId)} onClick={() => setRollbackDialog(undefined)}>关闭</button>
             </div>
           </>}
         </div>

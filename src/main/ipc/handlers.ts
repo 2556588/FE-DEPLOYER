@@ -40,6 +40,7 @@ import {
   optionalDisplayNameArgsSchema,
   parseIpcArgs,
   remoteArgsSchema,
+  rollbackArgsSchema,
   saveArgsSchema,
   sshTestArgsSchema,
 } from './schemas';
@@ -150,6 +151,43 @@ export function registerIpcHandlers(dependencies: IpcDependencies): void {
     const stored = await editableToStored(config, existing, credentials, secretStorage, false);
     const resolvedCredentials = await resolveCredentials(stored, credentials, secretStorage);
     return previewDeployment(dependencies, stored, resolvedCredentials, { trustUnknownHost });
+  });
+
+  // 一键回滚数据源：列出远端保留的历史版本（只读）。
+  handle('deploy:remote-releases', sshTestArgsSchema, async (args) => {
+    const config = args[0] as PublicDeployConfig;
+    const credentials = args[1] as RuntimeCredentials | undefined;
+    const trustUnknownHost = args[2] as boolean | undefined;
+    const stored = await loadExisting(dependencies.registry, config.id);
+    const resolvedStored = stored ?? await editableToStored(config, undefined, credentials, secretStorage, false);
+    const resolvedCredentials = await resolveCredentials(resolvedStored, credentials, secretStorage);
+    const connection = await dependencies.ssh.connect(resolvedStored.server, resolvedCredentials, { trustUnknownHost });
+    try {
+      return await new RemoteDeployService().listRemoteDeployments(connection, resolvedStored.server.remotePath);
+    } finally {
+      connection.close();
+    }
+  });
+
+  // 一键回滚：切换 target 符号链接到指定历史版本并更新 current 指针。
+  handle('deploy:remote-rollback', rollbackArgsSchema, async (args) => {
+    const config = args[0] as PublicDeployConfig;
+    const credentials = args[1] as RuntimeCredentials | undefined;
+    const trustUnknownHost = args[2] as boolean | undefined;
+    const releaseId = args[3] as string;
+    const stored = await loadExisting(dependencies.registry, config.id);
+    const resolvedStored = stored ?? await editableToStored(config, undefined, credentials, secretStorage, false);
+    const resolvedCredentials = await resolveCredentials(resolvedStored, credentials, secretStorage);
+    const connection = await dependencies.ssh.connect(resolvedStored.server, resolvedCredentials, { trustUnknownHost });
+    try {
+      await new RemoteDeployService().rollbackToRelease(connection, resolvedStored.server.remotePath, releaseId, {
+        requiredFile: resolvedStored.project.requiredFiles[0],
+        requiredFiles: resolvedStored.project.requiredFiles,
+      });
+    } finally {
+      connection.close();
+    }
+    return { ok: true, message: `已切换到历史版本 ${releaseId}` };
   });
 
   handle('recovery:list', noArgsSchema, () => dependencies.recovery.listActive());

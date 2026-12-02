@@ -324,3 +324,25 @@ export interface DeployPreview {
   commits: DeployCommit[];
   dirty: boolean;
 }
+
+/** 远端保留的一个历史版本目录（releases/<releaseId>）。 */
+export interface RemoteReleaseInfo {
+  releaseId: string;
+  /** 是否为当前激活版本（target 符号链接指向的版本）。 */
+  active: boolean;
+  /** 版本目录修改时间（epoch 秒），用于排序与展示。 */
+  mtime?: number;
+  /** 发布包 SHA-256（来自版本目录内的 marker 文件）。 */
+  sha256?: string;
+  commit?: string;
+  branch?: string;
+}
+
+/** 远端历史版本列表（一键回滚弹窗数据源）。 */
+export interface RemoteReleasesResult {
+  /** 是否为版本化部署（远端存在 releases 目录 + 符号链接）；false 时无法一键回滚。 */
+  versioned: boolean;
+  activeReleaseId?: string;
+  current?: RemoteCurrentDeployment;
+  releases: RemoteReleaseInfo[];
+}

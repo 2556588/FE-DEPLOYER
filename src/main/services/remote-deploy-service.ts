@@ -1,6 +1,6 @@
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import type { ArtifactInfo, DeploymentConfig, HealthCheckConfig, RemoteCurrentDeployment, ServerConfig } from '../../shared/config-types';
+import type { ArtifactInfo, DeploymentConfig, HealthCheckConfig, RemoteCurrentDeployment, RemoteReleaseInfo, RemoteReleasesResult, ServerConfig } from '../../shared/config-types';
 import { UserFacingError } from '../../shared/errors';
 import { assertSafeRelativePath, assertSafeRemotePath } from '../../shared/path-utils';
 import type { SshConnection } from './ssh-service';
@@ -10,15 +10,18 @@ import {
   buildFinalizeScript,
   buildInplaceExtractScript,
   buildInplaceRetentionScript,
+  buildListReleasesScript,
   buildMergeActivateScript,
   buildMergePrepareScript,
   buildPreflightScript,
   buildPrepareScript,
   buildRetentionScript,
   buildRollbackScript,
+  buildRollbackToReleaseScript,
   buildVersionedActivateScript,
   buildVersionedDeployScript,
   buildVersionedPrepareScript,
+  RELEASE_LIST_MARKERS,
   shellQuote,
 } from './remote-deploy-scripts';
 
@@ -486,6 +489,82 @@ export class RemoteDeployService {
       return undefined;
     }
   }
+
+  /**
+   * 列出远端保留的历史版本（一键回滚数据源）。非版本化部署（无 releases 目录/符号链接）
+   * 返回 versioned=false 的空结果；连接或权限异常则抛出由调用方展示。
+   */
+  async listRemoteDeployments(connection: SshConnection, remotePath: string, signal?: AbortSignal): Promise<RemoteReleasesResult> {
+    const targetPath = assertSafeRemotePath(remotePath);
+    const controlRootPath = resolveControlRootPath(targetPath);
+    const result = await connection.exec(buildListReleasesScript({ targetPath, controlRootPath }), signal);
+    if (result.code !== 0) {
+      throw new UserFacingError('remote-releases-failed', `读取远端历史版本失败：${result.stderr || result.stdout}`);
+    }
+    return parseReleasesOutput(result.stdout);
+  }
+
+  /**
+   * 一键回滚到指定历史版本：持锁原子切换 target 符号链接，并把该版本的 commit/branch
+   * 写回 current 指针（供预览等功能继续使用）。仅支持版本化部署。
+   */
+  async rollbackToRelease(
+    connection: SshConnection,
+    remotePath: string,
+    targetReleaseId: string,
+    options: { requiredFile?: string; requiredFiles?: string[]; signal?: AbortSignal },
+  ): Promise<void> {
+    if (!/^[a-zA-Z0-9._-]{1,200}$/u.test(targetReleaseId)) {
+      throw new UserFacingError('rollback-invalid', '目标版本标识无效，已拒绝回滚');
+    }
+    const targetPath = assertSafeRemotePath(remotePath);
+    const controlRootPath = resolveControlRootPath(targetPath);
+    const releasePath = `${controlRootPath}/releases/${targetReleaseId}`;
+    const lockOwner = `rollback-${Date.now()}-${randomUUID().slice(0, 8)}`;
+    const result = await connection.exec(buildRollbackToReleaseScript({
+      targetPath,
+      releasePath,
+      lockPath: `${controlRootPath}/lock`,
+      lockOwner,
+      requiredFile: options.requiredFile || 'index.html',
+      requiredFiles: options.requiredFiles,
+    }), options.signal);
+    if (result.code === 0) {
+      await this.writePointerFromManifest(connection, remotePath, targetReleaseId, options.signal);
+      return;
+    }
+    const output = `${result.stdout}\n${result.stderr}`;
+    if (output.includes('REMOTE_LOCK_HELD')) {
+      throw new UserFacingError('remote-lock-held', '远端发布锁被占用，可能有另一个发布任务正在进行，请稍后再试回滚');
+    }
+    if (output.includes('REMOTE_TARGET_NOT_SYMLINK')) {
+      throw new UserFacingError('rollback-not-versioned', '远程发布目录不是版本化符号链接，无法一键回滚');
+    }
+    if (output.includes('REMOTE_ALREADY_ACTIVE')) {
+      throw new UserFacingError('rollback-already-active', '该版本已经是当前线上版本，无需回滚');
+    }
+    throw new UserFacingError('rollback-failed', `远程回滚失败：${result.stderr || result.stdout}`);
+  }
+
+  /** 回滚切换成功后，从该版本的 manifest 读回 commit/branch 并写入 current 指针；manifest 缺失则只写 releaseId。 */
+  private async writePointerFromManifest(connection: SshConnection, remotePath: string, targetReleaseId: string, signal?: AbortSignal): Promise<void> {
+    const controlRootPath = resolveControlRootPath(assertSafeRemotePath(remotePath));
+    let commit: string | undefined;
+    let branch: string | undefined;
+    try {
+      const manifest = await connection.exec(`cat -- ${shellQuote(`${controlRootPath}/manifests/${targetReleaseId}.json`)}`, signal);
+      const parsed = JSON.parse(manifest.stdout) as { commit?: unknown; branch?: unknown };
+      if (typeof parsed.commit === 'string') commit = parsed.commit;
+      if (typeof parsed.branch === 'string') branch = parsed.branch;
+    } catch {
+      // manifest 缺失或损坏时不阻塞回滚，指针只记录 releaseId。
+    }
+    await this.writeCurrentDeployment(connection, remotePath, {
+      releaseId: targetReleaseId,
+      commit,
+      branch,
+    }, signal);
+  }
 }
 
 async function cleanupIncoming(connection: SshConnection, paths: string[], lockPath?: string, lockOwner?: string): Promise<void> {
@@ -572,6 +651,104 @@ printf 'FE_DEPLOYER_LOCK_RELEASED\\n'`);
 
 function throwIfCancelled(signal: AbortSignal | undefined): void {
   if (signal?.aborted) throw new UserFacingError('cancelled', '操作已取消');
+}
+
+/** 解析 listReleases 脚本输出：激活版本、current 指针、各版本 manifest、releases 行。 */
+function parseReleasesOutput(stdout: string): RemoteReleasesResult {
+  const markers = RELEASE_LIST_MARKERS;
+  let activeReleaseId: string | undefined;
+  let current: RemoteCurrentDeployment | undefined;
+  const manifests = new Map<string, { commit?: string; branch?: string }>();
+  const releases: RemoteReleaseInfo[] = [];
+  let section: 'none' | 'current' | 'manifest' = 'none';
+  let manifestId = '';
+  let buffer = '';
+  let inRows = false;
+  for (const line of stdout.split('\n')) {
+    if (line.startsWith(`${markers.active} `)) {
+      activeReleaseId = line.slice(markers.active.length + 1).trim() || undefined;
+      continue;
+    }
+    if (line.startsWith(markers.currentBegin)) {
+      section = 'current';
+      buffer = '';
+      continue;
+    }
+    if (line.startsWith(markers.manifestBegin)) {
+      manifestId = line.slice(markers.manifestBegin.length + 1).trim();
+      section = 'manifest';
+      buffer = '';
+      continue;
+    }
+    if (line.startsWith(markers.currentEnd)) {
+      const parsed = tryParsePointer(buffer);
+      if (parsed) current = parsed;
+      section = 'none';
+      buffer = '';
+      continue;
+    }
+    if (line.startsWith(markers.manifestEnd)) {
+      try {
+        const parsed = JSON.parse(buffer) as { commit?: unknown; branch?: unknown };
+        manifests.set(manifestId, {
+          commit: typeof parsed.commit === 'string' ? parsed.commit : undefined,
+          branch: typeof parsed.branch === 'string' ? parsed.branch : undefined,
+        });
+      } catch {
+        // 单个 manifest 损坏不影响其它版本展示。
+      }
+      section = 'none';
+      buffer = '';
+      continue;
+    }
+    if (line.startsWith(markers.rowsBegin)) {
+      inRows = true;
+      continue;
+    }
+    if (line.startsWith(markers.rowsEnd)) {
+      inRows = false;
+      continue;
+    }
+    if (section === 'current' || section === 'manifest') {
+      buffer += `${line}\n`;
+      continue;
+    }
+    if (inRows) {
+      const [name, mtime, sha] = line.split('\t');
+      if (!name) continue;
+      const meta = manifests.get(name);
+      releases.push({
+        releaseId: name,
+        active: activeReleaseId === name,
+        mtime: Number(mtime) > 0 ? Number(mtime) : undefined,
+        sha256: sha || undefined,
+        commit: meta?.commit,
+        branch: meta?.branch,
+      });
+    }
+  }
+  releases.sort((a, b) => (b.mtime ?? 0) - (a.mtime ?? 0));
+  return {
+    versioned: Boolean(activeReleaseId) || releases.length > 0,
+    activeReleaseId,
+    current,
+    releases,
+  };
+}
+
+function tryParsePointer(content: string): RemoteCurrentDeployment | undefined {
+  try {
+    const parsed = JSON.parse(content) as Partial<CurrentDeploymentPointer>;
+    if (typeof parsed.releaseId !== 'string' || !parsed.releaseId) return undefined;
+    return {
+      releaseId: parsed.releaseId,
+      commit: typeof parsed.commit === 'string' ? parsed.commit : undefined,
+      branch: typeof parsed.branch === 'string' ? parsed.branch : undefined,
+      deployedAt: typeof parsed.deployedAt === 'string' ? parsed.deployedAt : undefined,
+    };
+  } catch {
+    return undefined;
+  }
 }
 
 /**

@@ -39,7 +39,7 @@ function installApi(
     project: { inspect: vi.fn(async (directory) => ({ exists: true, isDirectory: true, packageJsonExists: true, isGitRepository: false, availableBuildScripts: [], detectedArtifactDirectories: [], dirty: false, warnings: [], currentBranch: undefined, currentCommit: undefined, ...{ directory } })) },
     git: { status: vi.fn(async () => ({ currentCommit: '', detached: false, dirty: false, modifiedFiles: [], untrackedFiles: [], stagedFiles: [] })), refs: vi.fn(async () => []) },
     ssh: { test: vi.fn(async () => ({ ok: false, message: 'not used', capabilities: [] })) },
-    deploy: { start: vi.fn(), cancel: vi.fn(async () => undefined), onProgress: vi.fn(() => () => undefined), preview: vi.fn(async () => ({ target: { name: 'main', commit: 'a'.repeat(40) }, commits: [], dirty: false })) },
+    deploy: { start: vi.fn(), cancel: vi.fn(async () => undefined), onProgress: vi.fn(() => () => undefined), preview: vi.fn(async () => ({ target: { name: 'main', commit: 'a'.repeat(40) }, commits: [], dirty: false })), remoteReleases: vi.fn(async () => ({ versioned: true, releases: [] })), rollbackTo: vi.fn(async () => ({ ok: true, message: 'ok' })) },
     recovery: { list: vi.fn(async () => []), restore: vi.fn(async () => ({ ok: true, message: 'ok' })) },
     history: { list: vi.fn(async () => []) },
   };
@@ -167,5 +167,54 @@ describe('App configuration state', () => {
     fireEvent.click(screen.getByRole('button', { name: /预览发布内容/u }));
     const fallbackDialog = await screen.findByRole('dialog', { name: '预览发布内容' });
     expect(await within(fallbackDialog).findByText(/无法获取当前线上版本/u)).toBeInTheDocument();
+  });
+
+  it('lists remote releases and rolls back after inline confirmation', async () => {
+    const base = publicConfig('one', 'C:/one');
+    const one = {
+      ...base,
+      deployment: { ...base.deployment, strategy: 'atomic' as const, keepReleases: 5 },
+    };
+    installApi([one], async () => one);
+    const fromCommit = 'b'.repeat(40);
+    const releases = {
+      versioned: true,
+      activeReleaseId: 'rel-new',
+      current: { releaseId: 'rel-new', commit: fromCommit, branch: 'main' },
+      releases: [
+        { releaseId: 'rel-new', active: true, mtime: 1764648000, commit: fromCommit, branch: 'main' },
+        { releaseId: 'rel-old', active: false, mtime: 1764561600, sha256: 'f'.repeat(64) },
+      ],
+    };
+    const releasesMock = window.feDeployer.deploy.remoteReleases as unknown as { mockResolvedValueOnce: (value: unknown) => unknown };
+    releasesMock.mockResolvedValueOnce(releases);
+    releasesMock.mockResolvedValueOnce({
+      versioned: true,
+      activeReleaseId: 'rel-old',
+      current: { releaseId: 'rel-old' },
+      releases: [
+        { releaseId: 'rel-old', active: true, mtime: 1764561600, sha256: 'f'.repeat(64) },
+        { releaseId: 'rel-new', active: false, mtime: 1764648000, commit: fromCommit, branch: 'main' },
+      ],
+    });
+    const rollbackMock = window.feDeployer.deploy.rollbackTo as unknown as { mockResolvedValue: (value: unknown) => unknown };
+    rollbackMock.mockResolvedValue({ ok: true, message: '已切换到历史版本 rel-old' });
+
+    render(<App />);
+    await screen.findByDisplayValue('C:/one');
+    fireEvent.click(screen.getByRole('button', { name: /回滚到历史版本/u }));
+
+    const dialog = await screen.findByRole('dialog', { name: '回滚到历史版本' });
+    expect(await within(dialog).findByText('rel-new')).toBeInTheDocument();
+    expect(within(dialog).getByText('当前版本')).toBeInTheDocument();
+    expect(within(dialog).getAllByRole('button', { name: '切换到此版本' })).toHaveLength(1);
+
+    fireEvent.click(within(dialog).getByRole('button', { name: '切换到此版本' }));
+    fireEvent.click(within(dialog).getByRole('button', { name: '确认回滚' }));
+    await waitFor(() => expect(window.feDeployer.deploy.rollbackTo).toHaveBeenCalledWith(one, {}, false, 'rel-old'));
+    // 回滚成功：出现结果提示；刷新后的列表中 rel-old 成为当前版本（badge），rel-new 重新可切换。
+    await waitFor(() => expect(screen.getByText('已切换到历史版本 rel-old')).toBeInTheDocument());
+    await waitFor(() => expect(within(dialog).getAllByText('当前版本')).toHaveLength(1));
+    await waitFor(() => expect(within(dialog).getAllByRole('button', { name: '切换到此版本' })).toHaveLength(1));
   });
 });

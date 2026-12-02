@@ -622,3 +622,77 @@ describe('RemoteDeployService current deployment pointer', () => {
     await expect(service.readCurrentDeployment(noReleaseId, '/srv/app')).resolves.toBeUndefined();
   });
 });
+
+describe('RemoteDeployService remote releases & one-click rollback', () => {
+  const commit = 'a'.repeat(40);
+  const listOutput = [
+    'FE_DEPLOYER_ACTIVE rel-new',
+    'FE_DEPLOYER_CURRENT_BEGIN',
+    JSON.stringify({ pointerVersion: 1, releaseId: 'rel-new', commit, branch: 'main', deployedAt: '2026-12-02T02:00:00.000Z' }),
+    'FE_DEPLOYER_CURRENT_END',
+    'FE_DEPLOYER_MANIFEST_BEGIN rel-old',
+    JSON.stringify({ manifestVersion: 1, releaseId: 'rel-old', commit: 'c'.repeat(40), branch: 'release' }),
+    'FE_DEPLOYER_MANIFEST_END',
+    'FE_DEPLOYER_RELEASES_BEGIN',
+    `rel-new\t1764648000\t${'b'.repeat(64)}`,
+    'rel-old\t1764561600\t',
+    'FE_DEPLOYER_RELEASES_END',
+    '',
+  ].join('\n');
+
+  const fakeConnection = (respond: (command: string) => { code: number; stdout: string; stderr: string }): SshConnection => ({
+    fingerprint: 'SHA256:test',
+    exec: async (command) => respond(command),
+    upload: async () => undefined,
+    writeFile: async () => undefined,
+    close: () => undefined,
+  });
+
+  it('parses the combined releases output including manifests and current pointer', async () => {
+    const service = new RemoteDeployService();
+    const connection = fakeConnection(() => ({ code: 0, stdout: listOutput, stderr: '' }));
+    const snapshot = await service.listRemoteDeployments(connection, '/srv/app');
+    expect(snapshot.versioned).toBe(true);
+    expect(snapshot.activeReleaseId).toBe('rel-new');
+    expect(snapshot.current).toMatchObject({ releaseId: 'rel-new', commit, branch: 'main' });
+    expect(snapshot.releases).toHaveLength(2);
+    expect(snapshot.releases[0]).toMatchObject({ releaseId: 'rel-new', active: true, mtime: 1764648000, sha256: 'b'.repeat(64) });
+    expect(snapshot.releases[1]).toMatchObject({ releaseId: 'rel-old', active: false, commit: 'c'.repeat(40), branch: 'release' });
+  });
+
+  it('reports a non-versioned target when the control directory is absent', async () => {
+    const service = new RemoteDeployService();
+    const connection = fakeConnection(() => ({ code: 0, stdout: 'FE_DEPLOYER_NO_CONTROL\n', stderr: '' }));
+    const snapshot = await service.listRemoteDeployments(connection, '/srv/app');
+    expect(snapshot).toEqual({ versioned: false, releases: [] });
+  });
+
+  it('classifies rollback failures and writes the pointer back on success', async () => {
+    const service = new RemoteDeployService();
+    const manifest = JSON.stringify({ manifestVersion: 1, releaseId: 'rel-old', commit: 'c'.repeat(40), branch: 'release' });
+    const writes: string[] = [];
+    let response = { code: 0, stdout: 'FE_DEPLOYER_ROLLBACK_SWITCHED\n', stderr: '' };
+    const connection = fakeConnection((command) => {
+      if (command.includes('manifests/rel-old.json')) return { code: 0, stdout: manifest, stderr: '' };
+      if (command.startsWith('mv -f --')) return { code: 0, stdout: '', stderr: '' };
+      return response;
+    });
+    const writeSpy = connection.writeFile as unknown as (path: string, content: string) => Promise<void>;
+    void writeSpy;
+    connection.writeFile = async (path, content) => { writes.push(path); void content; };
+
+    await service.rollbackToRelease(connection, '/srv/app', 'rel-old', { requiredFiles: ['index.html'] });
+    expect(writes.some((path) => path.endsWith('manifests/current.json.part'))).toBe(true);
+
+    response = { code: 75, stdout: '', stderr: 'REMOTE_LOCK_HELD\n' };
+    await expect(service.rollbackToRelease(connection, '/srv/app', 'rel-old', {})).rejects.toMatchObject({ code: 'remote-lock-held' });
+
+    response = { code: 76, stdout: '', stderr: 'REMOTE_TARGET_NOT_SYMLINK\n' };
+    await expect(service.rollbackToRelease(connection, '/srv/app', 'rel-old', {})).rejects.toMatchObject({ code: 'rollback-not-versioned' });
+
+    response = { code: 77, stdout: '', stderr: 'REMOTE_ALREADY_ACTIVE\n' };
+    await expect(service.rollbackToRelease(connection, '/srv/app', 'rel-old', {})).rejects.toMatchObject({ code: 'rollback-already-active' });
+
+    await expect(service.rollbackToRelease(connection, '/srv/app', '../escape', {})).rejects.toMatchObject({ code: 'rollback-invalid' });
+  });
+});

@@ -102,6 +102,13 @@ export const sshTestArgsSchema = z.tuple([
   runtimeCredentialsSchema.optional(),
   z.boolean().optional(),
 ]);
+/** 一键回滚：config/凭据/信任指纹 + 目标版本 ID（与远端 releases 目录同名约定）。 */
+export const rollbackArgsSchema = z.tuple([
+  publicDeployConfigSchema,
+  runtimeCredentialsSchema.optional(),
+  z.boolean().optional(),
+  z.string().regex(/^[a-zA-Z0-9._-]{1,200}$/u),
+]);
 export const deployStartArgsSchema = z.tuple([
   z.object({
     config: publicDeployConfigSchema,

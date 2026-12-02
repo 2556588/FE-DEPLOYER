@@ -4,6 +4,18 @@ import { assertSafeRelativePath } from '../../shared/path-utils';
 
 const RELEASE_MARKER = '.fe-deployer-release-sha256';
 
+/** listReleases 脚本的输出标记；remote-deploy-service 的解析器必须与这里保持一致。 */
+export const RELEASE_LIST_MARKERS = {
+  active: 'FE_DEPLOYER_ACTIVE',
+  currentBegin: 'FE_DEPLOYER_CURRENT_BEGIN',
+  currentEnd: 'FE_DEPLOYER_CURRENT_END',
+  manifestBegin: 'FE_DEPLOYER_MANIFEST_BEGIN',
+  manifestEnd: 'FE_DEPLOYER_MANIFEST_END',
+  rowsBegin: 'FE_DEPLOYER_RELEASES_BEGIN',
+  rowsEnd: 'FE_DEPLOYER_RELEASES_END',
+  noControl: 'FE_DEPLOYER_NO_CONTROL',
+} as const;
+
 export function buildPreflightScript(options: {
   targetPath: string;
   controlRootPath: string;
@@ -497,4 +509,98 @@ fi`;
 
 export function shellQuote(value: string): string {
   return `'${value.replaceAll("'", "'\\''")}'`;
+}
+
+const RELEASES_ACTIVE_MARKER = RELEASE_LIST_MARKERS.active;
+const RELEASES_CURRENT_BEGIN = RELEASE_LIST_MARKERS.currentBegin;
+const RELEASES_CURRENT_END = RELEASE_LIST_MARKERS.currentEnd;
+const RELEASES_MANIFEST_BEGIN = RELEASE_LIST_MARKERS.manifestBegin;
+const RELEASES_MANIFEST_END = RELEASE_LIST_MARKERS.manifestEnd;
+const RELEASES_ROWS_BEGIN = RELEASE_LIST_MARKERS.rowsBegin;
+const RELEASES_ROWS_END = RELEASE_LIST_MARKERS.rowsEnd;
+const RELEASES_NO_CONTROL = RELEASE_LIST_MARKERS.noControl;
+
+/** 一次性输出历史版本信息：激活版本、current 指针、各版本 manifest、releases 目录清单。 */
+export function buildListReleasesScript(options: {
+  targetPath: string;
+  controlRootPath: string;
+}): string {
+  const target = shellQuote(options.targetPath);
+  const manifests = shellQuote(`${options.controlRootPath}/manifests`);
+  const releaseRoot = shellQuote(`${options.controlRootPath}/releases`);
+  const current = shellQuote(`${options.controlRootPath}/manifests/current.json`);
+  return `set -eu
+target=${target}
+manifests=${manifests}
+release_root=${releaseRoot}
+current=${current}
+if [ ! -d "$manifests" ] || [ ! -d "$release_root" ]; then
+  printf '%s\\n' '${RELEASES_NO_CONTROL}'
+  exit 0
+fi
+if [ -L "$target" ]; then
+  printf '%s %s\\n' '${RELEASES_ACTIVE_MARKER}' "$(basename "$(readlink "$target")")"
+fi
+printf '%s\\n' '${RELEASES_CURRENT_BEGIN}'
+if [ -f "$current" ]; then cat -- "$current"; fi
+printf '\\n%s\\n' '${RELEASES_CURRENT_END}'
+for manifest in "$manifests"/*.json; do
+  [ -f "$manifest" ] || continue
+  name=$(basename "$manifest" .json)
+  [ "$name" = 'current' ] && continue
+  printf '%s %s\\n' '${RELEASES_MANIFEST_BEGIN}' "$name"
+  cat -- "$manifest"
+  printf '\\n%s\\n' '${RELEASES_MANIFEST_END}'
+done
+printf '%s\\n' '${RELEASES_ROWS_BEGIN}'
+for release in $(find "$release_root" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort); do
+  name=$(basename "$release")
+  mtime=$(stat -c %Y "$release" 2>/dev/null || date -r "$release" +%s 2>/dev/null || printf '0')
+  sha=''
+  if [ -f "$release/${RELEASE_MARKER}" ]; then sha=$(cat "$release/${RELEASE_MARKER}"); fi
+  printf '%s\\t%s\\t%s\\n' "$name" "$mtime" "$sha"
+done
+printf '%s\\n' '${RELEASES_ROWS_END}'`;
+}
+
+/**
+ * 一键回滚切换脚本：持锁 → 校验目标版本目录与必需文件 → ln -s + mv 原子切换 target 符号链接。
+ * current 指针由主进程在切换成功后另行写入。
+ */
+export function buildRollbackToReleaseScript(options: {
+  targetPath: string;
+  releasePath: string;
+  lockPath: string;
+  lockOwner: string;
+  requiredFile: string;
+  requiredFiles?: string[];
+}): string {
+  if (!/^[a-zA-Z0-9._-]+$/u.test(options.lockOwner)) {
+    throw new Error('远程锁所有者只能包含字母、数字、点、下划线和短横线');
+  }
+  const target = shellQuote(options.targetPath);
+  const release = shellQuote(options.releasePath);
+  const lock = shellQuote(options.lockPath);
+  const owner = shellQuote(options.lockOwner);
+  const required = buildRequiredChecks(options.releasePath, options.requiredFile, options.requiredFiles);
+  return `set -eu
+target=${target}
+release=${release}
+lock=${lock}
+owner=${owner}
+link="$target.fe-deployer-link-rollback-$$"
+if ! mkdir -- "$lock" 2>/dev/null; then
+  printf '%s\\n' 'REMOTE_LOCK_HELD' >&2
+  exit 75
+fi
+cleanup() { rm -rf -- "$link"; rm -rf -- "$lock"; }
+trap cleanup 0 1 2 15
+printf '%s\\n' "$owner" > "$lock/owner"
+test -d "$release"
+if [ ! -L "$target" ]; then printf '%s\\n' 'REMOTE_TARGET_NOT_SYMLINK' >&2; exit 76; fi
+if [ "$(readlink "$target")" = "$release" ]; then printf '%s\\n' 'REMOTE_ALREADY_ACTIVE' >&2; exit 77; fi
+${required}
+ln -s "$release" "$link"
+mv -- "$link" "$target"
+printf 'FE_DEPLOYER_ROLLBACK_SWITCHED\\n'`;
 }
