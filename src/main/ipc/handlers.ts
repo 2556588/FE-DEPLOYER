@@ -284,7 +284,8 @@ async function previewDeployment(
     if (!ref) throw new UserFacingError('deploy-preview-invalid', '没有可用的目标版本：请填写目标分支/标签，或确认项目位于 Git 仓库中');
     const resolved = await dependencies.git.resolveRef(directory, ref, config.source.refType, remote);
     targetCommit = resolved.commit;
-    targetName = resolved.name;
+    // 展示层去掉 refs/remotes|heads|tags 前缀：refs/remotes/origin/xxx → origin/xxx，refs/tags/v1 → v1。
+    targetName = resolved.name.replace(/^refs\/(?:remotes|heads|tags)\//u, '');
   }
 
   // 远端指针里的 commit 必须是完整 40 位 hash 才参与对比；无效（旧指针/被篡改）时按“无法获取线上版本”降级。

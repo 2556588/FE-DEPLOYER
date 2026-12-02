@@ -15,8 +15,16 @@ describe('DeploymentOrchestrator', () => {
   it('enforces source option semantics before any deployment mutation', () => {
     expect(matchesAllowedRef('release/2026', 'release/*')).toBe(true);
     expect(matchesAllowedRef('feature/x', 'release/*')).toBe(false);
-    expect(nodeVersionMatchesRuntime('24.19', process.version)).toBe(true);
-    expect(nodeVersionMatchesRuntime('20.19.4', process.version)).toBe(false);
+    // Node 版本断言从当前运行时推导：完整版本、主版本、主次版本应匹配，相邻版本应拒绝。
+    // 不硬编码 24.19，避免测试只在特定 Node 版本的机器上通过。
+    const runtimeVersion = process.version.replace(/^v/iu, '');
+    const [runtimeMajor = 0, runtimeMinor = 0] = runtimeVersion.split('.').map(Number);
+    expect(nodeVersionMatchesRuntime(runtimeVersion, process.version)).toBe(true);
+    expect(nodeVersionMatchesRuntime(String(runtimeMajor), process.version)).toBe(true);
+    expect(nodeVersionMatchesRuntime(`${runtimeMajor}.${runtimeMinor}`, process.version)).toBe(true);
+    expect(nodeVersionMatchesRuntime(`${runtimeMajor + 1}`, process.version)).toBe(false);
+    expect(nodeVersionMatchesRuntime(`${runtimeMajor}.${runtimeMinor + 1}`, process.version)).toBe(false);
+    expect(nodeVersionMatchesRuntime('0.1', process.version)).toBe(false);
     const config = {
       ...structuredClone(DEFAULT_CONFIG),
       project: { ...structuredClone(DEFAULT_CONFIG.project), directory: 'C:/projects/demo' },
