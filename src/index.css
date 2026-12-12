@@ -896,7 +896,7 @@ textarea {
 
 .mode-note {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   gap: 7px;
   margin-top: 16px;
   padding: 10px 12px;
@@ -906,6 +906,18 @@ textarea {
   background: var(--info-bg);
   font-size: 12px;
   line-height: 1.55;
+}
+
+/* 点与文字垂直居中：圆点不再依赖固定的 margin-top 补偿，
+   行内混排按钮（inline-flex 撑高行盒）时也能保持对齐。 */
+.mode-note .dot {
+  margin-top: 0;
+}
+
+.mode-note-text {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
 }
 
 .dot {
@@ -1487,6 +1499,18 @@ textarea {
   display: flex;
   align-items: center;
   gap: 8px;
+}
+
+/* 发布环境选择器（单配置多环境）：复用全局 select 外观（含自定义箭头），
+   仅调整在执行栏里的布局：按内容自适应宽度，不参与 flex 拉伸。 */
+.env-deploy-select {
+  width: auto;
+  flex: 0 0 auto;
+  min-width: 108px;
+  max-width: 180px;
+  height: var(--control-h);
+  padding-top: 0;
+  padding-bottom: 0;
 }
 
 .skip-build-toggle {

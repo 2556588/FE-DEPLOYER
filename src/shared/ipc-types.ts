@@ -22,6 +22,8 @@ export interface DeployRequest {
   trustUnknownHost?: boolean;
   /** 用户手填的更新说明，随本次发布固化到远端 manifest 与本地历史。 */
   releaseNotes?: string;
+  /** 本次发布使用的环境 id（单配置多环境）；缺省或 'default' 表示默认环境。 */
+  environmentId?: string;
   /**
    * 一次性跳过构建：不切分支、不装依赖、不执行构建命令，
    * 直接校验并打包项目里现有的构建产物发布；仅在本次任务生效，不写入配置。
@@ -53,7 +55,7 @@ export interface FeDeployerApi {
     refs(directory: string, remote?: string): Promise<GitRef[]>;
   };
   ssh: {
-    test(config: PublicDeployConfig, credentials?: RuntimeCredentials, trustUnknownHost?: boolean): Promise<{
+    test(config: PublicDeployConfig, credentials?: RuntimeCredentials, trustUnknownHost?: boolean, environmentId?: string): Promise<{
       ok: boolean;
       fingerprint?: string;
       message: string;
@@ -65,11 +67,11 @@ export interface FeDeployerApi {
     cancel(): Promise<void>;
     onProgress(listener: (progress: import('./config-types').DeployProgress) => void): () => void;
     /** 发布内容预览：只读远端 current 指针并做本地 git log 对比。 */
-    preview(config: PublicDeployConfig, credentials?: RuntimeCredentials, trustUnknownHost?: boolean): Promise<DeployPreview>;
+    preview(config: PublicDeployConfig, credentials?: RuntimeCredentials, trustUnknownHost?: boolean, environmentId?: string): Promise<DeployPreview>;
     /** 列出远端保留的历史版本（一键回滚数据源，只读）。 */
-    remoteReleases(config: PublicDeployConfig, credentials?: RuntimeCredentials, trustUnknownHost?: boolean): Promise<RemoteReleasesResult>;
+    remoteReleases(config: PublicDeployConfig, credentials?: RuntimeCredentials, trustUnknownHost?: boolean, environmentId?: string): Promise<RemoteReleasesResult>;
     /** 一键回滚：版本目录原子切换（kind=release）或原地历史包叠加解压（kind=package）。 */
-    rollbackTo(config: PublicDeployConfig, credentials: RuntimeCredentials | undefined, trustUnknownHost: boolean | undefined, releaseId: string, kind: 'release' | 'package'): Promise<{ ok: boolean; message: string }>;
+    rollbackTo(config: PublicDeployConfig, credentials: RuntimeCredentials | undefined, trustUnknownHost: boolean | undefined, releaseId: string, kind: 'release' | 'package', environmentId?: string): Promise<{ ok: boolean; message: string }>;
   };
   recovery: {
     list(): Promise<RecoverySession[]>;

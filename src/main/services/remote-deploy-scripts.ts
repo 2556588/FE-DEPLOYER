@@ -119,17 +119,42 @@ export function buildRequiredChecks(root: string, requiredFile: string, required
   }).join(' && ');
 }
 
+/**
+ * 远端保留文件脚本片段：发布包排除了这些文件（如 settings.json 这类环境相关配置），
+ * 解压后从旧版本目录复制回来，避免 replace/atomic 整目录替换后丢失服务器上的配置。
+ * 旧文件缺失（首次发布）时输出 FE_DEPLOYER_PRESERVE_MISSING 提示并继续，不阻断发布。
+ */
+export function buildPreserveFilesScript(options: {
+  sourcePath: string;
+  destinationPath: string;
+  files: string[];
+}): string {
+  return options.files.map((file) => {
+    const safeFile = assertSafeRelativePath(file, '发布排除文件');
+    const sourceFile = shellQuote(`${options.sourcePath}/${safeFile}`);
+    const destinationFile = shellQuote(`${options.destinationPath}/${safeFile}`);
+    const directory = path.posix.dirname(safeFile);
+    const mkdirPart = directory !== '.' ? `mkdir -p -- ${shellQuote(`${options.destinationPath}/${directory}`)}\n` : '';
+    return `if [ -f ${sourceFile} ]; then\n${mkdirPart}cp -a -- ${sourceFile} ${destinationFile}\nelse\nprintf '%s\\n' ${shellQuote(`FE_DEPLOYER_PRESERVE_MISSING ${safeFile}`)}\nfi`;
+  }).join('\n');
+}
+
 export function buildPrepareScript(options: {
   packagePath: string;
   checksumPath: string;
   stagePath: string;
   requiredFile: string;
   requiredFiles?: string[];
+  /** replace 策略：准备阶段旧 target 还在，从它复制被排除的文件到新 stage。 */
+  preserve?: { sourcePath: string; files: string[] };
 }): string {
   const packagePath = shellQuote(options.packagePath);
   const checksum = shellQuote(options.checksumPath);
   const stage = shellQuote(options.stagePath);
   const required = buildRequiredChecks(options.stagePath, options.requiredFile, options.requiredFiles);
+  const preserve = options.preserve?.files.length && options.preserve.sourcePath
+    ? `\n${buildPreserveFilesScript({ sourcePath: options.preserve.sourcePath, destinationPath: options.stagePath, files: options.preserve.files })}`
+    : '';
   return `set -eu
 package=${packagePath}
 checksum=${checksum}
@@ -140,7 +165,7 @@ if command -v sha256sum >/dev/null 2>&1; then actual=$(sha256sum "$package" | cu
 expected=$(cut -d ' ' -f1 "$checksum")
 test "$actual" = "$expected"
 tar -xzf "$package" -C "$stage"
-${required}
+${required}${preserve}
 printf 'FE_DEPLOYER_PREPARED\\n'`;
 }
 
@@ -246,6 +271,8 @@ export function buildVersionedPrepareScript(options: {
   requiredFile: string;
   requiredFiles?: string[];
   releaseReused: boolean;
+  /** atomic 策略：准备阶段旧 target（符号链接指向旧版本）还在，从它复制被排除的文件到新 stage。 */
+  preserve?: { sourcePath: string; files: string[] };
 }): string {
   if (options.releaseReused) {
     const marker = shellQuote(`${options.releasePath}/${RELEASE_MARKER}`);
@@ -257,6 +284,9 @@ export function buildVersionedPrepareScript(options: {
   const release = shellQuote(options.releasePath);
   const marker = shellQuote(`${options.stagePath}/${RELEASE_MARKER}`);
   const required = buildRequiredChecks(options.stagePath, options.requiredFile, options.requiredFiles);
+  const preserve = options.preserve?.files.length && options.preserve.sourcePath
+    ? `\n${buildPreserveFilesScript({ sourcePath: options.preserve.sourcePath, destinationPath: options.stagePath, files: options.preserve.files })}`
+    : '';
   return `set -eu
 package=${packagePath}
 checksum=${checksum}
@@ -268,7 +298,7 @@ if command -v sha256sum >/dev/null 2>&1; then actual=$(sha256sum "$package" | cu
 expected=$(cut -d ' ' -f1 "$checksum")
 test "$actual" = "$expected"
   tar -xzf "$package" -C "$stage"
-${required}
+${required}${preserve}
   printf '%s\\n' ${shellQuote(options.artifactSha256 || options.releaseId)} > ${marker}
 if [ -e "$release" ] || [ -L "$release" ]; then rm -rf -- "$release"; fi
 mv -- "$stage" "$release"

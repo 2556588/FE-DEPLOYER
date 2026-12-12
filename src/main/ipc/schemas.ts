@@ -37,6 +37,7 @@ const projectSchema = z.object({
   build: commandSchema,
   artifactDirectory: z.string().min(1).max(1024),
   requiredFiles: z.array(z.string().min(1).max(1024)).min(1).max(100),
+  excludeFiles: z.array(z.string().min(1).max(1024)).max(100).optional(),
   nodeVersion: z.string().max(64).optional(),
 }).passthrough();
 const publicAuthenticationSchema = z.object({
@@ -69,6 +70,26 @@ const deploymentSchema = z.object({
   requireDeployConfirm: z.boolean().optional(),
 }).passthrough();
 
+const environmentIdSchema = z.string().min(1).max(128).regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/u);
+const sourceOverridesSchema = z.object({
+  refType: z.enum(['branch', 'tag', 'commit', 'workspace']).optional(),
+  defaultRef: z.string().max(512).optional(),
+  allowedRefs: z.array(z.string().max(512)).max(100).optional(),
+}).strip();
+const deploymentOverridesSchema = z.object({
+  keepReleases: z.number().int().min(0).max(10000).optional(),
+  healthCheck: healthCheckSchema.optional(),
+  remoteRestartCommand: z.string().max(4096).optional(),
+  requireDeployConfirm: z.boolean().optional(),
+}).strip();
+const environmentSchema = z.object({
+  id: environmentIdSchema,
+  name: z.string().min(1).max(128),
+  server: serverSchema,
+  sourceOverrides: sourceOverridesSchema.optional(),
+  deploymentOverrides: deploymentOverridesSchema.optional(),
+}).passthrough();
+
 export const publicDeployConfigSchema = z.object({
   $schema: z.string().max(4096).optional(),
   schemaVersion: z.number().int().positive().max(2),
@@ -79,6 +100,7 @@ export const publicDeployConfigSchema = z.object({
   project: projectSchema,
   server: serverSchema,
   deployment: deploymentSchema,
+  environments: z.array(environmentSchema).max(20).optional(),
   extensions: z.record(z.string(), z.unknown()).optional(),
 }).passthrough();
 
@@ -101,14 +123,23 @@ export const sshTestArgsSchema = z.tuple([
   publicDeployConfigSchema,
   runtimeCredentialsSchema.optional(),
   z.boolean().optional(),
+  environmentIdSchema.optional(),
 ]);
-/** 一键回滚：config/凭据/信任指纹 + 目标版本 ID + 类型（release=版本目录切换，package=原地历史包叠加解压）。 */
+/** 预览/历史版本列表：与 ssh:test 相同的参数再加可选环境 id。 */
+export const sshPreviewArgsSchema = z.tuple([
+  publicDeployConfigSchema,
+  runtimeCredentialsSchema.optional(),
+  z.boolean().optional(),
+  environmentIdSchema.optional(),
+]);
+/** 一键回滚：config/凭据/信任指纹 + 目标版本 ID + 类型（release=版本目录切换，package=原地历史包叠加解压）+ 可选环境 id。 */
 export const rollbackArgsSchema = z.tuple([
   publicDeployConfigSchema,
   runtimeCredentialsSchema.optional(),
   z.boolean().optional(),
   z.string().regex(/^[a-zA-Z0-9._-]{1,300}$/u),
   z.enum(['release', 'package']),
+  environmentIdSchema.optional(),
 ]);
 export const deployStartArgsSchema = z.tuple([
   z.object({
@@ -116,6 +147,7 @@ export const deployStartArgsSchema = z.tuple([
     credentials: runtimeCredentialsSchema.optional(),
     trustUnknownHost: z.boolean().optional(),
     releaseNotes: z.string().max(4096).optional(),
+    environmentId: environmentIdSchema.optional(),
     skipBuild: z.boolean().optional(),
   }),
 ]);

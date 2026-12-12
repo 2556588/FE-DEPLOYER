@@ -14,6 +14,7 @@ import type {
 import { assertSafeRelativePath, assertSafeRemotePath, resolveInside } from '../../shared/path-utils';
 import { errorMessage, UserFacingError } from '../../shared/errors';
 import { resolveNextjsOutputMode } from '../../shared/config-schema';
+import { validateExcludeFiles } from '../../shared/deploy-environments';
 import { ArchiveService } from './archive-service';
 import { BuildService, createArtifactReleaseId, createReleaseId, removeTree, type ArtifactPreparation } from './build-service';
 import { GitService } from './git-service';
@@ -47,6 +48,8 @@ export interface DeployExecutionOptions {
   trustUnknownHost?: boolean;
   /** 用户手填的更新说明，写入远端 manifest 与本地发布历史。 */
   releaseNotes?: string;
+  /** 本次发布使用的环境（单配置多环境）；缺省为默认环境，仅随结果与历史记录展示。 */
+  environment?: { id?: string; name?: string };
   /**
    * 一次性跳过构建：不切分支、不装依赖、不执行构建命令，
    * 直接校验并打包项目里现有的构建产物发布；仅在本次任务生效，不写入配置。
@@ -150,8 +153,7 @@ export class DeploymentOrchestrator {
 
     try {
       progress('validating', '校验项目、分支、产物目录和服务器参数', 3);
-      validateConfig(config);
-      if (skipBuild && config.source.refType !== 'workspace' && config.source.defaultRef.trim()) {
+      validateConfig(config);      if (skipBuild && config.source.refType !== 'workspace' && config.source.defaultRef.trim()) {
         throw new UserFacingError('skip-build-ref', '跳过构建只支持“工作区当前状态”（或目标分支留空）模式；请把打包引用类型切换为工作区当前状态，或清空目标分支');
       }
       throwIfCancelled(options.signal);
@@ -293,7 +295,7 @@ export class DeploymentOrchestrator {
             config.project.requiredFiles,
             config.deployment.maxArtifactBytes,
             options.signal,
-            { allowSymlinks: true },
+            { allowSymlinks: true, excludeFiles: config.project.excludeFiles },
           );
         })()
         : await this.build.validateArtifact(config.project, config.deployment.maxArtifactBytes, options.signal);
@@ -314,6 +316,10 @@ export class DeploymentOrchestrator {
         builtGitStatus?.dirty === true,
       );
       const archiveDirectory = path.join(sessionDirectory, 'archives');
+      const excludeFiles = (config.project.excludeFiles ?? []).map((file) => file.trim()).filter(Boolean);
+      if (excludeFiles.length) {
+        progress('packaging', `打包排除 ${excludeFiles.length} 个文件：${excludeFiles.join(', ')}`, 55);
+      }
       artifact = await this.archive.create({
         outputDirectory: validation.outputDirectory,
         archiveDirectory,
@@ -321,6 +327,7 @@ export class DeploymentOrchestrator {
         releaseId: archiveSourceId,
         branch,
         commit,
+        excludeFiles,
         metadata: {
            releaseId: archiveSourceId,
           branch,
@@ -348,6 +355,7 @@ export class DeploymentOrchestrator {
         releaseId: actualReleaseId,
         requiredFile: config.project.requiredFiles[0] || 'index.html',
         requiredFiles: config.project.requiredFiles,
+        excludeFiles,
         commit,
         branch,
         releaseNotes: options.releaseNotes?.trim() || undefined,
@@ -441,6 +449,8 @@ export class DeploymentOrchestrator {
             ? '构建、上传、解压和健康检查均已完成（未暂存旧本地产物）'
             : '构建、上传、解压和健康检查均已完成',
         releaseNotes: options.releaseNotes?.trim() || undefined,
+        environmentId: options.environment?.id,
+        environmentName: options.environment?.name,
         artifact,
         branch,
         commit,
@@ -526,6 +536,8 @@ export class DeploymentOrchestrator {
         releaseId,
         status: remoteOutcomeUncertain ? 'uncertain' : cancelled && resultStatus !== 'partialSuccess' ? 'cancelled' : resultStatus,
         message: failureMessage,
+        environmentId: options.environment?.id,
+        environmentName: options.environment?.name,
         artifact,
         metrics: metrics(),
       };
@@ -569,6 +581,7 @@ export function validateConfig(config: StoredDeployConfig): void {
   resolveInside(config.project.directory, config.project.artifactDirectory, '产物目录');
   if (!config.project.requiredFiles.length) throw new UserFacingError('artifact-config', '至少需要配置一个产物必需文件');
   config.project.requiredFiles.forEach((file) => assertSafeRelativePath(file, '产物必需文件'));
+  validateExcludeFiles(config.project);
   assertSafeRemotePath(config.server.remotePath);
   if (!config.server.host.trim() || !config.server.username.trim()) throw new UserFacingError('server-config', '请填写 SSH 主机和用户名');
   if ((config.source.refType === 'tag' || config.source.refType === 'commit') && !config.source.defaultRef.trim()) {

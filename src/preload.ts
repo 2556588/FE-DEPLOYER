@@ -24,14 +24,14 @@ const api: FeDeployerApi = {
     refs: (directory, remote) => ipcRenderer.invoke('git:refs', directory, remote),
   },
   ssh: {
-    test: (config, credentials, trustUnknownHost) => ipcRenderer.invoke('ssh:test', config, credentials, trustUnknownHost),
+    test: (config, credentials, trustUnknownHost, environmentId) => ipcRenderer.invoke('ssh:test', config, credentials, trustUnknownHost, environmentId),
   },
   deploy: {
     start: (request) => ipcRenderer.invoke('deploy:start', request),
     cancel: () => ipcRenderer.invoke('deploy:cancel'),
-    preview: (config, credentials, trustUnknownHost) => ipcRenderer.invoke('deploy:preview', config, credentials, trustUnknownHost),
-    remoteReleases: (config, credentials, trustUnknownHost) => ipcRenderer.invoke('deploy:remote-releases', config, credentials, trustUnknownHost),
-    rollbackTo: (config, credentials, trustUnknownHost, releaseId, kind) => ipcRenderer.invoke('deploy:remote-rollback', config, credentials, trustUnknownHost, releaseId, kind),
+    preview: (config, credentials, trustUnknownHost, environmentId) => ipcRenderer.invoke('deploy:preview', config, credentials, trustUnknownHost, environmentId),
+    remoteReleases: (config, credentials, trustUnknownHost, environmentId) => ipcRenderer.invoke('deploy:remote-releases', config, credentials, trustUnknownHost, environmentId),
+    rollbackTo: (config, credentials, trustUnknownHost, releaseId, kind, environmentId) => ipcRenderer.invoke('deploy:remote-rollback', config, credentials, trustUnknownHost, releaseId, kind, environmentId),
     onProgress: (listener) => {
       const handler = (_event: Electron.IpcRendererEvent, progress: Parameters<typeof listener>[0]): void => listener(progress);
       ipcRenderer.on('deploy:progress', handler);

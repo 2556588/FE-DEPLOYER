@@ -15,6 +15,7 @@ import type {
 } from '../../shared/config-types';
 import type { DeployRequest, SaveConfigRequest } from '../../shared/ipc-types';
 import { parseDeployConfig } from '../../shared/config-schema';
+import { listEnvironments, resolveEnvironment } from '../../shared/deploy-environments';
 import { errorMessage, UserFacingError } from '../../shared/errors';
 import { ConfigRegistry } from '../services/config-registry';
 import { removeTree } from '../services/build-service';
@@ -44,6 +45,7 @@ import {
   remoteArgsSchema,
   rollbackArgsSchema,
   saveArgsSchema,
+  sshPreviewArgsSchema,
   sshTestArgsSchema,
 } from './schemas';
 
@@ -110,10 +112,12 @@ export function registerIpcHandlers(dependencies: IpcDependencies): void {
     const config = args[0] as PublicDeployConfig;
     const credentials = args[1] as RuntimeCredentials | undefined;
     const trustUnknownHost = args[2] as boolean | undefined;
+    const environmentId = args[3] as string | undefined;
     const existing = await loadExisting(dependencies.registry, config.id);
-    const stored = await editableToStored(config, existing, credentials, secretStorage, false);
-    const resolvedCredentials = await resolveCredentials(stored, credentials, secretStorage);
-    return dependencies.ssh.testConnection(stored.server, resolvedCredentials, { trustUnknownHost });
+    const stored = await editableToStored(config, existing, credentials, secretStorage, false, environmentId);
+    const resolved = resolveRuntimeEnvironment(stored, environmentId);
+    const resolvedCredentials = await resolveCredentials(resolved.runtime, credentials, secretStorage);
+    return dependencies.ssh.testConnection(resolved.runtime.server, resolvedCredentials, { trustUnknownHost });
   });
 
   handle('deploy:start', deployStartArgsSchema, async (args) => {
@@ -123,13 +127,15 @@ export function registerIpcHandlers(dependencies: IpcDependencies): void {
     activeController = controller;
     try {
       const existing = await loadExisting(dependencies.registry, request.config.id);
-      const stored = await editableToStored(request.config, existing, request.credentials, secretStorage, false);
-      const credentials = await resolveCredentials(stored, request.credentials, secretStorage);
+      const stored = await editableToStored(request.config, existing, request.credentials, secretStorage, false, request.environmentId);
+      const resolved = resolveRuntimeEnvironment(stored, request.environmentId);
+      const credentials = await resolveCredentials(resolved.runtime, request.credentials, secretStorage);
       return await dependencies.orchestrator.execute({
-        runtime: { config: stored, credentials },
+        runtime: { config: resolved.runtime, credentials },
         signal: controller.signal,
         trustUnknownHost: request.trustUnknownHost,
         releaseNotes: request.releaseNotes,
+        environment: resolved.environment,
         skipBuild: request.skipBuild,
         onProgress: (progress) => {
           for (const window of BrowserWindow.getAllWindows()) window.webContents.send('deploy:progress', progress);
@@ -147,28 +153,32 @@ export function registerIpcHandlers(dependencies: IpcDependencies): void {
   });
 
   // 发布内容预览：读取远端 current 指针 + 本地 git log diff，纯只读操作。
-  handle('deploy:preview', sshTestArgsSchema, async (args) => {
+  handle('deploy:preview', sshPreviewArgsSchema, async (args) => {
     const config = args[0] as PublicDeployConfig;
     const credentials = args[1] as RuntimeCredentials | undefined;
     const trustUnknownHost = args[2] as boolean | undefined;
+    const environmentId = args[3] as string | undefined;
     const existing = await loadExisting(dependencies.registry, config.id);
-    const stored = await editableToStored(config, existing, credentials, secretStorage, false);
-    const resolvedCredentials = await resolveCredentials(stored, credentials, secretStorage);
-    return previewDeployment(dependencies, stored, resolvedCredentials, { trustUnknownHost });
+    const stored = await editableToStored(config, existing, credentials, secretStorage, false, environmentId);
+    const resolved = resolveRuntimeEnvironment(stored, environmentId);
+    const resolvedCredentials = await resolveCredentials(resolved.runtime, credentials, secretStorage);
+    return previewDeployment(dependencies, resolved.runtime, resolvedCredentials, { trustUnknownHost });
   });
 
   // 一键回滚数据源：列出远端保留的历史版本（只读），并用本地发布历史按 SHA 回填提交/说明。
-  handle('deploy:remote-releases', sshTestArgsSchema, async (args) => {
+  handle('deploy:remote-releases', sshPreviewArgsSchema, async (args) => {
     const config = args[0] as PublicDeployConfig;
     const credentials = args[1] as RuntimeCredentials | undefined;
     const trustUnknownHost = args[2] as boolean | undefined;
+    const environmentId = args[3] as string | undefined;
     const stored = await loadExisting(dependencies.registry, config.id);
-    const resolvedStored = stored ?? await editableToStored(config, undefined, credentials, secretStorage, false);
-    const resolvedCredentials = await resolveCredentials(resolvedStored, credentials, secretStorage);
-    const connection = await dependencies.ssh.connect(resolvedStored.server, resolvedCredentials, { trustUnknownHost });
+    const editableStored = stored ?? await editableToStored(config, undefined, credentials, secretStorage, false, environmentId);
+    const resolved = resolveRuntimeEnvironment(editableStored, environmentId);
+    const resolvedCredentials = await resolveCredentials(resolved.runtime, credentials, secretStorage);
+    const connection = await dependencies.ssh.connect(resolved.runtime.server, resolvedCredentials, { trustUnknownHost });
     let snapshot;
     try {
-      snapshot = await new RemoteDeployService().listRemoteDeployments(connection, resolvedStored.server.remotePath);
+      snapshot = await new RemoteDeployService().listRemoteDeployments(connection, resolved.runtime.server.remotePath);
     } finally {
       connection.close();
     }
@@ -183,15 +193,17 @@ export function registerIpcHandlers(dependencies: IpcDependencies): void {
     const trustUnknownHost = args[2] as boolean | undefined;
     const releaseId = args[3] as string;
     const kind = args[4] as 'release' | 'package';
+    const environmentId = args[5] as string | undefined;
     const stored = await loadExisting(dependencies.registry, config.id);
-    const resolvedStored = stored ?? await editableToStored(config, undefined, credentials, secretStorage, false);
-    const resolvedCredentials = await resolveCredentials(resolvedStored, credentials, secretStorage);
-    const connection = await dependencies.ssh.connect(resolvedStored.server, resolvedCredentials, { trustUnknownHost });
+    const editableStored = stored ?? await editableToStored(config, undefined, credentials, secretStorage, false, environmentId);
+    const resolved = resolveRuntimeEnvironment(editableStored, environmentId);
+    const resolvedCredentials = await resolveCredentials(resolved.runtime, credentials, secretStorage);
+    const connection = await dependencies.ssh.connect(resolved.runtime.server, resolvedCredentials, { trustUnknownHost });
     try {
-      await new RemoteDeployService().rollbackToRelease(connection, resolvedStored.server.remotePath, releaseId, {
+      await new RemoteDeployService().rollbackToRelease(connection, resolved.runtime.server.remotePath, releaseId, {
         kind,
-        requiredFile: resolvedStored.project.requiredFiles[0],
-        requiredFiles: resolvedStored.project.requiredFiles,
+        requiredFile: resolved.runtime.project.requiredFiles[0],
+        requiredFiles: resolved.runtime.project.requiredFiles,
       });
     } finally {
       connection.close();
@@ -264,12 +276,43 @@ async function editableToStored(
   credentials: RuntimeCredentials | undefined,
   secretStorage: SecretStorageAdapter,
   persistCredential = true,
+  environmentId?: string,
 ): Promise<StoredDeployConfig> {
-  const authenticationInput = editable.server.authentication;
+  const stored = {
+    ...editable,
+    server: {
+      ...editable.server,
+      authentication: await wireAuthentication(editable.server.authentication, existing?.server.authentication, credentials, persistCredential, secretStorage),
+    },
+  } as unknown as StoredDeployConfig;
+  // 各环境的凭据独立挂靠在环境的 authentication 里；当前选中环境才接收本次输入的凭据。
+  if (editable.environments?.length) {
+    stored.environments = await Promise.all(editable.environments.map(async (environment) => {
+      const existingEnvironment = existing?.environments?.find((item) => item.id === environment.id);
+      const environmentCredentials = environment.id === environmentId ? credentials : undefined;
+      return {
+        ...environment,
+        server: {
+          ...environment.server,
+          authentication: await wireAuthentication(environment.server.authentication, existingEnvironment?.server.authentication, environmentCredentials, persistCredential, secretStorage),
+        },
+      } as NonNullable<StoredDeployConfig['environments']>[number];
+    }));
+  }
+  return parseDeployConfig(stored);
+}
+
+/** 把界面提交的认证配置与已保存的加密凭据合并：勾选记住且本次有输入则加密，否则沿用已保存凭据。 */
+async function wireAuthentication(
+  authenticationInput: PublicDeployConfig['server']['authentication'],
+  existingAuthentication: StoredDeployConfig['server']['authentication'] | undefined,
+  credentials: RuntimeCredentials | undefined,
+  persistCredential: boolean,
+  secretStorage: SecretStorageAdapter,
+): Promise<ServerAuthentication> {
   const authentication: ServerAuthentication = authenticationInput.type === 'password'
     ? { type: 'password', savePassword: authenticationInput.savePassword }
     : { type: 'privateKey', savePassword: authenticationInput.savePassword };
-  const existingAuthentication = existing?.server.authentication;
   if (persistCredential && authentication.savePassword && credentials) {
     if (authentication.type === 'password' && credentials.password) authentication.encryptedPassword = await secretStorage.encrypt(credentials.password);
     if (authentication.type === 'privateKey' && credentials.privateKey) authentication.encryptedPrivateKey = await secretStorage.encrypt(credentials.privateKey);
@@ -280,14 +323,17 @@ async function editableToStored(
     if (authentication.type === 'password' && existingAuthentication.type === 'password') authentication.encryptedPassword = existingAuthentication.encryptedPassword;
     if (authentication.type === 'privateKey' && existingAuthentication.type === 'privateKey') authentication.encryptedPrivateKey = existingAuthentication.encryptedPrivateKey;
   }
-  const stored = {
-    ...editable,
-    server: {
-      ...editable.server,
-      authentication,
-    },
-  } as unknown as StoredDeployConfig;
-  return parseDeployConfig(stored);
+  return authentication;
+}
+
+/** 解析本次任务使用的环境并返回运行时配置与环境展示信息。 */
+function resolveRuntimeEnvironment(config: StoredDeployConfig, environmentId?: string): { runtime: StoredDeployConfig; environment?: { id: string; name: string } } {
+  if (!environmentId || environmentId === 'default') return { runtime: config };
+  const environment = listEnvironments(config).find((item) => item.id === environmentId);
+  return {
+    runtime: resolveEnvironment(config, environmentId),
+    environment: { id: environmentId, name: environment?.name || environmentId },
+  };
 }
 
 async function resolveCredentials(config: StoredDeployConfig, runtime: RuntimeCredentials | undefined, secretStorage: SecretStorageAdapter): Promise<RuntimeCredentials> {

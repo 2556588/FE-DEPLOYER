@@ -51,6 +51,7 @@ const projectSchema = z.object({
   build: commandSchema.default({ program: 'npm', args: ['run', 'build'] }),
   artifactDirectory: z.string().default('build'),
   requiredFiles: z.array(z.string()).default(['index.html']),
+  excludeFiles: z.array(z.string()).optional(),
   nodeVersion: z.string().optional(),
 }).passthrough();
 
@@ -103,6 +104,27 @@ const deploymentSchema = z.object({
   requireDeployConfirm: z.boolean().optional(),
 }).passthrough();
 
+const sourceOverridesSchema = z.object({
+  refType: z.enum(['branch', 'tag', 'commit', 'workspace']).optional(),
+  defaultRef: z.string().optional(),
+  allowedRefs: z.array(z.string()).optional(),
+}).strip();
+
+const deploymentOverridesSchema = z.object({
+  keepReleases: z.number().int().min(0).optional(),
+  healthCheck: healthCheckSchema.optional(),
+  remoteRestartCommand: z.string().optional(),
+  requireDeployConfirm: z.boolean().optional(),
+}).strip();
+
+const environmentSchema = z.object({
+  id: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/u),
+  name: z.string().min(1),
+  server: serverSchema,
+  sourceOverrides: sourceOverridesSchema.optional(),
+  deploymentOverrides: deploymentOverridesSchema.optional(),
+}).passthrough();
+
 export const deployConfigSchema = z.object({
   $schema: z.string().optional(),
   schemaVersion: z.number().int().min(MIN_SUPPORTED_CONFIG_SCHEMA_VERSION).max(CURRENT_CONFIG_SCHEMA_VERSION).default(CURRENT_CONFIG_SCHEMA_VERSION),
@@ -113,6 +135,7 @@ export const deployConfigSchema = z.object({
   project: projectSchema.default(projectSchema.parse({})),
   server: serverSchema.default(serverSchema.parse({})),
   deployment: deploymentSchema.default(deploymentSchema.parse({})),
+  environments: z.array(environmentSchema).optional(),
   extensions: z.record(z.string(), z.unknown()).optional(),
 }).passthrough();
 
@@ -147,6 +170,7 @@ export const DEFAULT_CONFIG: StoredDeployConfig = {
     build: { program: 'npm', args: ['run', 'build'] },
     artifactDirectory: 'build',
     requiredFiles: ['index.html'],
+    excludeFiles: [],
   },
   server: {
     host: '',
@@ -195,6 +219,12 @@ export function safeParseDeployConfig(input: unknown): {
 function normalizeConfig(config: StoredDeployConfig): StoredDeployConfig {
   if (config.deployment.strategy === 'inplace') {
     config.deployment.keepReleases = Math.max(2, config.deployment.keepReleases);
+    for (const environment of config.environments ?? []) {
+      const keepReleases = environment.deploymentOverrides?.keepReleases;
+      if (keepReleases !== undefined && environment.deploymentOverrides) {
+        environment.deploymentOverrides.keepReleases = Math.max(2, keepReleases);
+      }
+    }
   }
   return config;
 }

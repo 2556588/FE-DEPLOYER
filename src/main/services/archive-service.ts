@@ -3,6 +3,7 @@ import { createWriteStream, promises as fs } from 'node:fs';
 import path from 'node:path';
 import * as tar from 'tar';
 import type { ArtifactInfo } from '../../shared/config-types';
+import { matchesExcludePattern } from '../../shared/deploy-environments';
 import { UserFacingError } from '../../shared/errors';
 import { safeFileName } from '../../shared/path-utils';
 
@@ -15,6 +16,8 @@ export interface ArchiveOptions {
   releaseId: string;
   branch?: string;
   commit?: string;
+  /** 打包时排除的相对路径（支持 * 通配符）；不修改本地产物目录，只影响发布包内容。 */
+  excludeFiles?: string[];
   /** Optional control-plane metadata. It is written beside the archive, never inside it. */
   metadata?: Record<string, unknown>;
   signal?: AbortSignal;
@@ -27,7 +30,7 @@ export class ArchiveService {
     const archiveName = assertArchiveName(options.archiveName);
     const archivePath = path.join(options.archiveDirectory, archiveName);
     await fs.rm(archivePath, { force: true });
-    const archiveResult = await createTarArchive(options.outputDirectory, archivePath, options.signal);
+    const archiveResult = await createTarArchive(options.outputDirectory, archivePath, options.signal, options.excludeFiles ?? []);
     let metadataPath: string | undefined;
     if (options.metadata) {
       metadataPath = `${archivePath}.manifest.json`;
@@ -65,8 +68,16 @@ async function createTarArchive(
   outputDirectory: string,
   archivePath: string,
   signal?: AbortSignal,
+  excludeFiles: string[] = [],
 ): Promise<ArchiveStreamResult> {
   throwIfCancelled(signal);
+  const excludePatterns = excludeFiles.map((file) => file.trim()).filter(Boolean);
+  const filter = excludePatterns.length
+    ? (entryPath: string): boolean => {
+      const normalized = entryPath.replaceAll('\\', '/').replace(/^\.\//u, '');
+      return !excludePatterns.some((pattern) => matchesExcludePattern(normalized, pattern));
+    }
+    : undefined;
   const seenEntries = new Set<string>();
   const pack = tar.create({
       cwd: outputDirectory,
@@ -74,6 +85,7 @@ async function createTarArchive(
       portable: true,
       preservePaths: false,
       strict: true,
+      ...(filter ? { filter } : {}),
       onWriteEntry: (entry) => {
         const entryPath = entry.path.replaceAll('\\', '/').replace(/^\.\//u, '');
         if (entryPath.startsWith('/') || entryPath.split('/').includes('..')) {

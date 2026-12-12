@@ -1,0 +1,104 @@
+import { describe, expect, it } from 'vitest';
+import { cloneConfig, DEFAULT_CONFIG } from '../src/shared/config-schema';
+import {
+  listEnvironments,
+  matchesExcludePattern,
+  resolveEnvironment,
+  validateEnvironmentDefinitions,
+  validateExcludeFiles,
+} from '../src/shared/deploy-environments';
+import type { StoredDeployConfig } from '../src/shared/config-types';
+
+function configWithEnvironment(): StoredDeployConfig {
+  const config = cloneConfig(DEFAULT_CONFIG);
+  config.server = { ...config.server, host: '10.0.0.1', remotePath: '/srv/prod' };
+  config.deployment = { ...config.deployment, requireDeployConfirm: true, keepReleases: 5 };
+  config.environments = [{
+    id: 'env-test',
+    name: '测试',
+    server: { ...config.server, host: '10.0.0.2', remotePath: '/srv/test' },
+    sourceOverrides: { refType: 'branch', defaultRef: 'develop' },
+    deploymentOverrides: { keepReleases: 3, requireDeployConfirm: undefined },
+  }];
+  return config;
+}
+
+describe('resolveEnvironment', () => {
+  it('returns the base config for the default environment', () => {
+    const config = configWithEnvironment();
+    expect(resolveEnvironment(config)).toBe(config);
+    expect(resolveEnvironment(config, 'default')).toBe(config);
+  });
+
+  it('replaces server and merges source/deployment overrides', () => {
+    const resolved = resolveEnvironment(configWithEnvironment(), 'env-test');
+    expect(resolved.server.host).toBe('10.0.0.2');
+    expect(resolved.server.remotePath).toBe('/srv/test');
+    expect(resolved.source.defaultRef).toBe('develop');
+    expect(resolved.source.remote).toBe('origin');
+    expect(resolved.deployment.keepReleases).toBe(3);
+    // 未覆盖的 deployment 字段沿用共享配置
+    expect(resolved.deployment.healthCheck).toEqual(configWithEnvironment().deployment.healthCheck);
+  });
+
+  it('throws a user-facing error for unknown environment ids', () => {
+    expect(() => resolveEnvironment(configWithEnvironment(), 'missing')).toThrow(/找不到环境/);
+  });
+
+  it('lists the default environment first', () => {
+    expect(listEnvironments(configWithEnvironment())).toEqual([
+      { id: 'default', name: '默认环境' },
+      { id: 'env-test', name: '测试' },
+    ]);
+  });
+});
+
+describe('validateEnvironmentDefinitions', () => {
+  it('rejects duplicate environment names', () => {
+    const config = configWithEnvironment();
+    config.environments = [...(config.environments ?? []), { ...config.environments![0]!, id: 'env-2', name: '测试' }];
+    expect(() => validateEnvironmentDefinitions(config)).toThrow(/环境名称「测试」重复/);
+  });
+
+  it('rejects identical host+port+remotePath across environments', () => {
+    const config = configWithEnvironment();
+    config.environments = [...(config.environments ?? []), { ...config.environments![0]!, id: 'env-2', name: '正式' }];
+    expect(() => validateEnvironmentDefinitions(config)).toThrow(/完全相同/);
+  });
+
+  it('accepts distinct environments', () => {
+    expect(() => validateEnvironmentDefinitions(configWithEnvironment())).not.toThrow();
+  });
+});
+
+describe('validateExcludeFiles', () => {
+  it('rejects excluded files that are also required files', () => {
+    expect(() => validateExcludeFiles({ ...DEFAULT_CONFIG.project, excludeFiles: ['index.html'] })).toThrow(/冲突/);
+  });
+
+  it('rejects absolute or traversal paths', () => {
+    expect(() => validateExcludeFiles({ ...DEFAULT_CONFIG.project, excludeFiles: ['/etc/passwd'] })).toThrow(/相对路径/);
+    expect(() => validateExcludeFiles({ ...DEFAULT_CONFIG.project, excludeFiles: ['../secrets'] })).toThrow(/相对路径/);
+  });
+
+  it('accepts plain relative paths and wildcards', () => {
+    expect(() => validateExcludeFiles({ ...DEFAULT_CONFIG.project, excludeFiles: ['settings.json', 'config/*.local.json'] })).not.toThrow();
+  });
+});
+
+describe('matchesExcludePattern', () => {
+  it('matches exact relative paths with normalized separators', () => {
+    expect(matchesExcludePattern('settings.json', 'settings.json')).toBe(true);
+    expect(matchesExcludePattern('a/b/c.json', 'a\\b\\c.json')).toBe(true);
+  });
+
+  it('supports single-star wildcards that do not cross directories', () => {
+    expect(matchesExcludePattern('config/app.local.json', 'config/*.json')).toBe(true);
+    expect(matchesExcludePattern('config/nested/app.local.json', 'config/*.json')).toBe(false);
+  });
+
+  it('does not match unrelated paths', () => {
+    expect(matchesExcludePattern('app.json', 'settings.json')).toBe(false);
+    expect(matchesExcludePattern('settings.json', '')).toBe(false);
+  });
+});

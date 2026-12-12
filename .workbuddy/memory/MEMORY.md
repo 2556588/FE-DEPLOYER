@@ -1,0 +1,19 @@
+# FE-Deployer 项目长期笔记
+
+## 架构约束（重要）
+- `src/shared/config-schema.ts` 会被 `scripts/verify-config-schema.mjs` 以原生 ESM（--experimental-strip-types）加载：**不能引入除 zod 之外的运行时 import**（相对路径无扩展名会 ERR_MODULE_NOT_FOUND）。需要 errors/types 运行时依赖的共享辅助函数放 `src/shared/deploy-environments.ts` 这类独立模块；类型-only import 不受影响。
+- `schemas/fe-deploy.schema.json` 由 zod schema 生成（z.toJSONSchema draft-07），改动 `deployConfigSchema` 后必须重新生成保持 parity（verify:static 会校验）。
+- 可选字段新增不需要 bump schemaVersion（zod passthrough）；跨字段校验在 `validateEnvironmentDefinitions`（保存时）和 `validateConfig`（发布时）做。
+
+## 多环境模型（2026-12-12 落地）
+- 顶层 server/deployment/source = 默认环境；`environments[]` 为附加环境，server 为完整副本，source/deployment 用 overrides 部分覆盖；策略(strategy) 不支持按环境覆盖。
+- 凭据按环境独立：encryptedPassword 在各环境 server.authentication 内；IPC editableToStored 环境感知（选中环境接收本次输入凭据）。
+- 远端隔离靠 remotePath 不同（current 指针/锁/releases 均按 remotePath 推导的控制目录），host+port+remotePath 完全相同会被保存校验拒绝。
+
+## 发布排除文件（2026-12-12 落地）
+- `project.excludeFiles`：tar filter + Next.js public cp filter + directorySize 排除；replace/atomic 在远端 prepare 脚本从旧 target 复制回来（FE_DEPLOYER_PRESERVE_MISSING 提示）。
+
+## 用户偏好
+- 先方案确认再改代码；喜欢分条编号反馈；先读截图再改 UI。
+EOF
+echo done

@@ -8,6 +8,7 @@ import {
   parseDeployConfig,
   safeParseDeployConfig,
 } from '../../shared/config-schema';
+import { validateEnvironmentDefinitions } from '../../shared/deploy-environments';
 import { UserFacingError } from '../../shared/errors';
 import type {
   ConfigSummary,
@@ -92,6 +93,7 @@ export class ConfigRegistry {
       });
     }
     const validated = parseDeployConfig({ ...config, schemaVersion: CURRENT_CONFIG_SCHEMA_VERSION });
+    validateEnvironmentDefinitions(validated);
     await this.ensureDirectory();
     const filePath = this.resolveConfigPath(validated.id);
     await this.assertExistingVersionWritable(filePath);
@@ -145,7 +147,7 @@ export class ConfigRegistry {
   }
 
   toPublic(config: StoredDeployConfig): PublicDeployConfig {
-    const publicConfig = cloneConfig(config) as PublicDeployConfig;
+    const publicConfig = cloneConfig(config) as unknown as PublicDeployConfig;
     const auth = config.server.authentication;
     publicConfig.server.authentication = {
       type: auth.type,
@@ -154,6 +156,23 @@ export class ConfigRegistry {
         ? Boolean(auth.encryptedPassword)
         : Boolean(auth.encryptedPrivateKey),
     };
+    // 各环境的加密凭据同样不出界面层，只回传“是否已保存凭据”标记。
+    publicConfig.environments = config.environments?.map((environment) => {
+      const environmentAuth = environment.server.authentication;
+      return {
+        ...environment,
+        server: {
+          ...environment.server,
+          authentication: {
+            type: environmentAuth.type,
+            savePassword: environmentAuth.savePassword,
+            hasSavedCredential: environmentAuth.type === 'password'
+              ? Boolean(environmentAuth.encryptedPassword)
+              : Boolean(environmentAuth.encryptedPrivateKey),
+          },
+        },
+      };
+    });
     return publicConfig;
   }
 

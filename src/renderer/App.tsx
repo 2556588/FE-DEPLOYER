@@ -7,8 +7,10 @@ import {
   PROJECT_TYPE_PRESETS,
   resolveNextjsOutputMode,
 } from '../shared/config-schema';
+import { DEFAULT_ENVIRONMENT_ID } from '../shared/deploy-environments';
 import type {
   ConfigSummary,
+  DeployEnvironment,
   DeployPreview,
   DeployProgress,
   DeploymentResult,
@@ -111,6 +113,8 @@ export function App(): JSX.Element {
   const [showPassword, setShowPassword] = useState(false);
   const [configMenuOpen, setConfigMenuOpen] = useState(false);
   const [isDirty, setIsDirty] = useState(false);
+  /** 当前选中的发布环境 id（单配置多环境）；'default' 表示顶层共享配置。 */
+  const [activeEnvironmentId, setActiveEnvironmentId] = useState(DEFAULT_ENVIRONMENT_ID);
   const loadRequestRef = useRef(0);
   const logWindowRef = useRef<HTMLDivElement>(null);
   const logStickBottomRef = useRef(true);
@@ -157,8 +161,8 @@ export function App(): JSX.Element {
     setInspection(emptyInspection);
     setLogs([]);
     setNotice(undefined);
-    // 发布说明按配置记忆在 localStorage，下次发布自动带出、可修改。
-    try { setReleaseNotes(localStorage.getItem(`fe-deployer.notes.${id}`) || ''); } catch { setReleaseNotes(''); }
+    // 发布说明按配置（及环境）记忆在 localStorage，下次发布自动带出、可修改。
+    try { setReleaseNotes(localStorage.getItem(environmentNotesKey(id, DEFAULT_ENVIRONMENT_ID)) || ''); } catch { setReleaseNotes(''); }
     if (clearDirty) setIsDirty(false);
     if (loaded.project.directory) {
       void inspectProject(loaded.project.directory, (next) => {
@@ -225,6 +229,118 @@ export function App(): JSX.Element {
     setConfig((previous) => previous ? updater(previous) : previous);
     setIsDirty(true);
   }, []);
+
+  // ---- 单配置多环境：环境解析（在回调与渲染前声明，供下方闭包引用） ----
+  const environments = config?.environments ?? [];
+  const activeEnvironment = environments.find((item) => item.id === activeEnvironmentId);
+  /** 选中环境的生效 source：有覆盖项时合并，否则沿用共享配置。 */
+  const effectiveSource: PublicDeployConfig['source'] | undefined = config
+    ? (activeEnvironment?.sourceOverrides ? { ...config.source, ...activeEnvironment.sourceOverrides } : config.source)
+    : undefined;
+  /** 选中环境的生效 deployment：有覆盖项时合并，否则沿用共享配置。 */
+  const effectiveDeployment: PublicDeployConfig['deployment'] | undefined = config
+    ? (activeEnvironment?.deploymentOverrides ? { ...config.deployment, ...activeEnvironment.deploymentOverrides } : config.deployment)
+    : undefined;
+  /** 选中环境的生效 server：环境选中时用环境的 server，否则用顶层共享 server。 */
+  const effectiveServer: PublicDeployConfig['server'] | undefined = activeEnvironment ? activeEnvironment.server : config?.server;
+
+  /** 切换发布环境：清空本任务凭据与指纹状态，并按环境加载记忆的发布说明。 */
+  const switchEnvironment = (environmentId: string): void => {
+    if (!config || environmentId === activeEnvironmentId) return;
+    setActiveEnvironmentId(environmentId);
+    setCredentials({});
+    setPendingFingerprint('');
+    setTrustUnknownHost(false);
+    try { setReleaseNotes(localStorage.getItem(environmentNotesKey(config.id, environmentId)) || ''); } catch { setReleaseNotes(''); }
+  };
+
+  /** 添加环境：复制当前环境的服务器配置作为起点，字段（含保存的加密凭据）独立维护。 */
+  const addEnvironment = (): void => {
+    if (!config) return;
+    const id = `env-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+    updateConfig((previous) => ({
+      ...previous,
+      environments: [
+        ...(previous.environments ?? []),
+        {
+          id,
+          name: `环境${(previous.environments?.length ?? 0) + 1}`,
+          server: JSON.parse(JSON.stringify(activeEnvironment?.server ?? previous.server)) as PublicDeployConfig['server'],
+        },
+      ],
+    }));
+    setActiveEnvironmentId(id);
+    setCredentials({});
+    setNotice({ kind: 'info', text: '已添加环境（复制当前环境的服务器配置）；请修改名称、服务器和远程发布目录，然后保存配置。' });
+  };
+
+  const removeEnvironment = (): void => {
+    if (!activeEnvironment) return;
+    const name = activeEnvironment.name;
+    updateConfig((previous) => ({ ...previous, environments: (previous.environments ?? []).filter((item) => item.id !== activeEnvironment.id) }));
+    setActiveEnvironmentId(DEFAULT_ENVIRONMENT_ID);
+    setCredentials({});
+    setNotice({ kind: 'info', text: `已移除环境「${name}」；点击“保存配置”后生效。` });
+  };
+
+  const renameEnvironment = (name: string): void => {
+    if (!activeEnvironment) return;
+    updateConfig((previous) => ({
+      ...previous,
+      environments: (previous.environments ?? []).map((item) => item.id === activeEnvironment.id ? { ...item, name: name.trim() || item.name } : item),
+    }));
+  };
+
+  /** server 字段写入当前选中环境：默认环境写顶层 server，附加环境写 environments[i].server。 */
+  const updateActiveServer = (updater: (server: PublicDeployConfig['server']) => PublicDeployConfig['server']): void => {
+    updateConfig((previous) => {
+      if (!activeEnvironment) return { ...previous, server: updater(previous.server) };
+      return {
+        ...previous,
+        environments: (previous.environments ?? []).map((item) => item.id === activeEnvironment.id ? { ...item, server: updater(item.server) } : item),
+      };
+    });
+  };
+
+  /** 环境的分支/引用覆盖项写入（仅在附加环境选中时使用）。 */
+  const updateSourceOverrides = (updater: (overrides: NonNullable<DeployEnvironment['sourceOverrides']>) => NonNullable<DeployEnvironment['sourceOverrides']>): void => {
+    if (!activeEnvironment) return;
+    updateConfig((previous) => ({
+      ...previous,
+      environments: (previous.environments ?? []).map((item) => item.id === activeEnvironment.id ? { ...item, sourceOverrides: updater(item.sourceOverrides ?? {}) } : item),
+    }));
+  };
+
+  /** 环境的部署选项覆盖项写入（仅在附加环境选中时使用）。 */
+  const updateDeploymentOverrides = (updater: (overrides: NonNullable<DeployEnvironment['deploymentOverrides']>) => NonNullable<DeployEnvironment['deploymentOverrides']>): void => {
+    if (!activeEnvironment) return;
+    updateConfig((previous) => ({
+      ...previous,
+      environments: (previous.environments ?? []).map((item) => item.id === activeEnvironment.id ? { ...item, deploymentOverrides: updater(item.deploymentOverrides ?? {}) } : item),
+    }));
+  };
+
+  /** 环境覆盖分支开关：开启时以共享分支配置为起点，关闭时清空覆盖项（沿用共享配置）。 */
+  const toggleSourceOverride = (checked: boolean): void => {
+    if (!activeEnvironment || !config) return;
+    updateConfig((previous) => ({
+      ...previous,
+      environments: (previous.environments ?? []).map((item) => item.id === activeEnvironment.id
+        ? { ...item, sourceOverrides: checked ? { refType: previous.source.refType, defaultRef: previous.source.defaultRef } : undefined }
+        : item),
+    }));
+  };
+
+  /** 环境覆盖部署选项开关：开启时以共享部署配置为起点。 */
+  const toggleDeploymentOverride = (checked: boolean): void => {
+    if (!activeEnvironment || !config) return;
+    updateConfig((previous) => ({
+      ...previous,
+      environments: (previous.environments ?? []).map((item) => item.id === activeEnvironment.id
+        ? { ...item, deploymentOverrides: checked ? { keepReleases: previous.deployment.keepReleases } : undefined }
+        : item),
+    }));
+  };
 
   const chooseProjectDirectory = async (): Promise<void> => {
     const directory = await window.feDeployer.dialog.chooseDirectory(config?.project.directory);
@@ -502,15 +618,18 @@ export function App(): JSX.Element {
     if (!config) return;
     setBusy(true);
     try {
-      const result = await window.feDeployer.ssh.test(config, credentials, trustUnknownHost);
+      // 按当前选中环境测试连接：附加环境把环境的 server 作为测试目标（凭据按环境解析）。
+      const testConfig = activeEnvironment ? { ...config, server: effectiveServer || config.server } : config;
+      const result = await window.feDeployer.ssh.test(testConfig, credentials, trustUnknownHost, activeEnvironmentId !== DEFAULT_ENVIRONMENT_ID ? activeEnvironmentId : undefined);
+      const savedFingerprint = effectiveServer?.hostFingerprint || config.server.hostFingerprint;
       if (result.ok) {
-        setPendingFingerprint(result.fingerprint && !config.server.hostFingerprint ? result.fingerprint : '');
+        setPendingFingerprint(result.fingerprint && !savedFingerprint ? result.fingerprint : '');
         setNotice({ kind: 'success', text: `${result.message}${result.fingerprint ? `；指纹：${result.fingerprint}` : ''}` });
-        if (result.fingerprint && !config.server.hostFingerprint) {
+        if (result.fingerprint && !savedFingerprint) {
           setNotice({ kind: 'warning', text: `连接成功。建议点击“信任并保存此指纹”，避免中间人攻击：${result.fingerprint}` });
         }
       } else {
-        setPendingFingerprint(result.fingerprint && !config.server.hostFingerprint ? result.fingerprint : '');
+        setPendingFingerprint(result.fingerprint && !savedFingerprint ? result.fingerprint : '');
         setNotice({ kind: 'error', text: `${result.message}${result.fingerprint ? `（检测到指纹：${result.fingerprint}）` : ''}` });
       }
     } catch (error) {
@@ -520,10 +639,10 @@ export function App(): JSX.Element {
     }
   };
 
-  /** 发布入口：开启 requireDeployConfirm 的配置先要求输入配置名称确认，每次发布都重新确认。 */
+  /** 发布入口：当前环境开启 requireDeployConfirm 时先要求输入配置名称确认，每次发布都重新确认。 */
   const startDeploy = (): void => {
     if (!config) return;
-    if (config.deployment.requireDeployConfirm) {
+    if (effectiveDeployment?.requireDeployConfirm) {
       setDeployConfirmDialog({ value: '' });
       return;
     }
@@ -547,8 +666,17 @@ export function App(): JSX.Element {
     setNotice({ kind: 'info', text: '发布任务已开始。界面临时修改会用于本次任务，但不会自动写入配置文件。' });
     try {
       // 发送前按“workspace 或目标分支留空”收敛：引用类型中途被切换时，隐藏的勾选不会把 skipBuild 带出去。
-      const usesCurrentWorkspace = config.source.refType === 'workspace' || !config.source.defaultRef.trim();
-      const result = await window.feDeployer.deploy.start({ config, credentials, trustUnknownHost, releaseNotes: releaseNotes.trim() || undefined, skipBuild: skipBuild && usesCurrentWorkspace ? true : undefined });
+      // 环境覆盖分支时以环境的生效 source 为准。
+      const source = effectiveSource || config.source;
+      const usesCurrentWorkspace = source.refType === 'workspace' || !source.defaultRef.trim();
+      const result = await window.feDeployer.deploy.start({
+        config,
+        credentials,
+        trustUnknownHost,
+        releaseNotes: releaseNotes.trim() || undefined,
+        environmentId: activeEnvironmentId !== DEFAULT_ENVIRONMENT_ID ? activeEnvironmentId : undefined,
+        skipBuild: skipBuild && usesCurrentWorkspace ? true : undefined,
+      });
       setLastDeploy({ ...result, configId: config.id });
       setNotice({
         kind: result.status === 'success' ? 'success' : result.status === 'cancelled' ? 'warning' : 'error',
@@ -575,13 +703,13 @@ export function App(): JSX.Element {
     }
   };
 
-  /** 发布内容预览：读取远端 current 指针并列出当前线上 → 目标版本之间的提交。 */
+  /** 发布内容预览：读取远端 current 指针并列出当前线上 → 目标版本之间的提交（按当前环境）。 */
   const openPreview = async (): Promise<void> => {
     if (!config || busy || deploying) return;
     setPreviewDialog({ loading: true });
     setBusy(true);
     try {
-      const preview = await window.feDeployer.deploy.preview(config, credentials, trustUnknownHost);
+      const preview = await window.feDeployer.deploy.preview(config, credentials, trustUnknownHost, activeEnvironmentId !== DEFAULT_ENVIRONMENT_ID ? activeEnvironmentId : undefined);
       setPreviewDialog({ loading: false, ...preview });
     } catch (error) {
       setPreviewDialog((previous) => previous ? { ...previous, loading: false, error: getErrorMessage(error) } : previous);
@@ -590,13 +718,13 @@ export function App(): JSX.Element {
     }
   };
 
-  /** 一键回滚弹窗：列出远端保留的历史版本。 */
+  /** 一键回滚弹窗：列出远端保留的历史版本（按当前环境）。 */
   const openRollbackDialog = async (): Promise<void> => {
     if (!config || busy || deploying) return;
     setRollbackDialog({ loading: true });
     setBusy(true);
     try {
-      const result = await window.feDeployer.deploy.remoteReleases(config, credentials, trustUnknownHost);
+      const result = await window.feDeployer.deploy.remoteReleases(config, credentials, trustUnknownHost, activeEnvironmentId !== DEFAULT_ENVIRONMENT_ID ? activeEnvironmentId : undefined);
       setRollbackDialog({ loading: false, result });
     } catch (error) {
       setRollbackDialog((previous) => previous ? { ...previous, loading: false, error: getErrorMessage(error) } : previous);
@@ -610,9 +738,10 @@ export function App(): JSX.Element {
     setRollbackDialog((previous) => previous ? { ...previous, rollingReleaseId: releaseId } : previous);
     setBusy(true);
     try {
-      const outcome = await window.feDeployer.deploy.rollbackTo(config, credentials, trustUnknownHost, releaseId, kind);
+      const environmentId = activeEnvironmentId !== DEFAULT_ENVIRONMENT_ID ? activeEnvironmentId : undefined;
+      const outcome = await window.feDeployer.deploy.rollbackTo(config, credentials, trustUnknownHost, releaseId, kind, environmentId);
       setNotice({ kind: 'success', text: outcome.message });
-      const result = await window.feDeployer.deploy.remoteReleases(config, credentials, trustUnknownHost);
+      const result = await window.feDeployer.deploy.remoteReleases(config, credentials, trustUnknownHost, environmentId);
       setRollbackDialog({ loading: false, result });
     } catch (error) {
       setRollbackDialog((previous) => previous ? { ...previous, rollingReleaseId: undefined, error: getErrorMessage(error) } : previous);
@@ -651,9 +780,17 @@ export function App(): JSX.Element {
   };
 
   if (!config) return <div className="loading"><span className="loading-spinner" aria-hidden="true" />正在读取发布配置…</div>;
+  const source = effectiveSource || config.source;
+  const deployment = effectiveDeployment || config.deployment;
+  const server = effectiveServer || config.server;
   const inplaceDeployment = config.deployment.strategy === 'inplace';
-  // 跳过构建只在“工作区当前状态”（或目标分支留空）语义下开放，与“发布现有产物”的语义严格对齐。
-  const usesCurrentWorkspace = config.source.refType === 'workspace' || !config.source.defaultRef.trim();
+  // 跳过构建只在“工作区当前状态”（或目标分支留空）语义下开放，与“发布现有产物”的语义严格对齐；
+  // 环境覆盖分支时按环境的生效引用判断。
+  const usesCurrentWorkspace = source.refType === 'workspace' || !source.defaultRef.trim();
+  const refOverrideActive = Boolean(activeEnvironment?.sourceOverrides);
+  const refFieldsLocked = Boolean(activeEnvironment) && !refOverrideActive;
+  const deployOverrideActive = Boolean(activeEnvironment?.deploymentOverrides);
+  const excludeFilesText = (config.project.excludeFiles ?? []).join('\n');
   const skipBuildActive = skipBuild && usesCurrentWorkspace;
   const configWarnings = summaries.find((item) => item.id === selectedId)?.warnings ?? [];
   const dependencyInstallNever = config.source.dependencyInstallPolicy === 'never';
@@ -666,12 +803,12 @@ export function App(): JSX.Element {
   );
   const showSuggestion = suggestedTypeMismatch || suggestedModeMismatch;
 
-  const auth = config.server.authentication;
+  const auth = server.authentication;
   const saveCredentialsToggle = (
     <label className="field toggle-field">
-      <span className="field-label">保存凭据<HintIcon tip="使用系统安全存储加密（Windows DPAPI / macOS Keychain / Linux Secret Service），勾选并点击“保存配置”后才加密写入" /></span>
+      <span className="field-label">保存凭据<HintIcon tip="使用系统安全存储加密（Windows DPAPI / macOS Keychain / Linux Secret Service），勾选并点击“保存配置”后才加密写入；附加环境各自独立保存" /></span>
       <span className="toggle-row switch-only-row">
-        <input type="checkbox" role="switch" aria-checked={auth.savePassword} aria-label="保存凭据" checked={auth.savePassword} onChange={(event) => updateConfig((previous) => ({ ...previous, server: { ...previous.server, authentication: { ...previous.server.authentication, savePassword: event.target.checked } } }))} />
+        <input type="checkbox" role="switch" aria-checked={auth.savePassword} aria-label="保存凭据" checked={auth.savePassword} onChange={(event) => updateActiveServer((current) => ({ ...current, authentication: { ...current.authentication, savePassword: event.target.checked } }))} />
         <span className="switch" />
       </span>
     </label>
@@ -806,14 +943,18 @@ export function App(): JSX.Element {
             <Field label="构建命令"><CommandEditor command={config.project.build} onChange={(command) => updateConfig((previous) => ({ ...previous, project: { ...previous.project, build: command } }))} /></Field>
           </div>
           <Field label="产物必需文件" hint={getRequiredFilesHint(config.project)}><input value={config.project.requiredFiles.join(', ')} onChange={(event) => updateConfig((previous) => ({ ...previous, project: { ...previous.project, requiredFiles: event.target.value.split(',').map((item) => item.trim()).filter(Boolean) } }))} /></Field>
+          <Field label="发布排除文件（可选）" hint="相对产物目录，每行一个，支持 * 通配符，例如 settings.json。这些文件不进入发布包：inplace/merge 策略下远端旧文件自然保留；replace/atomic 策略下解压后会自动从上一版本复制回来。适合保留服务器上的环境配置（接口地址等），发布不覆盖">
+            <textarea value={excludeFilesText} rows={2} placeholder={'settings.json\nconfig/*.local.json'} spellCheck={false} onChange={(event) => updateConfig((previous) => ({ ...previous, project: { ...previous.project, excludeFiles: event.target.value.split('\n').map((item) => item.trim()).filter(Boolean) } }))} />
+          </Field>
         </section>
 
         <section className="card source-card">
           <SectionTitle number="02" title="分支与 Codeup" subtitle="默认选择“当前项目分支”；选择目标分支时会安全切换并在完成后恢复。" icon="git-branch" />
           <Field label="Git 远程名称" hint="Codeup、GitHub 等平台均通过本地 Git 仓库及其远程名称访问"><input value={config.source.remote} placeholder="origin" onChange={(event) => updateConfig((previous) => ({ ...previous, source: { ...previous.source, remote: event.target.value } }))} /></Field>
+          {activeEnvironment && <Toggle label="覆盖目标分支/引用（当前环境）" hint="开启后此环境使用独立的分支/标签/引用；关闭则沿用上方共享配置。典型用法：共享配置发 main，测试环境覆盖为 develop。" checked={refOverrideActive} onChange={toggleSourceOverride} />}
           <div className="two-columns">
-            <Field label="打包引用类型"><select value={config.source.refType} onChange={(event) => updateConfig((previous) => ({ ...previous, source: { ...previous.source, refType: event.target.value as PublicDeployConfig['source']['refType'] } }))}><option value="branch">分支</option><option value="tag">标签</option><option value="commit">提交</option><option value="workspace">工作区当前状态</option></select></Field>
-            <Field label="目标分支 / 标签 / 提交"><div className="input-with-button">{config.source.refType === 'workspace' ? <input value="当前工作区" disabled /> : config.source.refType === 'branch' ? <BranchPicker value={config.source.defaultRef} refs={branchRefs} currentBranch={inspection.currentBranch} onChange={(value) => updateConfig((previous) => ({ ...previous, source: { ...previous.source, defaultRef: value } }))} onRefresh={() => void refreshBranches()} /> : <input value={config.source.defaultRef} placeholder="请输入标签或提交号" onChange={(event) => updateConfig((previous) => ({ ...previous, source: { ...previous.source, defaultRef: event.target.value } }))} />} {config.source.refType !== 'branch' && config.source.refType !== 'workspace' && <button className="button secondary" onClick={() => void refreshBranches()}>读取分支</button>}</div></Field>
+            <Field label="打包引用类型" hint={refFieldsLocked ? '当前环境沿用共享配置的引用类型；开启上方覆盖开关后可独立设置' : undefined}><select value={source.refType} disabled={refFieldsLocked} onChange={(event) => { const refType = event.target.value as PublicDeployConfig['source']['refType']; if (refOverrideActive) updateSourceOverrides((overrides) => ({ ...overrides, refType })); else updateConfig((previous) => ({ ...previous, source: { ...previous.source, refType } })); }}><option value="branch">分支</option><option value="tag">标签</option><option value="commit">提交</option><option value="workspace">工作区当前状态</option></select></Field>
+            <Field label="目标分支 / 标签 / 提交" hint={refFieldsLocked ? `当前环境沿用共享配置：${source.defaultRef || '（留空 = 当前分支）'}` : undefined}><div className="input-with-button">{source.refType === 'workspace' ? <input value="当前工作区" disabled /> : source.refType === 'branch' ? <BranchPicker value={source.defaultRef} refs={branchRefs} currentBranch={inspection.currentBranch} disabled={refFieldsLocked} onChange={(value) => { if (refOverrideActive) updateSourceOverrides((overrides) => ({ ...overrides, defaultRef: value })); else updateConfig((previous) => ({ ...previous, source: { ...previous.source, defaultRef: value } })); }} onRefresh={() => void refreshBranches()} /> : <input value={source.defaultRef} placeholder="请输入标签或提交号" disabled={refFieldsLocked} onChange={(event) => { const defaultRef = event.target.value; if (refOverrideActive) updateSourceOverrides((overrides) => ({ ...overrides, defaultRef })); else updateConfig((previous) => ({ ...previous, source: { ...previous.source, defaultRef } })); }} />} {source.refType !== 'branch' && source.refType !== 'workspace' && <button className="button secondary" onClick={() => void refreshBranches()}>读取分支</button>}</div></Field>
           </div>
           <div className="option-grid">
             <div className="toggle-group">
@@ -833,14 +974,27 @@ export function App(): JSX.Element {
         </section>
 
         <section className="card server-card">
-          <SectionTitle number="03" title="SSH 服务器" subtitle="密码仅在本次任务内使用；点击保存且勾选记住时才加密保存。" icon="server" />
+          <SectionTitle number="03" title="SSH 服务器" subtitle="单配置多环境：每个环境独立保存服务器信息与凭据；密码仅在本次任务内使用，勾选记住并保存后才加密写入。" icon="server" />
           <div className="two-columns">
-            <Field label="主机 / IP"><input value={config.server.host} placeholder="192.168.1.20" onChange={(event) => updateConfig((previous) => ({ ...previous, server: { ...previous.server, host: event.target.value } }))} /></Field>
-            <Field label="端口"><input type="number" min="1" max="65535" value={config.server.port} onChange={(event) => updateConfig((previous) => ({ ...previous, server: { ...previous.server, port: Number(event.target.value) } }))} /></Field>
+            <Field label="发布环境" hint="测试/正式等环境共用一份构建与分支配置；切换环境后下方表单编辑所选环境，凭据也按环境独立保存">
+              <div className="input-with-button">
+                <select aria-label="发布环境" value={activeEnvironmentId} onChange={(event) => switchEnvironment(event.target.value)}>
+                  <option value={DEFAULT_ENVIRONMENT_ID}>默认环境</option>
+                  {environments.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
+                </select>
+                <button className="button secondary" disabled={busy} title="复制当前环境的服务器配置，新增一个环境" onClick={addEnvironment}>添加环境</button>
+              </div>
+            </Field>
+            {activeEnvironment && <Field label="环境名称" hint="显示在发布按钮旁的环境选择器和发布确认弹窗中；保存时校验不重复"><input value={activeEnvironment.name} onChange={(event) => renameEnvironment(event.target.value)} /></Field>}
+          </div>
+          {activeEnvironment && <div className="mode-note"><span className="dot green" /><span className="mode-note-text">正在编辑环境「{activeEnvironment.name}」，<button className="text-button" onClick={removeEnvironment}>删除此环境</button>（保存配置后生效；默认环境不可删除）</span></div>}
+          <div className="two-columns">
+            <Field label="主机 / IP"><input value={server.host} placeholder="192.168.1.20" onChange={(event) => updateActiveServer((current) => ({ ...current, host: event.target.value }))} /></Field>
+            <Field label="端口"><input type="number" min="1" max="65535" value={server.port} onChange={(event) => updateActiveServer((current) => ({ ...current, port: Number(event.target.value) }))} /></Field>
           </div>
           <div className="two-columns">
-            <Field label="用户名"><input value={config.server.username} placeholder="deploy" onChange={(event) => updateConfig((previous) => ({ ...previous, server: { ...previous.server, username: event.target.value } }))} /></Field>
-            <Field label="认证方式"><select value={auth.type} onChange={(event) => updateConfig((previous) => ({ ...previous, server: { ...previous.server, authentication: event.target.value === 'password' ? { type: 'password', savePassword: false, hasSavedCredential: false } : { type: 'privateKey', savePassword: false, hasSavedCredential: false } } }))}><option value="password">密码</option><option value="privateKey">私钥</option></select></Field>
+            <Field label="用户名"><input value={server.username} placeholder="deploy" onChange={(event) => updateActiveServer((current) => ({ ...current, username: event.target.value }))} /></Field>
+            <Field label="认证方式"><select value={auth.type} onChange={(event) => updateActiveServer((current) => ({ ...current, authentication: event.target.value === 'password' ? { type: 'password', savePassword: false, hasSavedCredential: false } : { type: 'privateKey', savePassword: false, hasSavedCredential: false } }))}><option value="password">密码</option><option value="privateKey">私钥</option></select></Field>
           </div>
           {auth.type === 'password' ? <div className="field-with-toggle">
             <Field label="SSH 密码" hint={auth.hasSavedCredential ? '已保存加密密码；留空表示沿用已保存密码' : '留空则只使用当前任务输入'}><div className="input-with-button"><input type={showPassword ? 'text' : 'password'} value={credentials.password || ''} autoComplete="off" onChange={(event) => setCredentials((previous) => ({ ...previous, password: event.target.value }))} /><button type="button" className="button secondary" aria-label={showPassword ? '隐藏密码' : '显示密码'} onClick={() => setShowPassword((v) => !v)}><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg></button></div></Field>
@@ -849,27 +1003,28 @@ export function App(): JSX.Element {
             <Field label="私钥口令（可选）"><div className="input-with-button"><input type={showPassword ? 'text' : 'password'} value={credentials.passphrase || ''} autoComplete="off" onChange={(event) => setCredentials((previous) => ({ ...previous, passphrase: event.target.value }))} /><button type="button" className="button secondary" aria-label={showPassword ? '隐藏密码' : '显示密码'} onClick={() => setShowPassword((v) => !v)}><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg></button></div></Field>
             {saveCredentialsToggle}
           </div></>}
-          <Field label="远程发布目录" hint="必须是绝对路径，例如 /home/mes-sass/mes.bc"><input value={config.server.remotePath} placeholder="/home/mes-sass/mes.bc" onChange={(event) => updateConfig((previous) => ({ ...previous, server: { ...previous.server, remotePath: event.target.value } }))} /></Field>
-          {config.project.type === 'reactNative' && <Field label="APK 下载地址（可选）" hint="APK 对外可访问的完整 URL；发布成功后用于生成下载二维码，取决于服务器 Web 服务配置，需显式填写"><input value={config.server.downloadUrl || ''} placeholder="http://192.168.1.20:8080/apk/app-release.apk" onChange={(event) => updateConfig((previous) => ({ ...previous, server: { ...previous.server, downloadUrl: event.target.value.trim() || undefined } }))} /></Field>}
-          <Field label="服务器主机指纹" hint="首次测试连接后确认并保存，防止连接到伪装服务器"><div className="input-with-button"><input className="fingerprint-input" value={config.server.hostFingerprint || ''} placeholder="SHA256:..." onChange={(event) => updateConfig((previous) => ({ ...previous, server: { ...previous.server, hostFingerprint: event.target.value || undefined } }))} /><button className="button secondary" onClick={() => { if (config.server.hostFingerprint) { void navigator.clipboard.writeText(config.server.hostFingerprint); } else { void testSsh(); } }}>{config.server.hostFingerprint ? <><Icon name="copy" size={13} />复制</> : <><Icon name="shield" size={13} />测试连接</>}</button></div></Field>
-          {pendingFingerprint && <div className="fingerprint-confirm"><span>检测到指纹：{pendingFingerprint}</span><button className="button secondary" onClick={() => { updateConfig((previous) => ({ ...previous, server: { ...previous.server, hostFingerprint: pendingFingerprint } })); setTrustUnknownHost(false); setPendingFingerprint(''); }}>信任并保存此指纹</button></div>}
+          <Field label="远程发布目录" hint="必须是绝对路径；不同环境的目录必须不同，否则发布会互相覆盖"><input value={server.remotePath} placeholder="/home/mes-sass/mes.bc" onChange={(event) => updateActiveServer((current) => ({ ...current, remotePath: event.target.value }))} /></Field>
+          {config.project.type === 'reactNative' && <Field label="APK 下载地址（可选）" hint="APK 对外可访问的完整 URL；发布成功后用于生成下载二维码，取决于服务器 Web 服务配置，需显式填写"><input value={server.downloadUrl || ''} placeholder="http://192.168.1.20:8080/apk/app-release.apk" onChange={(event) => updateActiveServer((current) => ({ ...current, downloadUrl: event.target.value.trim() || undefined }))} /></Field>}
+          <Field label="服务器主机指纹" hint="首次测试连接后确认并保存，防止连接到伪装服务器"><div className="input-with-button"><input className="fingerprint-input" value={server.hostFingerprint || ''} placeholder="SHA256:..." onChange={(event) => updateActiveServer((current) => ({ ...current, hostFingerprint: event.target.value || undefined }))} /><button className="button secondary" onClick={() => { if (server.hostFingerprint) { void navigator.clipboard.writeText(server.hostFingerprint); } else { void testSsh(); } }}>{server.hostFingerprint ? <><Icon name="copy" size={13} />复制</> : <><Icon name="shield" size={13} />测试连接</>}</button></div></Field>
+          {pendingFingerprint && <div className="fingerprint-confirm"><span>检测到指纹：{pendingFingerprint}</span><button className="button secondary" onClick={() => { updateActiveServer((current) => ({ ...current, hostFingerprint: pendingFingerprint })); setTrustUnknownHost(false); setPendingFingerprint(''); }}>信任并保存此指纹</button></div>}
           <label className="checkbox-row"><input type="checkbox" checked={trustUnknownHost} onChange={(event) => setTrustUnknownHost(event.target.checked)} /><span>本次允许未保存的主机指纹（仅建议首次测试，确认后请保存指纹）</span></label>
         </section>
 
         <section className="card deploy-card">
           <SectionTitle number="04" title="发布策略与健康检查" subtitle={inplaceDeployment ? '上传包到发布目录内，校验后叠加解压；同名文件会覆盖，旧文件和历史包会保留，健康检查失败无法精确自动回滚。' : '上传 tar.gz，远端校验后以临时目录切换，健康检查失败自动回滚。'} icon="send" />
+          {activeEnvironment && <Toggle label="覆盖部署选项（当前环境）" hint="开启后此环境可独立设置保留版本数、健康检查、重启命令与发布确认；关闭则沿用共享配置。" checked={deployOverrideActive} onChange={toggleDeploymentOverride} />}
           <div className="two-columns">
-            <Field label="替换策略"><select value={config.deployment.strategy} onChange={(event) => { const strategy = event.target.value as PublicDeployConfig['deployment']['strategy']; updateConfig((previous) => ({ ...previous, deployment: { ...previous.deployment, strategy, keepReleases: strategy === 'inplace' ? Math.max(2, previous.deployment.keepReleases) : previous.deployment.keepReleases } })); }}><option value="replace">安全替换（推荐）</option><option value="atomic">原子切换</option><option value="merge">合并到现有目录</option><option value="inplace">原地解压（叠加解压、保留压缩包）</option></select></Field>
-            <Field label={inplaceDeployment ? '保留压缩包个数（含本次）' : '保留历史版本数'}><input type="number" min={inplaceDeployment ? 2 : 0} value={inplaceDeployment ? Math.max(2, config.deployment.keepReleases) : config.deployment.keepReleases} onChange={(event) => updateConfig((previous) => ({ ...previous, deployment: { ...previous.deployment, keepReleases: previous.deployment.strategy === 'inplace' ? Math.max(2, Number(event.target.value)) : Number(event.target.value) } }))} /></Field>
+            <Field label="替换策略" hint={activeEnvironment ? '替换策略为共享配置，各环境共用，不单独覆盖' : undefined}><select value={config.deployment.strategy} disabled={Boolean(activeEnvironment)} onChange={(event) => { const strategy = event.target.value as PublicDeployConfig['deployment']['strategy']; updateConfig((previous) => ({ ...previous, deployment: { ...previous.deployment, strategy, keepReleases: strategy === 'inplace' ? Math.max(2, previous.deployment.keepReleases) : previous.deployment.keepReleases } })); }}><option value="replace">安全替换（推荐）</option><option value="atomic">原子切换</option><option value="merge">合并到现有目录</option><option value="inplace">原地解压（叠加解压、保留压缩包）</option></select></Field>
+            <Field label={inplaceDeployment ? '保留压缩包个数（含本次）' : '保留历史版本数'}><input type="number" min={inplaceDeployment ? 2 : 0} value={inplaceDeployment ? Math.max(2, deployment.keepReleases) : deployment.keepReleases} onChange={(event) => { const keepReleases = deployment.strategy === 'inplace' ? Math.max(2, Number(event.target.value)) : Number(event.target.value); if (deployOverrideActive) updateDeploymentOverrides((overrides) => ({ ...overrides, keepReleases })); else updateConfig((previous) => ({ ...previous, deployment: { ...previous.deployment, keepReleases } })); }} /></Field>
           </div>
           {config.project.type === 'nextjs' && resolveNextjsOutputMode(config.project) === 'standalone' && <Field label="远程服务重启命令" hint="发布目录切换后通过 SSH 执行，用于重启 Node 服务；例如：cd /srv/app && pm2 restart app。健康检查失败回滚后会再次执行以恢复旧版本">
-            <input value={config.deployment.remoteRestartCommand || ''} placeholder="pm2 restart powercare" onChange={(event) => updateConfig((previous) => ({ ...previous, deployment: { ...previous.deployment, remoteRestartCommand: event.target.value || undefined } }))} />
+            <input value={deployment.remoteRestartCommand || ''} placeholder="pm2 restart powercare" onChange={(event) => { const remoteRestartCommand = event.target.value || undefined; if (deployOverrideActive) updateDeploymentOverrides((overrides) => ({ ...overrides, remoteRestartCommand })); else updateConfig((previous) => ({ ...previous, deployment: { ...previous.deployment, remoteRestartCommand } })); }} />
           </Field>}
-          <Toggle label="启用发布后健康检查" checked={config.deployment.healthCheck.enabled} onChange={(checked) => updateConfig((previous) => ({ ...previous, deployment: { ...previous.deployment, healthCheck: { ...previous.deployment.healthCheck, enabled: checked } } }))} />
-          {config.deployment.healthCheck.enabled && <div className="two-columns"><Field label="检查 URL"><input value={config.deployment.healthCheck.url || ''} placeholder="https://example.com/health" onChange={(event) => updateConfig((previous) => ({ ...previous, deployment: { ...previous.deployment, healthCheck: { ...previous.deployment.healthCheck, url: event.target.value } } }))} /></Field><Field label="预期 HTTP 状态"><input type="number" value={config.deployment.healthCheck.expectedStatus} onChange={(event) => updateConfig((previous) => ({ ...previous, deployment: { ...previous.deployment, healthCheck: { ...previous.deployment.healthCheck, expectedStatus: Number(event.target.value) } } }))} /></Field></div>}
-          <Toggle label="发布前需输入配置名称确认" hint="开启后每次点击发布都要完整输入配置名称才会执行；建议生产环境配置开启，防止误发。" checked={Boolean(config.deployment.requireDeployConfirm)} onChange={(checked) => updateConfig((previous) => ({ ...previous, deployment: { ...previous.deployment, requireDeployConfirm: checked || undefined } }))} />
-          <Field label="发布说明（可选）" hint="本次更新内容，例如：更新：1. xxx 2. xxx。会随版本固化，回滚列表里可看到每个版本当时填的说明；按配置自动记忆上次内容">
-            <textarea value={releaseNotes} rows={3} placeholder={'更新：1. 修复xx页面样式\n     2. 新增xx导出功能'} onChange={(event) => { const value = event.target.value; setReleaseNotes(value); try { localStorage.setItem(`fe-deployer.notes.${config.id}`, value); } catch { /* 忽略存储失败 */ } }} />
+          <Toggle label="启用发布后健康检查" checked={deployment.healthCheck.enabled} onChange={(checked) => { if (deployOverrideActive) updateDeploymentOverrides((overrides) => ({ ...overrides, healthCheck: { ...(overrides.healthCheck ?? config.deployment.healthCheck), enabled: checked } })); else updateConfig((previous) => ({ ...previous, deployment: { ...previous.deployment, healthCheck: { ...previous.deployment.healthCheck, enabled: checked } } })); }} />
+          {deployment.healthCheck.enabled && <div className="two-columns"><Field label="检查 URL"><input value={deployment.healthCheck.url || ''} placeholder="https://example.com/health" onChange={(event) => { const url = event.target.value; if (deployOverrideActive) updateDeploymentOverrides((overrides) => ({ ...overrides, healthCheck: { ...(overrides.healthCheck ?? config.deployment.healthCheck), url } })); else updateConfig((previous) => ({ ...previous, deployment: { ...previous.deployment, healthCheck: { ...previous.deployment.healthCheck, url } } })); }} /></Field><Field label="预期 HTTP 状态"><input type="number" value={deployment.healthCheck.expectedStatus} onChange={(event) => { const expectedStatus = Number(event.target.value); if (deployOverrideActive) updateDeploymentOverrides((overrides) => ({ ...overrides, healthCheck: { ...(overrides.healthCheck ?? config.deployment.healthCheck), expectedStatus } })); else updateConfig((previous) => ({ ...previous, deployment: { ...previous.deployment, healthCheck: { ...previous.deployment.healthCheck, expectedStatus } } })); }} /></Field></div>}
+          <Toggle label="发布前需输入配置名称确认" hint="开启后每次点击发布都要完整输入配置名称才会执行；建议正式环境开启，防止误发。可按环境独立覆盖。" checked={Boolean(deployment.requireDeployConfirm)} onChange={(checked) => { const requireDeployConfirm = checked || undefined; if (deployOverrideActive) updateDeploymentOverrides((overrides) => ({ ...overrides, requireDeployConfirm })); else updateConfig((previous) => ({ ...previous, deployment: { ...previous.deployment, requireDeployConfirm } })); }} />
+          <Field label="发布说明（可选）" hint="本次更新内容，例如：更新：1. xxx 2. xxx。会随版本固化，回滚列表里可看到每个版本当时填的说明；按配置和环境自动记忆上次内容">
+            <textarea value={releaseNotes} rows={3} placeholder={'更新：1. 修复xx页面样式\n     2. 新增xx导出功能'} onChange={(event) => { const value = event.target.value; setReleaseNotes(value); try { localStorage.setItem(environmentNotesKey(config.id, activeEnvironmentId), value); } catch { /* 忽略存储失败 */ } }} />
           </Field>
           <div className="action-row"><button className="button secondary" disabled={busy || !isDirty} onClick={discardChanges}>放弃临时修改</button><button className={`button secondary${isDirty ? ' warning-pulse' : ''}`} disabled={busy} onClick={() => void saveConfig()}>保存配置</button></div>
           {isDirty && <div className="unsaved">● 当前有未保存的临时修改</div>}
@@ -881,7 +1036,7 @@ export function App(): JSX.Element {
           const info = parseLogLine(line);
           return <div className={`log-line${info.className}`} key={`${index}-${line}`}>{info.tag && <span className="log-tag">{info.tag}</span>}{info.message}</div>;
         }) : <div className="log-empty"><Icon name="terminal" size={20} /><span>任务日志会显示在这里</span></div>}</div></div>
-        <div className="card checklist-card"><div className="card-heading"><div><span className="eyebrow">SAFE FLOW</span><h2>发布检查点</h2></div></div><ChecklistItem ok={Boolean(config.project.directory)} text="项目目录已配置" /><ChecklistItem ok={Boolean(config.project.artifactDirectory)} text="产物目录已配置" /><ChecklistItem ok={inspection.isGitRepository || config.source.defaultRef === '' || config.source.refType === 'workspace'} text="分支模式可执行" /><ChecklistItem ok={Boolean(config.server.host && config.server.username && config.server.remotePath)} text="SSH 目标已配置" /><ChecklistItem ok={Boolean(config.server.hostFingerprint) || trustUnknownHost} text="主机指纹已确认" /></div>
+        <div className="card checklist-card"><div className="card-heading"><div><span className="eyebrow">SAFE FLOW</span><h2>发布检查点</h2></div></div><ChecklistItem ok={Boolean(config.project.directory)} text="项目目录已配置" /><ChecklistItem ok={Boolean(config.project.artifactDirectory)} text="产物目录已配置" /><ChecklistItem ok={inspection.isGitRepository || source.defaultRef === '' || source.refType === 'workspace'} text="分支模式可执行" /><ChecklistItem ok={Boolean(server.host && server.username && server.remotePath)} text={`SSH 目标已配置${activeEnvironment ? `（${activeEnvironment.name}）` : ''}`} /><ChecklistItem ok={Boolean(server.hostFingerprint) || trustUnknownHost} text="主机指纹已确认" /></div>
       </section>
 
       <div className="sticky-execution-bar">
@@ -904,6 +1059,10 @@ export function App(): JSX.Element {
         </div>
         <div className="execution-actions">
           {deploying && <button className="button danger" onClick={() => void cancelDeploy()}>取消任务</button>}
+          {environments.length > 0 && <select aria-label="发布环境" className="env-deploy-select" value={activeEnvironmentId} disabled={busy || deploying} title="选择本次发布的目标环境" onChange={(event) => switchEnvironment(event.target.value)}>
+            <option value={DEFAULT_ENVIRONMENT_ID}>默认环境</option>
+            {environments.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
+          </select>}
           <button className="button secondary" disabled={busy || deploying} title="把远端发布目录切换回保留的历史版本（数据以远端实际保留内容为准）" onClick={() => void openRollbackDialog()}><Icon name="refresh" size={13} />回滚到历史版本</button>
           <button className="button secondary" disabled={busy || deploying} title="查看当前线上版本到目标版本之间的提交列表" onClick={() => void openPreview()}><Icon name="git-branch" size={13} />预览发布内容</button>
           {usesCurrentWorkspace && <label className={`skip-build-toggle${skipBuild ? ' checked' : ''}`} title="不安装依赖、不执行构建命令，直接把项目里现有的构建产物打包上传发布；仅本次生效，不会写入配置文件。需要先把本地代码构建好。">
@@ -922,9 +1081,10 @@ export function App(): JSX.Element {
           <p className="modal-message">此配置已开启发布确认。请核对目标信息，并完整输入配置名称后才能执行发布。</p>
           <ul className="deploy-confirm-list">
             <li><span>配置</span><strong>{config.displayName}</strong></li>
-            <li><span>发布目标</span><strong>{config.source.refType === 'workspace' ? '当前工作区' : config.source.defaultRef || '当前分支'}</strong></li>
-            <li><span>服务器</span><strong>{config.server.host}:{config.server.port}</strong></li>
-            <li><span>远程目录</span><strong>{config.server.remotePath || '（未填写）'}</strong></li>
+            <li><span>环境</span><strong>{activeEnvironment ? activeEnvironment.name : '默认环境'}</strong></li>
+            <li><span>发布目标</span><strong>{source.refType === 'workspace' ? '当前工作区' : source.defaultRef || '当前分支'}</strong></li>
+            <li><span>服务器</span><strong>{server.host}:{server.port}</strong></li>
+            <li><span>远程目录</span><strong>{server.remotePath || '（未填写）'}</strong></li>
           </ul>
           <form onSubmit={(event) => { event.preventDefault(); confirmDeploy(); }}>
             <div className="field modal-field">
@@ -1214,6 +1374,13 @@ async function inspectProject(directory: string, setInspection: (value: ProjectI
 function splitArgs(value: string): string[] {
   const matches = value.match(/(?:[^\s"]+|"[^"]*")+/gu) || [];
   return matches.map((item) => item.replace(/^"|"$/g, ''));
+}
+
+/** 发布说明的 localStorage 记忆 key：按配置 + 环境隔离（默认环境不带环境后缀）。 */
+function environmentNotesKey(configId: string, environmentId: string): string {
+  return environmentId === DEFAULT_ENVIRONMENT_ID
+    ? `fe-deployer.notes.${configId}`
+    : `fe-deployer.notes.${configId}.${environmentId}`;
 }
 
 function getErrorMessage(error: unknown): string {

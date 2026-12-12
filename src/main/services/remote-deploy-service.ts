@@ -87,6 +87,8 @@ export interface RemoteDeployOptions {
   releaseId: string;
   requiredFile?: string;
   requiredFiles?: string[];
+  /** 发布排除文件（相对产物目录根）；replace/atomic 策略在解压后从旧版本复制回这些文件。 */
+  excludeFiles?: string[];
   commit?: string;
   branch?: string;
   releaseNotes?: string;
@@ -132,6 +134,8 @@ export class RemoteDeployService {
     const requiredFiles = (options.requiredFiles?.length ? options.requiredFiles : [options.requiredFile || 'index.html'])
       .map((file) => assertSafeRelativePath(file, '远程必需文件'));
     const requiredFile = requiredFiles[0] || 'index.html';
+    const excludeFiles = (options.excludeFiles ?? []).map((file) => file.trim()).filter(Boolean)
+      .map((file) => assertSafeRelativePath(file, '发布排除文件'));
     const safeRelease = options.releaseId.replace(/[^a-zA-Z0-9._-]/g, '-');
     const inplace = options.deployment.strategy === 'inplace';
     const controlRootPath = resolveControlRootPath(targetPath);
@@ -243,12 +247,17 @@ export class RemoteDeployService {
       }
 
       const script = versioned && releaseRootPath && releasePath
-          ? buildVersionedPrepareScript({ packagePath, checksumPath, stagePath: stagePath || '', releasePath, releaseId: safeRelease, artifactSha256: options.artifact.sha256, requiredFile, requiredFiles, releaseReused })
+          ? buildVersionedPrepareScript({ packagePath, checksumPath, stagePath: stagePath || '', releasePath, releaseId: safeRelease, artifactSha256: options.artifact.sha256, requiredFile, requiredFiles, releaseReused, preserve: excludeFiles.length ? { sourcePath: targetPath, files: excludeFiles } : undefined })
             : options.deployment.strategy === 'merge'
             ? buildMergePrepareScript({ packagePath, checksumPath, stagePath: stagePath || '', targetPath, requiredFile, requiredFiles })
-          : buildPrepareScript({ packagePath, checksumPath, stagePath: stagePath || '', requiredFile, requiredFiles });
+          : buildPrepareScript({ packagePath, checksumPath, stagePath: stagePath || '', requiredFile, requiredFiles, preserve: excludeFiles.length ? { sourcePath: targetPath, files: excludeFiles } : undefined });
       const result = await options.connection.exec(script, options.signal);
       if (result.code !== 0) throw new Error(`远程校验或解压失败：${result.stderr || result.stdout}`);
+      for (const line of result.stdout.split('\n')) {
+        if (line.startsWith('FE_DEPLOYER_PRESERVE_MISSING ')) {
+          options.onMessage?.(`提示：远端没有旧文件「${line.slice('FE_DEPLOYER_PRESERVE_MISSING '.length)}」可保留（首次发布或此前未上传过），发布目录中将不存在该文件`);
+        }
+      }
       const prepared = { ...state, releaseReused, phase: 'prepared' as const };
       await writeManifest(options.connection, manifestPath, manifestForPreparedState(prepared), options.signal);
       return prepared;

@@ -4,9 +4,9 @@ import { fireEvent, render, screen, waitFor, within } from '@testing-library/rea
 import { App } from '../src/renderer/App';
 import { DEFAULT_CONFIG } from '../src/shared/config-schema';
 import type { FeDeployerApi } from '../src/shared/ipc-types';
-import type { RecoverySession } from '../src/shared/config-types';
+import type { PublicDeployConfig, RecoverySession } from '../src/shared/config-types';
 
-function publicConfig(id: string, directory: string) {
+function publicConfig(id: string, directory: string): PublicDeployConfig {
   const config = structuredClone(DEFAULT_CONFIG);
   return {
     ...config,
@@ -17,7 +17,7 @@ function publicConfig(id: string, directory: string) {
       ...config.server,
       authentication: { ...config.server.authentication, hasSavedCredential: false },
     },
-  };
+  } as PublicDeployConfig;
 }
 
 function installApi(
@@ -189,7 +189,7 @@ describe('App configuration state', () => {
     const dialog = await screen.findByRole('dialog', { name: '预览发布内容' });
     expect(await within(dialog).findByText('修复登录页样式')).toBeInTheDocument();
     expect(within(dialog).getByText('aaaaaaa')).toBeInTheDocument();
-    expect(window.feDeployer.deploy.preview).toHaveBeenCalledWith(one, {}, false);
+    expect(window.feDeployer.deploy.preview).toHaveBeenCalledWith(one, {}, false, undefined);
 
     // 指针缺失时降级展示目标版本
     preview.mockResolvedValue({ target: { name: 'main', commit: toCommit }, commits: [], dirty: false });
@@ -246,7 +246,7 @@ describe('App configuration state', () => {
 
     fireEvent.click(within(dialog).getByRole('button', { name: '切换到此版本' }));
     fireEvent.click(within(dialog).getByRole('button', { name: '确认回滚' }));
-    await waitFor(() => expect(window.feDeployer.deploy.rollbackTo).toHaveBeenCalledWith(one, {}, false, 'rel-old', 'release'));
+    await waitFor(() => expect(window.feDeployer.deploy.rollbackTo).toHaveBeenCalledWith(one, {}, false, 'rel-old', 'release', undefined));
     // 回滚成功：出现结果提示；刷新后的列表中 rel-old 成为当前版本（badge），rel-new 重新可切换。
     await waitFor(() => expect(screen.getByText('已切换到历史版本 rel-old')).toBeInTheDocument());
     await waitFor(() => expect(within(dialog).getAllByText('当前版本')).toHaveLength(1));

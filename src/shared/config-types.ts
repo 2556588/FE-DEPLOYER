@@ -66,6 +66,12 @@ export interface ProjectConfig {
   build: CommandSpec;
   artifactDirectory: string;
   requiredFiles: string[];
+  /**
+   * 发布时从打包内容中排除的文件（相对产物目录根，支持 * 通配符），
+   * 例如 settings.json：环境相关运行时配置保留在服务器上，每次发布不覆盖。
+   * replace/atomic 策略会在远端解压后自动从上一版本复制这些文件到新目录。
+   */
+  excludeFiles?: string[];
   nodeVersion?: string;
 }
 
@@ -114,6 +120,22 @@ export interface DeploymentConfig {
   requireDeployConfirm?: boolean;
 }
 
+/**
+ * 单配置多环境：一个环境 = 独立的 server 副本 + 可选的 source/deployment 覆盖项。
+ * 未填的覆盖字段沿用配置顶层的共享配置；凭据（加密密码/私钥）随各环境的 authentication 独立保存。
+ */
+export interface DeployEnvironment {
+  /** 稳定标识（发布历史、凭据挂靠）；配置文件内唯一。 */
+  id: string;
+  /** 展示名，例如：测试 / 正式；配置文件内唯一。 */
+  name: string;
+  server: ServerConfig;
+  /** 覆盖共享 source：目标分支/引用类型/引用白名单。 */
+  sourceOverrides?: Partial<Pick<SourceConfig, 'refType' | 'defaultRef' | 'allowedRefs'>>;
+  /** 覆盖共享 deployment：健康检查、重启命令、发布确认、历史版本保留数。 */
+  deploymentOverrides?: Partial<Pick<DeploymentConfig, 'healthCheck' | 'remoteRestartCommand' | 'requireDeployConfirm' | 'keepReleases'>>;
+}
+
 export interface StoredDeployConfig {
   $schema?: string;
   schemaVersion: number;
@@ -124,7 +146,15 @@ export interface StoredDeployConfig {
   project: ProjectConfig;
   server: ServerConfig;
   deployment: DeploymentConfig;
+  /** 附加环境列表；顶层 server/deployment 充当「默认环境」。 */
+  environments?: DeployEnvironment[];
   extensions?: Record<string, unknown>;
+}
+
+export interface PublicDeployEnvironment extends Omit<DeployEnvironment, 'server'> {
+  server: Omit<ServerConfig, 'authentication'> & {
+    authentication: PublicServerAuthentication;
+  };
 }
 
 export interface PublicServerAuthentication {
@@ -133,10 +163,11 @@ export interface PublicServerAuthentication {
   hasSavedCredential: boolean;
 }
 
-export interface PublicDeployConfig extends Omit<StoredDeployConfig, 'server'> {
+export interface PublicDeployConfig extends Omit<StoredDeployConfig, 'server' | 'environments'> {
   server: Omit<ServerConfig, 'authentication'> & {
     authentication: PublicServerAuthentication;
   };
+  environments?: PublicDeployEnvironment[];
 }
 
 export interface RuntimeCredentials {
@@ -268,6 +299,9 @@ export interface DeploymentResult {
   message: string;
   /** 用户在发布前手填的更新说明，随版本固化到远端 manifest 与本地历史。 */
   releaseNotes?: string;
+  /** 本次发布使用的环境（单配置多环境）；默认环境为空。 */
+  environmentId?: string;
+  environmentName?: string;
   artifact?: ArtifactInfo;
   branch?: string;
   commit?: string;
@@ -281,6 +315,9 @@ export interface DeploymentHistoryRecord {
   message: string;
   /** 用户手填的更新说明。 */
   releaseNotes?: string;
+  /** 发布环境（单配置多环境）；缺省表示默认环境。 */
+  environmentId?: string;
+  environmentName?: string;
   branch?: string;
   commit?: string;
   artifact?: {

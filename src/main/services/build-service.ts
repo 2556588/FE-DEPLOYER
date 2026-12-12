@@ -9,6 +9,7 @@ import type {
   ProjectConfig,
 } from '../../shared/config-types';
 import { UserFacingError } from '../../shared/errors';
+import { matchesExcludePattern } from '../../shared/deploy-environments';
 import { resolveInside, safeFileName } from '../../shared/path-utils';
 import { CommandRunner, formatCommand } from './command-runner';
 import type { GitService } from './git-service';
@@ -189,7 +190,7 @@ export class BuildService {
 
   async validateArtifact(project: ProjectConfig, maxBytes: number, signal?: AbortSignal): Promise<{ outputDirectory: string; sizeBytes: number }> {
     const outputDirectory = resolveInside(path.resolve(project.directory), project.artifactDirectory, '产物目录');
-    return this.validateArtifactDirectory(outputDirectory, project.requiredFiles, maxBytes, signal);
+    return this.validateArtifactDirectory(outputDirectory, project.requiredFiles, maxBytes, signal, { excludeFiles: project.excludeFiles });
   }
 
   /**
@@ -238,8 +239,17 @@ export class BuildService {
     const publicDirectory = path.join(projectDirectory, 'public');
     if (await exists(publicDirectory)) {
       onProgress?.('合并 public 目录到发布目录');
+      const excludePatterns = (project.excludeFiles ?? []).map((file) => file.trim()).filter(Boolean);
+      const publicCopyFilter = excludePatterns.length
+        ? (sourcePath: string): boolean => {
+          // excludeFiles 相对发布目录根；public 目录的内容落在 payload 的 public/ 下。
+          const relative = path.relative(publicDirectory, sourcePath).replaceAll('\\', '/');
+          if (!relative || relative.startsWith('..')) return true;
+          return !excludePatterns.some((pattern) => matchesExcludePattern(`public/${relative}`, pattern) || matchesExcludePattern(relative, pattern));
+        }
+        : undefined;
       await withProgressHeartbeat(
-        () => fs.cp(publicDirectory, path.join(payloadDirectory, 'public'), { recursive: true }),
+        () => fs.cp(publicDirectory, path.join(payloadDirectory, 'public'), { recursive: true, ...(publicCopyFilter ? { filter: publicCopyFilter } : {}) }),
         onProgress,
         '复制 public 目录仍在进行',
       );
@@ -253,7 +263,7 @@ export class BuildService {
     requiredFiles: string[],
     maxBytes: number,
     signal?: AbortSignal,
-    options: { allowSymlinks?: boolean } = {},
+    options: { allowSymlinks?: boolean; excludeFiles?: string[] } = {},
   ): Promise<{ outputDirectory: string; sizeBytes: number }> {
     throwIfCancelled(signal);
     const stat = await fs.stat(outputDirectory).catch(() => undefined);
@@ -271,7 +281,7 @@ export class BuildService {
       throwIfCancelled(signal);
       if (!requiredStat?.isFile()) throw new Error(`产物目录缺少必需文件：${requiredFile}`);
     }
-    const sizeBytes = await directorySize(outputDirectory, signal);
+    const sizeBytes = await directorySize(outputDirectory, signal, options.excludeFiles ?? []);
     throwIfCancelled(signal);
     if (sizeBytes > maxBytes) throw new Error(`构建产物大小 ${sizeBytes} 字节超过限制 ${maxBytes} 字节`);
     return { outputDirectory, sizeBytes };
@@ -445,15 +455,17 @@ async function resolveYarnInstallFlag(directory: string): Promise<'--immutable' 
   return '--frozen-lockfile';
 }
 
-async function directorySize(directory: string, signal?: AbortSignal): Promise<number> {
+async function directorySize(directory: string, signal?: AbortSignal, excludeFiles: string[] = [], relativePrefix = ''): Promise<number> {
   throwIfCancelled(signal);
   const entries = await fs.readdir(directory, { withFileTypes: true });
   let total = 0;
   for (const entry of entries) {
     throwIfCancelled(signal);
-    const item = path.join(directory, entry.name);
-    if (entry.isDirectory()) total += await directorySize(item, signal);
+    const relativePath = relativePrefix ? `${relativePrefix}/${entry.name}` : entry.name;
+    if (entry.isDirectory()) total += await directorySize(path.join(directory, entry.name), signal, excludeFiles, relativePath);
     else if (entry.isFile()) {
+      const item = path.join(directory, entry.name);
+      if (excludeFiles.length && excludeFiles.some((pattern) => matchesExcludePattern(relativePath, pattern))) continue;
       total += (await fs.stat(item)).size;
       throwIfCancelled(signal);
     }
