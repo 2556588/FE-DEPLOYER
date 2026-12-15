@@ -299,6 +299,9 @@ export interface DeploymentResult {
   message: string;
   /** 用户在发布前手填的更新说明，随版本固化到远端 manifest 与本地历史。 */
   releaseNotes?: string;
+  /** 本次发布使用的配置；用于本地发布历史按配置回查。 */
+  configId?: string;
+  configName?: string;
   /** 本次发布使用的环境（单配置多环境）；默认环境为空。 */
   environmentId?: string;
   environmentName?: string;
@@ -315,6 +318,9 @@ export interface DeploymentHistoryRecord {
   message: string;
   /** 用户手填的更新说明。 */
   releaseNotes?: string;
+  /** 发布使用的配置；旧记录（本版本之前）没有这两个字段。 */
+  configId?: string;
+  configName?: string;
   /** 发布环境（单配置多环境）；缺省表示默认环境。 */
   environmentId?: string;
   environmentName?: string;

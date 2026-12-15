@@ -89,6 +89,8 @@ export interface RemoteDeployOptions {
   requiredFiles?: string[];
   /** 发布排除文件（相对产物目录根）；replace/atomic 策略在解压后从旧版本复制回这些文件。 */
   excludeFiles?: string[];
+  /** 解压后的发布内容体积（字节，产物目录未压缩大小）；用于上传前磁盘空间预检，缺省按发布包大小 2 倍估算。 */
+  extractedSizeBytes?: number;
   commit?: string;
   branch?: string;
   releaseNotes?: string;
@@ -189,6 +191,11 @@ export class RemoteDeployService {
     let releaseReused = false;
     const targetMutationStarted = false;
     let lockAcquired = false;
+    // 磁盘预检需求：上传包与解压内容会同时存在于同一文件系统，二者之和加 10% 余量。
+    const extractedBytes = options.extractedSizeBytes && options.extractedSizeBytes > 0
+      ? options.extractedSizeBytes
+      : options.artifact.sizeBytes * 2;
+    const requiredFreeBytes = Math.ceil((options.artifact.sizeBytes + extractedBytes) * 1.1);
     try {
       const preflight = await options.connection.exec(buildPreflightScript({
         targetPath,
@@ -203,6 +210,7 @@ export class RemoteDeployService {
         requiredFile,
         requiredFiles,
         strategy: options.deployment.strategy,
+        requiredFreeBytes,
       }), options.signal);
       // The preflight script emits this marker immediately after creating the
       // owner lock. If a later check fails, cleanup may release/delete only
@@ -217,11 +225,19 @@ export class RemoteDeployService {
         if (`${preflight.stdout}\n${preflight.stderr}`.includes('REMOTE_LOCK_HELD')) {
           throw new UserFacingError('remote-lock-held', buildLockHeldMessage(`${preflight.stdout}\n${preflight.stderr}`, controlRootPath));
         }
+        const diskMatch = /FE_DEPLOYER_DISK_INSUFFICIENT (\d+) (\d+)/u.exec(`${preflight.stdout}\n${preflight.stderr}`);
+        if (diskMatch) {
+          throw new UserFacingError('remote-disk-insufficient', `远端磁盘空间不足：发布目录所在文件系统可用约 ${formatBytes(Number(diskMatch[1]) * 1024)}，本次发布约需 ${formatBytes(Number(diskMatch[2]) * 1024)}（上传包 + 解压）。请清理控制目录中的旧版本或调低保留数量后重试`);
+        }
         throw new Error(`远程临时目录检查失败：${preflight.stderr || preflight.stdout}`);
       }
       lockAcquired = true;
       state.targetExisted = preflight.stdout.includes('FE_DEPLOYER_TARGET_EXISTS');
       releaseReused = preflight.stdout.includes('FE_DEPLOYER_RELEASE_EXISTS');
+      const diskFreeKb = parseDiskFreeKb(preflight.stdout);
+      if (diskFreeKb !== undefined) {
+        options.onMessage?.(`远端可用空间约 ${formatBytes(diskFreeKb * 1024)}，本次发布约需 ${formatBytes(requiredFreeBytes)}`);
+      }
       throwIfCancelled(options.signal);
       if (!releaseReused) {
         await options.connection.upload(options.artifact.archivePath, uploadPackagePath, options.onProgress, options.signal);
@@ -699,6 +715,23 @@ printf 'FE_DEPLOYER_LOCK_RELEASED\\n'`);
 
 function throwIfCancelled(signal: AbortSignal | undefined): void {
   if (signal?.aborted) throw new UserFacingError('cancelled', '操作已取消');
+}
+
+/** 从 preflight 输出解析远端可用空间（KB）；标记缺失或数值非法返回 undefined。 */
+export function parseDiskFreeKb(stdout: string): number | undefined {
+  const match = /^FE_DEPLOYER_DISK_FREE (\d+)$/mu.exec(stdout);
+  if (!match) return undefined;
+  const value = Number(match[1]);
+  return Number.isFinite(value) ? value : undefined;
+}
+
+/** 字节的人可读格式：不足 1 MB 用 KB 展示，其余用 MB/GB，保留一位小数。 */
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 KB';
+  if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  const mb = bytes / (1024 * 1024);
+  if (mb < 1024) return `${mb.toFixed(1)} MB`;
+  return `${(mb / 1024).toFixed(2)} GB`;
 }
 
 /** 解析 listReleases 脚本输出：模式、激活版本、current 指针、各版本 manifest、版本/历史包行。 */

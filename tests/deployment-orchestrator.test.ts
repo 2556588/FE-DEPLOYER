@@ -100,8 +100,10 @@ describe('DeploymentOrchestrator', () => {
       isRepository: async () => false,
       getStatus: async () => ({ currentCommit: '', detached: false, dirty: false, modifiedFiles: [], untrackedFiles: [], stagedFiles: [] }),
     } as unknown as GitService;
+    let capturedRemoteOptions: { extractedSizeBytes?: number } | undefined;
     const fakeRemote = {
-      prepare: async () => {
+      prepare: async (options: { extractedSizeBytes?: number }) => {
+        capturedRemoteOptions = options;
         events.push('remote-prepare-start');
         await new Promise<void>((resolve) => setTimeout(resolve, 10));
         events.push('remote-prepare-end');
@@ -132,6 +134,7 @@ describe('DeploymentOrchestrator', () => {
         remote: fakeRemote,
       }).execute({
         runtime: { config, credentials: { password: 'not-used-by-fake' } },
+        config: { id: 'parallel', name: 'Parallel' },
         onProgress: ({ phase, message }) => progressPhases.push({ phase, message }),
       });
 
@@ -139,6 +142,11 @@ describe('DeploymentOrchestrator', () => {
       expect(result.metrics?.phaseMs).toHaveProperty('packaging');
       expect(result.metrics?.artifactBytes).toBe(1);
       expect(result.metrics?.dependencyCacheHit).toBe(false);
+      // 发布结果携带配置标识，本地历史按配置回查依赖这两个字段。
+      expect(result.configId).toBe('parallel');
+      expect(result.configName).toBe('Parallel');
+      // 磁盘预检需求依赖解压体积（产物目录未压缩大小）。
+      expect(capturedRemoteOptions?.extractedSizeBytes).toBe(1);
       expect(progressPhases.find(({ message }) => message === 'build-output')?.phase).toBe('building');
       expect(events.indexOf('remote-prepare-start')).toBeGreaterThanOrEqual(0);
       expect(events.indexOf('remote-prepare-start')).toBeLessThan(events.indexOf('local-restore-end'));

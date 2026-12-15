@@ -13,7 +13,10 @@
 ## 发布排除文件（2026-12-12 落地）
 - `project.excludeFiles`：tar filter + Next.js public cp filter + directorySize 排除；replace/atomic 在远端 prepare 脚本从旧 target 复制回来（FE_DEPLOYER_PRESERVE_MISSING 提示）。
 
+## 磁盘预检与发布历史（2026-12-15 落地）
+- 磁盘预检：preflight 脚本内 `df -Pk`（exit 78 + `FE_DEPLOYER_DISK_INSUFFICIENT` 标记），需求 = (包 + 解压体积)×1.1，df 缺失 fail-open；releaseReused 脚本内跳过。无新配置字段。
+- 本地发布历史：`DeploymentResult`/`DeploymentHistoryRecord` 有可选 `configId`/`configName`；渲染层弹窗组件 `HistoryModal.tsx`（自包含，不复用 App 内部 Icon/trapModalTab），入口按钮在底部执行栏「发布历史」。
+- 渲染层弹窗约定：全部内联/独立组件 + `trapModalTab` 焦点圈定 + backdrop/Escape 关闭；测试放 renderer-state.test.tsx（installApi mock 含 history.list）。
+
 ## 用户偏好
 - 先方案确认再改代码；喜欢分条编号反馈；先读截图再改 UI。
-EOF
-echo done

@@ -117,6 +117,7 @@ describe('path validation and remote scripts', () => {
         artifactSha256: 'checksum',
         requiredFile: 'index.html',
         strategy: 'replace',
+        requiredFreeBytes: 50 * 1024 * 1024,
       }),
       buildPreflightScript({
         targetPath: '/srv/site',
@@ -250,6 +251,32 @@ describe('path validation and remote scripts', () => {
     } finally {
       await fs.rm(directory, { recursive: true, force: true });
     }
+  });
+
+  it('injects the disk preflight requirement and keeps it disabled by default', () => {
+    const base = {
+      targetPath: '/srv/site',
+      controlRootPath: '/srv/.site.fe-deployer',
+      incomingDirectory: '/srv/.site.fe-deployer/incoming',
+      releaseRootPath: '/srv/.site.fe-deployer/releases',
+      releasePath: '/srv/.site.fe-deployer/releases/release',
+      lockPath: '/srv/.site.fe-deployer/lock',
+      lockOwner: 'owner',
+      artifactSha256: 'checksum',
+      requiredFile: 'index.html',
+      strategy: 'replace',
+    } as const;
+    const withCheck = buildPreflightScript({ ...base, requiredFreeBytes: 50 * 1024 * 1024 + 1 });
+    expect(withCheck).toContain('df -Pk');
+    expect(withCheck).toContain('required_free_kb=51201');
+    expect(withCheck).toContain('FE_DEPLOYER_DISK_INSUFFICIENT');
+    expect(withCheck).toContain('FE_DEPLOYER_DISK_FREE_UNKNOWN');
+    // 远端复用已有版本（RELEASE_EXISTS）时脚本内跳过磁盘检查。
+    expect(withCheck).toContain('release_reused=1');
+    expect(withCheck).toContain('[ "$release_reused" -ne 1 ]');
+    const withoutCheck = buildPreflightScript({ ...base });
+    expect(withoutCheck).toContain('required_free_kb=0');
+    expect(withoutCheck).toContain('df -Pk');
   });
 });
 

@@ -252,4 +252,54 @@ describe('App configuration state', () => {
     await waitFor(() => expect(within(dialog).getAllByText('当前版本')).toHaveLength(1));
     await waitFor(() => expect(within(dialog).getAllByRole('button', { name: '切换到此版本' })).toHaveLength(1));
   });
+
+  it('shows the local deploy history dialog with expandable event logs and filters', async () => {
+    const one = publicConfig('one', 'C:/one');
+    installApi([one], async () => one);
+    const listMock = window.feDeployer.history.list as unknown as { mockResolvedValue: (value: unknown) => unknown };
+    listMock.mockResolvedValue([
+      { sessionId: 's1', releaseId: 'rel-1', status: 'success', message: '构建、上传、解压和健康检查均已完成', configId: 'one', configName: 'one', branch: 'main', commit: 'a'.repeat(40), recordedAt: '2026-12-14T09:00:00.000Z', metrics: { phaseMs: { building: 30000, uploading: 15000 } }, artifact: { archiveName: 'main.tar.gz', sha256: 'a'.repeat(64), sizeBytes: 2048, releaseId: 'rel-1' }, events: ['[completed] 发布成功，本地分支和原有产物已恢复'] },
+      { sessionId: 's2', releaseId: 'rel-2', status: 'failed', message: '远程校验失败：checksum 不匹配', configId: 'one', configName: 'one', recordedAt: '2026-12-15T08:00:00.000Z' },
+      { sessionId: 's3', releaseId: 'rel-3', status: 'failed', message: '旧版本程序发布失败', recordedAt: '2026-12-13T08:00:00.000Z' },
+    ]);
+
+    render(<App />);
+    await screen.findByDisplayValue('C:/one');
+    fireEvent.click(screen.getByRole('button', { name: /发布历史/u }));
+
+    const dialog = await screen.findByRole('dialog', { name: '发布历史' });
+    expect(window.feDeployer.history.list).toHaveBeenCalled();
+    // 旧记录（无 configId）显示「未知配置」占位（行内与筛选下拉里都会出现该文案）
+    expect((await within(dialog).findAllByText('未知配置（旧版本程序发布）')).length).toBeGreaterThan(0);
+
+    // 展开第一条（success）记录：结果信息、阶段耗时与过程日志可见
+    const summaries = within(dialog).getAllByRole('button', { expanded: false });
+    fireEvent.click(summaries[0]!);
+    expect(within(dialog).getByText('构建、上传、解压和健康检查均已完成')).toBeInTheDocument();
+    expect(within(dialog).getByText('[completed] 发布成功，本地分支和原有产物已恢复')).toBeInTheDocument();
+    expect(within(dialog).getByText(/building 30 秒 \/ uploading 15 秒/u)).toBeInTheDocument();
+
+    // 仅看异常：成功记录被隐藏，剩余两条失败记录
+    fireEvent.click(within(dialog).getByLabelText(/仅看异常/u));
+    expect(within(dialog).getAllByText('失败')).toHaveLength(2);
+    expect(within(dialog).queryByText('成功')).not.toBeInTheDocument();
+
+    // 按配置筛选：s3（无 configId）被过滤掉
+    fireEvent.change(within(dialog).getByLabelText('按配置筛选'), { target: { value: 'one' } });
+    expect(within(dialog).getAllByText('失败')).toHaveLength(1);
+  });
+
+  it('shows an empty state when no local deployment history exists', async () => {
+    const one = publicConfig('one', 'C:/one');
+    installApi([one], async () => one);
+    const listMock = window.feDeployer.history.list as unknown as { mockResolvedValue: (value: unknown) => unknown };
+    listMock.mockResolvedValue([]);
+
+    render(<App />);
+    await screen.findByDisplayValue('C:/one');
+    fireEvent.click(screen.getByRole('button', { name: /发布历史/u }));
+
+    const dialog = await screen.findByRole('dialog', { name: '发布历史' });
+    expect(await within(dialog).findByText(/本地还没有发布记录/u)).toBeInTheDocument();
+  });
 });

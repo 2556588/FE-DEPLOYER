@@ -30,6 +30,8 @@ export function buildPreflightScript(options: {
   requiredFile: string;
   requiredFiles?: string[];
   strategy: DeploymentConfig['strategy'];
+  /** 上传 + 解压所需的最低可用空间（字节）；脚本按 KB 取整注入。0/缺省时不检查。 */
+  requiredFreeBytes?: number;
 }): string {
   if (!/^[a-zA-Z0-9._-]+$/u.test(options.lockOwner)) {
     throw new Error('远程锁所有者只能包含字母、数字、点、下划线和短横线');
@@ -55,15 +57,35 @@ test -d "$target"`
   const releaseCheck = options.releasePath
     ? `
 if [ -f ${marker} ] && [ "$(cat ${marker})" = ${shellQuote(options.artifactSha256)} ] && ${required}; then
+  release_reused=1
   printf 'FE_DEPLOYER_RELEASE_EXISTS\\n'
 fi`
     : '';
+  const requiredFreeKb = Number.isFinite(options.requiredFreeBytes) && (options.requiredFreeBytes ?? 0) > 0
+    ? Math.ceil((options.requiredFreeBytes as number) / 1024)
+    : 0;
+  // 磁盘预检：df -P 为 POSIX 固定列输出，busybox 兼容；df 缺失/失败时输出 UNKNOWN
+  // 继续（fail-open），不因探测能力阻断既有服务器。远端复用已有版本时跳过检查。
+  const diskCheck = `
+if [ "$release_reused" -ne 1 ] && [ "$required_free_kb" -gt 0 ]; then
+  avail_kb=$(df -Pk "$target_parent" 2>/dev/null | awk 'NR==2{print $4}') || avail_kb=''
+  if [ -z "$avail_kb" ]; then
+    printf '%s\\n' 'FE_DEPLOYER_DISK_FREE_UNKNOWN'
+  elif [ "$avail_kb" -lt "$required_free_kb" ]; then
+    printf 'FE_DEPLOYER_DISK_INSUFFICIENT %s %s\\n' "$avail_kb" "$required_free_kb" >&2
+    exit 78
+  else
+    printf 'FE_DEPLOYER_DISK_FREE %s\\n' "$avail_kb"
+  fi
+fi`;
   return `set -eu
 target=${target}
 target_parent=${targetParent}
 control_root=${controlRoot}
 lock=${lock}
 owner=${owner}
+required_free_kb=${requiredFreeKb}
+release_reused=0
 missing=0
 for capability in sh tar cut mkdir mv rm rmdir cp ln readlink ls cat; do
   if ! command -v "$capability" >/dev/null 2>&1; then
@@ -106,7 +128,7 @@ if ! mkdir -- "$lock" 2>/dev/null; then
 fi
 printf '%s\\n' "$owner" > "$lock/owner"
 printf '%s\\n' 'FE_DEPLOYER_LOCK_ACQUIRED'
-${targetCheck}${releaseCheck}
+${targetCheck}${releaseCheck}${diskCheck}
 if [ -e "$target" ] || [ -L "$target" ]; then printf '%s\\n' 'FE_DEPLOYER_TARGET_EXISTS'; fi
   printf 'FE_DEPLOYER_PREFLIGHT_OK\\n'`;
 }

@@ -135,6 +135,7 @@ export function registerIpcHandlers(dependencies: IpcDependencies): void {
         signal: controller.signal,
         trustUnknownHost: request.trustUnknownHost,
         releaseNotes: request.releaseNotes,
+        config: { id: request.config.id, name: request.config.displayName },
         environment: resolved.environment,
         skipBuild: request.skipBuild,
         onProgress: (progress) => {

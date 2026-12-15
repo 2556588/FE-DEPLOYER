@@ -40,6 +40,21 @@ describe('DeploymentHistoryService', () => {
     }
   });
 
+  it('keeps the source config id and name on the record for per-config filtering', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'fe-deployer-history-config-'));
+    try {
+      const service = new DeploymentHistoryService(path.join(root, 'history', 'deployments.json'));
+      const recorded = await service.record({ ...result(1), configId: 'mes-web-prod', configName: 'MES Web 生产环境' }, new Date('2026-01-01T00:00:00.000Z'));
+      expect(recorded.configId).toBe('mes-web-prod');
+      expect(recorded.configName).toBe('MES Web 生产环境');
+      const records = await service.list();
+      expect(records[0]?.configId).toBe('mes-web-prod');
+      expect(records[0]?.configName).toBe('MES Web 生产环境');
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
   it('redacts sensitive/local data and enforces the record limit', async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'fe-deployer-history-'));
     try {

@@ -24,6 +24,7 @@ import type {
   RuntimeCredentials,
 } from '../shared/config-types';
 import { BranchPicker } from './components/BranchPicker';
+import { HistoryModal, type HistoryDialogState } from './components/HistoryModal';
 
 export { BranchPicker } from './components/BranchPicker';
 
@@ -107,6 +108,7 @@ export function App(): JSX.Element {
   const [lastDeploy, setLastDeploy] = useState<LastDeployState | undefined>();
   const [previewDialog, setPreviewDialog] = useState<PreviewDialogState | undefined>();
   const [rollbackDialog, setRollbackDialog] = useState<RollbackDialogState | undefined>();
+  const [historyDialog, setHistoryDialog] = useState<HistoryDialogState | undefined>();
   const [releaseNotes, setReleaseNotes] = useState('');
   const [skipBuild, setSkipBuild] = useState(false);
   const [confirmDialog, setConfirmDialog] = useState<ConfirmDialogState | undefined>();
@@ -750,6 +752,17 @@ export function App(): JSX.Element {
     }
   };
 
+  /** 本地发布历史：只读用户数据目录里脱敏后的发布记录（最多 500 条 / 90 天）。 */
+  const openHistoryDialog = async (): Promise<void> => {
+    setHistoryDialog({ loading: true });
+    try {
+      const records = await window.feDeployer.history.list();
+      setHistoryDialog({ loading: false, records });
+    } catch (error) {
+      setHistoryDialog((previous) => previous ? { ...previous, loading: false, error: getErrorMessage(error) } : previous);
+    }
+  };
+
   const cancelDeploy = async (): Promise<void> => {
     if (!deploying) return;
     try {
@@ -1065,6 +1078,7 @@ export function App(): JSX.Element {
           </select>}
           <button className="button secondary" disabled={busy || deploying} title="把远端发布目录切换回保留的历史版本（数据以远端实际保留内容为准）" onClick={() => void openRollbackDialog()}><Icon name="refresh" size={13} />回滚到历史版本</button>
           <button className="button secondary" disabled={busy || deploying} title="查看当前线上版本到目标版本之间的提交列表" onClick={() => void openPreview()}><Icon name="git-branch" size={13} />预览发布内容</button>
+          <button className="button secondary" disabled={busy || deploying} title="查看本机的发布记录（状态、耗时与过程日志，只读）" onClick={() => void openHistoryDialog()}><Icon name="terminal" size={13} />发布历史</button>
           {usesCurrentWorkspace && <label className={`skip-build-toggle${skipBuild ? ' checked' : ''}`} title="不安装依赖、不执行构建命令，直接把项目里现有的构建产物打包上传发布；仅本次生效，不会写入配置文件。需要先把本地代码构建好。">
             <input type="checkbox" checked={skipBuild} disabled={busy || deploying} onChange={(event) => setSkipBuild(event.target.checked)} />
             <span>跳过构建</span>
@@ -1072,6 +1086,8 @@ export function App(): JSX.Element {
           <button className="button primary" disabled={busy} onClick={() => startDeploy()}><Icon name="send" size={14} />{deploying ? '任务执行中…' : skipBuildActive ? '跳过构建并发布' : '开始构建并发布'}</button>
         </div>
       </div>
+
+      {historyDialog && <HistoryModal state={historyDialog} onClose={() => setHistoryDialog(undefined)} onRefresh={() => void openHistoryDialog()} />}
 
       {deployConfirmDialog && config && <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget && !busy && !deploying) setDeployConfirmDialog(undefined); }} onKeyDown={(event) => { if (event.key === 'Escape' && !busy && !deploying) setDeployConfirmDialog(undefined); trapModalTab(event); }}>
         <div className="modal-card" role="dialog" aria-modal="true" aria-labelledby="deploy-confirm-dialog-title">

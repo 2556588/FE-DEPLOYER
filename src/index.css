@@ -1817,6 +1817,131 @@ textarea {
   white-space: nowrap;
 }
 
+/* ---------- 发布历史弹窗。 */
+.history-filters {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  margin-top: 12px;
+}
+
+.history-filters select {
+  max-width: 240px;
+}
+
+.history-filter-toggle {
+  width: auto;
+  font-size: 12px;
+  color: var(--gray-7);
+}
+
+.history-record-list {
+  margin-top: 12px;
+  max-height: 360px;
+  overflow-y: auto;
+  border: 1px solid var(--gray-3);
+  border-radius: var(--radius-md, 10px);
+}
+
+.history-record + .history-record {
+  border-top: 1px solid var(--gray-2, #eee);
+}
+
+.history-record-summary {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  width: 100%;
+  padding: 8px 12px;
+  font-size: 12px;
+  background: none;
+  border: none;
+  cursor: pointer;
+  text-align: left;
+  color: inherit;
+  font-family: inherit;
+}
+
+.history-record-summary:hover {
+  background: var(--gray-1, #f7f7f8);
+}
+
+.history-record-time {
+  flex: 0 0 auto;
+  color: var(--gray-6);
+  font-variant-numeric: tabular-nums;
+}
+
+.history-badge {
+  flex: 0 0 auto;
+  border-radius: 999px;
+  padding: 1px 8px;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.history-badge.ok {
+  background: var(--success-bg, #ecfdf5);
+  color: var(--success-text, #059669);
+}
+
+.history-badge.error {
+  background: var(--danger-bg, #fef2f2);
+  color: var(--danger-text, #dc2626);
+}
+
+.history-badge.warn {
+  background: var(--warning-bg, #fffbeb);
+  color: var(--warning-text, #b45309);
+}
+
+.history-badge.neutral {
+  background: var(--gray-2, #eee);
+  color: var(--gray-6);
+}
+
+.history-record-config {
+  flex: 1;
+  min-width: 0;
+  color: var(--gray-8);
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.history-record-metrics {
+  flex: 0 0 auto;
+  color: var(--gray-5);
+  white-space: nowrap;
+}
+
+.history-record-detail {
+  padding: 0 12px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.history-events {
+  margin-top: 2px;
+  max-height: 180px;
+  overflow-y: auto;
+  border: 1px solid var(--gray-3);
+  border-radius: var(--radius-md, 10px);
+  padding: 6px 10px;
+  font-family: ui-monospace, 'Cascadia Mono', Consolas, 'Courier New', monospace;
+  font-size: 11px;
+  line-height: 1.7;
+  color: var(--gray-6);
+  word-break: break-all;
+}
+
+.history-event-line {
+  white-space: pre-wrap;
+}
+
 /* ---------- 15. 杂项与动画 ---------- */
 .loading {
   display: flex;

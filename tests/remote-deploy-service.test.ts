@@ -12,6 +12,8 @@ import {
   RemoteInplaceDeploymentError,
   RemoteDeploymentUncertainError,
   buildLockHeldMessage,
+  formatBytes,
+  parseDiskFreeKb,
   type RemoteDeploymentState,
 } from '../src/main/services/remote-deploy-service';
 import type { SshConnection } from '../src/main/services/ssh-service';
@@ -45,6 +47,104 @@ describe('RemoteDeployService configuration', () => {
     const service = new RemoteDeployService();
     await expect(service.healthCheck({ enabled: true, timeoutMs: 100, expectedStatus: 200 })).rejects.toMatchObject({ code: 'health-check-config' });
     await expect(service.healthCheck({ enabled: true, url: 'file:///tmp/health', timeoutMs: 100, expectedStatus: 200 })).rejects.toMatchObject({ code: 'health-check-config' });
+  });
+});
+
+describe('RemoteDeployService disk preflight', () => {
+  const server = { ...structuredClone(DEFAULT_CONFIG.server), remotePath: '/srv/site' };
+  const deployment = { ...structuredClone(DEFAULT_CONFIG.deployment), keepReleases: 3 };
+  const artifact: ArtifactInfo = {
+    archivePath: 'release.tar.gz',
+    archiveName: 'release.tar.gz',
+    sha256: 'checksum',
+    sizeBytes: 1000,
+    outputDirectory: 'build',
+    releaseId: 'release',
+  };
+
+  it('fails with a clear error and releases the lock when remote disk space is insufficient', async () => {
+    const commands: string[] = [];
+    const connection: SshConnection = {
+      fingerprint: 'SHA256:test',
+      exec: async (command) => {
+        commands.push(command);
+        if (command.includes('FE_DEPLOYER_LOCK_ACQUIRED')) {
+          return { code: 78, stdout: 'FE_DEPLOYER_LOCK_ACQUIRED\nFE_DEPLOYER_DISK_INSUFFICIENT 1024 51200\n', stderr: '' };
+        }
+        return { code: 0, stdout: '', stderr: '' };
+      },
+      upload: async () => undefined,
+      writeFile: async () => undefined,
+      close: () => undefined,
+    };
+
+    const error = await new RemoteDeployService().prepare({ connection, server, deployment, artifact, releaseId: 'release', extractedSizeBytes: 3000 }).then(
+      () => undefined,
+      (cause: unknown) => cause,
+    );
+
+    expect(error).toBeInstanceOf(UserFacingError);
+    expect((error as UserFacingError).code).toBe('remote-disk-insufficient');
+    expect((error as Error).message).toContain('可用约 1.0 MB');
+    expect((error as Error).message).toContain('约需 50.0 MB');
+    // 持锁后的失败路径必须释放远程锁（复用现有 cleanup 流程）。
+    expect(commands[1]).toContain('/srv/.site.fe-deployer/lock');
+  });
+
+  it('reports remote free space once the preflight passes', async () => {
+    const messages: string[] = [];
+    const connection: SshConnection = {
+      fingerprint: 'SHA256:test',
+      exec: async () => ({ code: 0, stdout: 'FE_DEPLOYER_LOCK_ACQUIRED\nFE_DEPLOYER_TARGET_EXISTS\nFE_DEPLOYER_PREFLIGHT_OK\nFE_DEPLOYER_DISK_FREE 2097152\n', stderr: '' }),
+      upload: async () => undefined,
+      writeFile: async () => undefined,
+      close: () => undefined,
+    };
+
+    const state = await new RemoteDeployService().prepare({
+      connection,
+      server,
+      deployment,
+      artifact,
+      releaseId: 'release',
+      extractedSizeBytes: 3000,
+      onMessage: (message) => messages.push(message),
+    });
+
+    expect(state.phase).toBe('prepared');
+    expect(messages.some((message) => message.includes('远端可用空间约 2.00 GB'))).toBe(true);
+    expect(messages.some((message) => message.includes('本次发布约需'))).toBe(true);
+  });
+
+  it('injects the disk requirement derived from upload and extraction sizes', async () => {
+    const commands: string[] = [];
+    const connection: SshConnection = {
+      fingerprint: 'SHA256:test',
+      exec: async (command) => {
+        commands.push(command);
+        return { code: 0, stdout: '', stderr: '' };
+      },
+      upload: async () => undefined,
+      writeFile: async () => undefined,
+      close: () => undefined,
+    };
+
+    await new RemoteDeployService().prepare({ connection, server, deployment, artifact, releaseId: 'release', extractedSizeBytes: 3000 });
+
+    // (1000 + 3000) * 1.1 = 4400 字节 → ceil(4400 / 1024) = 5 KB。
+    expect(commands[0]).toContain('required_free_kb=5');
+    expect(commands[0]).toContain('df -Pk');
+  });
+
+  it('parses the disk free marker and formats byte sizes', () => {
+    expect(parseDiskFreeKb('FE_DEPLOYER_DISK_FREE 2097152\nFE_DEPLOYER_PREFLIGHT_OK\n')).toBe(2097152);
+    expect(parseDiskFreeKb('FE_DEPLOYER_PREFLIGHT_OK\n')).toBeUndefined();
+    expect(parseDiskFreeKb('FE_DEPLOYER_DISK_FREE not-a-number\n')).toBeUndefined();
+    expect(formatBytes(0)).toBe('0 KB');
+    expect(formatBytes(4400)).toBe('4 KB');
+    expect(formatBytes(1024 * 1024)).toBe('1.0 MB');
+    expect(formatBytes(52428800)).toBe('50.0 MB');
+    expect(formatBytes(2147483648)).toBe('2.00 GB');
   });
 });
 

@@ -48,6 +48,8 @@ export interface DeployExecutionOptions {
   trustUnknownHost?: boolean;
   /** 用户手填的更新说明，写入远端 manifest 与本地发布历史。 */
   releaseNotes?: string;
+  /** 本次发布使用的配置；写入发布结果与本地历史，供历史面板按配置回查。 */
+  config?: { id: string; name: string };
   /** 本次发布使用的环境（单配置多环境）；缺省为默认环境，仅随结果与历史记录展示。 */
   environment?: { id?: string; name?: string };
   /**
@@ -356,6 +358,7 @@ export class DeploymentOrchestrator {
         requiredFile: config.project.requiredFiles[0] || 'index.html',
         requiredFiles: config.project.requiredFiles,
         excludeFiles,
+        extractedSizeBytes: validation.sizeBytes,
         commit,
         branch,
         releaseNotes: options.releaseNotes?.trim() || undefined,
@@ -449,6 +452,8 @@ export class DeploymentOrchestrator {
             ? '构建、上传、解压和健康检查均已完成（未暂存旧本地产物）'
             : '构建、上传、解压和健康检查均已完成',
         releaseNotes: options.releaseNotes?.trim() || undefined,
+        configId: options.config?.id,
+        configName: options.config?.name,
         environmentId: options.environment?.id,
         environmentName: options.environment?.name,
         artifact,
@@ -536,6 +541,8 @@ export class DeploymentOrchestrator {
         releaseId,
         status: remoteOutcomeUncertain ? 'uncertain' : cancelled && resultStatus !== 'partialSuccess' ? 'cancelled' : resultStatus,
         message: failureMessage,
+        configId: options.config?.id,
+        configName: options.config?.name,
         environmentId: options.environment?.id,
         environmentName: options.environment?.name,
         artifact,
