@@ -153,6 +153,13 @@ export const deployStartArgsSchema = z.tuple([
 ]);
 export const defaultPathArgsSchema = z.tuple([pathSchema.optional()]);
 
+/** 应用自身设置：更新源与自动检查开关（字段可选，未传的沿用默认值）。 */
+export const appSettingsInputSchema = z.object({
+  updateFeedUrl: z.string().max(4096).optional(),
+  autoCheckUpdates: z.boolean().optional(),
+}).strict();
+export const appSettingsSaveArgsSchema = z.tuple([appSettingsInputSchema]);
+
 export function parseIpcArgs<T>(schema: z.ZodType<T>, args: unknown[]): T {
   const result = schema.safeParse(args);
   if (result.success) return result.data;

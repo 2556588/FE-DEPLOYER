@@ -18,5 +18,10 @@
 - 本地发布历史：`DeploymentResult`/`DeploymentHistoryRecord` 有可选 `configId`/`configName`；渲染层弹窗组件 `HistoryModal.tsx`（自包含，不复用 App 内部 Icon/trapModalTab），入口按钮在底部执行栏「发布历史」。
 - 渲染层弹窗约定：全部内联/独立组件 + `trapModalTab` 焦点圈定 + backdrop/Escape 关闭；测试放 renderer-state.test.tsx（installApi mock 含 history.list）。
 
+## 应用自动更新（2026-12-15 落地）
+- 用 Electron 内置 autoUpdater + Squirrel RELEASES（不引入 electron-updater：它不支持 Squirrel.Windows）；feed = GitHub Releases `/latest/download`，仓库 github.com/2556588/FE-DEPLOYER 已公开。
+- 应用设置与项目发布配置分离：`app-settings.json` 在 userData 根；UpdateService 注入 AutoUpdaterLike，仅 packaged+win32+Update.exe 存在时启用；发布中拒绝 quitAndInstall。
+- 维护者发版：bump package.json version → npm run make → 上传 RELEASES + full.nupkg 到 GitHub Release 附件（名字保持原样）。
+
 ## 用户偏好
 - 先方案确认再改代码；喜欢分条编号反馈；先读截图再改 UI。

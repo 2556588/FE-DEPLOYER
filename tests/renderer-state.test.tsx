@@ -44,6 +44,28 @@ function installApi(
     deploy: { start: vi.fn(), cancel: vi.fn(async () => undefined), onProgress: vi.fn(() => () => undefined), preview: vi.fn(async () => ({ target: { name: 'main', commit: 'a'.repeat(40) }, commits: [], dirty: false })), remoteReleases: vi.fn(async () => ({ mode: 'versioned' as const, versioned: true, releases: [] })), rollbackTo: vi.fn(async () => ({ ok: true, message: 'ok' })) },
     recovery: { list: vi.fn(async () => recoverySessions), restore: vi.fn(async () => ({ ok: true, message: 'ok' })), discard: vi.fn(async () => ({ ok: true, message: '已清除该恢复任务，本地状态保持当前样子' })) },
     history: { list: vi.fn(async () => []) },
+    appSettings: {
+      get: vi.fn(async () => ({ updateFeedUrl: undefined, autoCheckUpdates: true })),
+      save: vi.fn(async (settings) => ({ updateFeedUrl: settings.updateFeedUrl, autoCheckUpdates: settings.autoCheckUpdates ?? true })),
+    },
+    update: {
+      getStatus: vi.fn(async () => ({
+        supported: true,
+        currentVersion: '1.0.0',
+        checking: false,
+        available: false,
+        downloaded: false,
+      })),
+      check: vi.fn(async () => ({
+        supported: true,
+        currentVersion: '1.0.0',
+        checking: false,
+        available: false,
+        downloaded: false,
+      })),
+      install: vi.fn(async () => ({ ok: true, message: '正在准备重启并安装新版本…' })),
+      onStatus: vi.fn(() => () => undefined),
+    },
   };
   window.feDeployer = api;
 }
@@ -301,5 +323,50 @@ describe('App configuration state', () => {
 
     const dialog = await screen.findByRole('dialog', { name: '发布历史' });
     expect(await within(dialog).findByText(/本地还没有发布记录/u)).toBeInTheDocument();
+  });
+
+  it('opens app settings, fills the GitHub feed and saves it', async () => {
+    const one = publicConfig('one', 'C:/one');
+    installApi([one], async () => one);
+
+    render(<App />);
+    await screen.findByDisplayValue('C:/one');
+    fireEvent.click(screen.getByRole('button', { name: '管理配置' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: /应用设置/u }));
+
+    const dialog = await screen.findByRole('dialog', { name: '应用设置' });
+    fireEvent.change(within(dialog).getByLabelText('更新源地址'), { target: { value: 'https://example.com/feed' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: /填入本项目 GitHub Releases 地址/u }));
+    expect(within(dialog).getByLabelText('更新源地址')).toHaveValue('https://github.com/2556588/FE-DEPLOYER/releases/latest/download');
+    fireEvent.click(within(dialog).getByRole('button', { name: '保存设置' }));
+    await waitFor(() => expect(window.feDeployer.appSettings.save).toHaveBeenCalledWith({
+      updateFeedUrl: 'https://github.com/2556588/FE-DEPLOYER/releases/latest/download',
+      autoCheckUpdates: true,
+    }));
+
+    fireEvent.click(within(dialog).getByRole('button', { name: '检查更新' }));
+    await waitFor(() => expect(window.feDeployer.update.check).toHaveBeenCalled());
+  });
+
+  it('offers a downloaded update in a banner and installs only on explicit confirmation', async () => {
+    const one = publicConfig('one', 'C:/one');
+    installApi([one], async () => one);
+    const statusMock = window.feDeployer.update.getStatus as unknown as { mockResolvedValue: (value: unknown) => unknown };
+    statusMock.mockResolvedValue({
+      supported: true,
+      currentVersion: '1.0.0',
+      latestVersion: '1.0.1',
+      checking: false,
+      available: true,
+      downloaded: true,
+    });
+
+    render(<App />);
+    await screen.findByDisplayValue('C:/one');
+    expect(await screen.findByText(/发现新版本 1.0.1/u)).toBeInTheDocument();
+    const installButton = screen.getByRole('button', { name: '立即更新并重启' });
+    fireEvent.click(installButton);
+    await waitFor(() => expect(window.feDeployer.update.install).toHaveBeenCalled());
+    expect(await screen.findByText('正在准备重启并安装新版本…')).toBeInTheDocument();
   });
 });

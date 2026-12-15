@@ -25,6 +25,8 @@ import type {
 } from '../shared/config-types';
 import { BranchPicker } from './components/BranchPicker';
 import { HistoryModal, type HistoryDialogState } from './components/HistoryModal';
+import { AppSettingsModal } from './components/AppSettingsModal';
+import type { AppSettings, UpdateStatus } from '../shared/update-types';
 
 export { BranchPicker } from './components/BranchPicker';
 
@@ -109,6 +111,10 @@ export function App(): JSX.Element {
   const [previewDialog, setPreviewDialog] = useState<PreviewDialogState | undefined>();
   const [rollbackDialog, setRollbackDialog] = useState<RollbackDialogState | undefined>();
   const [historyDialog, setHistoryDialog] = useState<HistoryDialogState | undefined>();
+  const [appSettings, setAppSettings] = useState<AppSettings | undefined>();
+  const [updateStatus, setUpdateStatus] = useState<UpdateStatus | undefined>();
+  const [appSettingsOpen, setAppSettingsOpen] = useState(false);
+  const [dismissedUpdate, setDismissedUpdate] = useState('');
   const [releaseNotes, setReleaseNotes] = useState('');
   const [skipBuild, setSkipBuild] = useState(false);
   const [confirmDialog, setConfirmDialog] = useState<ConfirmDialogState | undefined>();
@@ -204,6 +210,27 @@ export function App(): JSX.Element {
     setProgress(next);
     setLogs((previous) => [...previous, `[${next.phase}] ${next.message}`].slice(-300));
   }), []);
+
+  // 应用自身设置与更新状态：状态变化由主进程主动推送。
+  useEffect(() => {
+    let disposed = false;
+    void (async () => {
+      try {
+        const [settings, status] = await Promise.all([
+          window.feDeployer.appSettings.get(),
+          window.feDeployer.update.getStatus(),
+        ]);
+        if (!disposed) {
+          setAppSettings(settings);
+          setUpdateStatus(status);
+        }
+      } catch {
+        // 设置读取失败不影响发布功能。
+      }
+    })();
+    const unsubscribe = window.feDeployer.update.onStatus((status) => setUpdateStatus(status));
+    return () => { disposed = true; unsubscribe(); };
+  }, []);
 
   useEffect(() => {
     if (!logs.length) {
@@ -763,6 +790,34 @@ export function App(): JSX.Element {
     }
   };
 
+  const saveAppSettings = async (settings: AppSettings): Promise<void> => {
+    try {
+      setAppSettings(await window.feDeployer.appSettings.save(settings));
+      setNotice({ kind: 'success', text: '应用设置已保存' });
+    } catch (error) {
+      setNotice({ kind: 'error', text: getErrorMessage(error) });
+    }
+  };
+
+  const checkUpdate = async (): Promise<void> => {
+    try {
+      const status = await window.feDeployer.update.check();
+      setUpdateStatus(status);
+      if (status.error) setNotice({ kind: 'error', text: status.error });
+    } catch (error) {
+      setNotice({ kind: 'error', text: getErrorMessage(error) });
+    }
+  };
+
+  const installUpdate = async (): Promise<void> => {
+    try {
+      const outcome = await window.feDeployer.update.install();
+      setNotice({ kind: 'success', text: outcome.message });
+    } catch (error) {
+      setNotice({ kind: 'error', text: getErrorMessage(error) });
+    }
+  };
+
   const cancelDeploy = async (): Promise<void> => {
     if (!deploying) return;
     try {
@@ -870,6 +925,7 @@ export function App(): JSX.Element {
                 <button role="menuitem" className="config-menu-item" disabled={busy || !config} title="把当前配置以 JSON 文本复制到剪贴板，便于粘贴分享" onClick={() => { setConfigMenuOpen(false); void copyConfigJson(); }}>复制 JSON 配置</button>
                 <button role="menuitem" className="config-menu-item" disabled={busy} onClick={() => { setConfigMenuOpen(false); void importConfig(); }}>导入配置</button>
                 <button role="menuitem" className="config-menu-item" disabled={busy} title="粘贴 JSON 文本导入为新配置" onClick={() => { setConfigMenuOpen(false); setJsonImportDialog({ value: '' }); }}>导入 JSON 配置</button>
+                <button role="menuitem" className="config-menu-item" onClick={() => { setConfigMenuOpen(false); setAppSettingsOpen(true); }}>应用设置 / 检查更新</button>
                 <button role="menuitem" className="config-menu-item danger" disabled={busy || summaries.length <= 1} title={summaries.length <= 1 ? '至少保留一个配置文件' : '删除当前配置文件'} onClick={() => { setConfigMenuOpen(false); requestDeleteConfig(); }}>删除配置</button>
               </div>}
             </div>
@@ -899,6 +955,13 @@ export function App(): JSX.Element {
         <button type="button" className="notice-close" aria-label="关闭通知" onClick={() => setNotice(undefined)}>
           <Icon name="close" size={13} />
         </button>
+      </div>}
+
+      {updateStatus?.downloaded && dismissedUpdate !== (updateStatus.latestVersion || 'update') && <div className="notice info update-banner" role="status">
+        <Icon name="info" size={15} className="notice-icon" />
+        <span className="notice-text">发现新版本{updateStatus.latestVersion ? ` ${updateStatus.latestVersion}` : ''}，已下载完成。重启应用即可安装。</span>
+        <button type="button" className="button primary" disabled={deploying} onClick={() => void installUpdate()}>立即更新并重启</button>
+        <button type="button" className="button secondary" onClick={() => setDismissedUpdate(updateStatus.latestVersion || 'update')}>稍后</button>
       </div>}
 
       <main className="content-grid">
@@ -1086,6 +1149,15 @@ export function App(): JSX.Element {
           <button className="button primary" disabled={busy} onClick={() => startDeploy()}><Icon name="send" size={14} />{deploying ? '任务执行中…' : skipBuildActive ? '跳过构建并发布' : '开始构建并发布'}</button>
         </div>
       </div>
+
+      {appSettingsOpen && appSettings && updateStatus && <AppSettingsModal
+        settings={appSettings}
+        status={updateStatus}
+        onSave={(settings) => void saveAppSettings(settings)}
+        onCheck={() => void checkUpdate()}
+        onInstall={() => void installUpdate()}
+        onClose={() => setAppSettingsOpen(false)}
+      />}
 
       {historyDialog && <HistoryModal state={historyDialog} onClose={() => setHistoryDialog(undefined)} onRefresh={() => void openHistoryDialog()} />}
 

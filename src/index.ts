@@ -1,4 +1,4 @@
-import { app, BrowserWindow } from 'electron';
+import { app, autoUpdater, BrowserWindow } from 'electron';
 import started from 'electron-squirrel-startup';
 import path from 'node:path';
 import { registerIpcHandlers } from './main/ipc/handlers';
@@ -9,6 +9,8 @@ import { ProjectInspector } from './main/services/project-inspector';
 import { RecoveryService } from './main/services/recovery-service';
 import { SshService } from './main/services/ssh-service';
 import { DeploymentHistoryService } from './main/services/deployment-history';
+import { AppSettingsService } from './main/services/app-settings';
+import { UpdateService } from './main/services/update-service';
 import { defaultResourceLockService } from './main/services/resource-lock';
 import { loadRendererEntry } from './main/renderer-entry';
 import { isAllowedRendererNavigation } from './main/navigation-policy';
@@ -31,6 +33,12 @@ async function createWindow(): Promise<void> {
   const recoveryDirectory = path.join(app.getPath('userData'), 'recovery');
   const workDirectory = path.join(app.getPath('userData'), 'sessions');
   const history = new DeploymentHistoryService(path.join(app.getPath('userData'), 'history', 'deployments.json'));
+  const appSettings = new AppSettingsService(path.join(app.getPath('userData'), 'app-settings.json'));
+  const updateService = new UpdateService({
+    settings: appSettings,
+    autoUpdater,
+    currentVersion: app.getVersion(),
+  });
   const git = new GitService();
   const recovery = new RecoveryService(recoveryDirectory);
   const registry = new ConfigRegistry({ directory: configDirectory });
@@ -54,9 +62,14 @@ async function createWindow(): Promise<void> {
       workDirectory,
       history,
       resourceLocks: defaultResourceLockService,
+      appSettings,
+      updateService,
       rendererEntry: MAIN_WINDOW_WEBPACK_ENTRY,
     });
     handlersRegistered = true;
+    updateService.start();
+    void updateService.refreshSettings();
+    updateService.scheduleAutoCheck();
   }
 
   const mainWindow = new BrowserWindow({

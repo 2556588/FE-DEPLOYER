@@ -1942,6 +1942,25 @@ textarea {
   white-space: pre-wrap;
 }
 
+/* ---------- 应用设置与更新提示。 */
+.settings-version {
+  color: var(--gray-5);
+  font-size: 12px;
+}
+
+.settings-checkbox {
+  margin-top: 14px;
+}
+
+.update-banner .notice-text {
+  flex: 1;
+}
+
+.update-banner .button {
+  flex: 0 0 auto;
+  padding: 5px 12px;
+}
+
 /* ---------- 15. 杂项与动画 ---------- */
 .loading {
   display: flex;

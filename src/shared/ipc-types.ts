@@ -10,6 +10,11 @@ import type {
   RuntimeCredentials,
   DeploymentHistoryRecord,
 } from './config-types';
+import type {
+  AppSettings,
+  AppSettingsInput,
+  UpdateStatus,
+} from './update-types';
 
 export interface SaveConfigRequest {
   config: PublicDeployConfig;
@@ -81,5 +86,15 @@ export interface FeDeployerApi {
   };
   history: {
     list(): Promise<DeploymentHistoryRecord[]>;
+  };
+  appSettings: {
+    get(): Promise<AppSettings>;
+    save(settings: AppSettingsInput): Promise<AppSettings>;
+  };
+  update: {
+    getStatus(): Promise<UpdateStatus>;
+    check(): Promise<UpdateStatus>;
+    install(): Promise<{ ok: boolean; message: string }>;
+    onStatus(listener: (status: UpdateStatus) => void): () => void;
   };
 }

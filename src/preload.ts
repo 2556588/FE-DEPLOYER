@@ -46,6 +46,20 @@ const api: FeDeployerApi = {
   history: {
     list: () => ipcRenderer.invoke('history:list'),
   },
+  appSettings: {
+    get: () => ipcRenderer.invoke('app-settings:get'),
+    save: (settings) => ipcRenderer.invoke('app-settings:save', settings),
+  },
+  update: {
+    getStatus: () => ipcRenderer.invoke('update:get-status'),
+    check: () => ipcRenderer.invoke('update:check'),
+    install: () => ipcRenderer.invoke('update:install'),
+    onStatus: (listener) => {
+      const handler = (_event: Electron.IpcRendererEvent, status: Parameters<typeof listener>[0]): void => listener(status);
+      ipcRenderer.on('update:status', handler);
+      return () => ipcRenderer.removeListener('update:status', handler);
+    },
+  },
 };
 
 contextBridge.exposeInMainWorld('feDeployer', api);

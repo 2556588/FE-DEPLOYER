@@ -14,6 +14,7 @@ import type {
   RemoteReleasesResult,
 } from '../../shared/config-types';
 import type { DeployRequest, SaveConfigRequest } from '../../shared/ipc-types';
+import type { AppSettingsInput } from '../../shared/update-types';
 import { parseDeployConfig } from '../../shared/config-schema';
 import { listEnvironments, resolveEnvironment } from '../../shared/deploy-environments';
 import { errorMessage, UserFacingError } from '../../shared/errors';
@@ -28,10 +29,13 @@ import { ElectronSecretStorage, type SecretStorageAdapter } from '../services/se
 import { SshService } from '../services/ssh-service';
 import { RemoteDeployService } from '../services/remote-deploy-service';
 import { DeploymentHistoryService } from '../services/deployment-history';
+import { AppSettingsService, DEFAULT_APP_SETTINGS } from '../services/app-settings';
+import { UpdateService } from '../services/update-service';
 import { buildDeployNotificationContent, shouldNotifyDeployResult } from '../services/deploy-notify-content';
 import { defaultResourceLockService, type ResourceLockService } from '../services/resource-lock';
 import { isAllowedRendererNavigation } from '../navigation-policy';
 import {
+  appSettingsSaveArgsSchema,
   defaultPathArgsSchema,
   deployStartArgsSchema,
   directoryArgsSchema,
@@ -60,6 +64,8 @@ export interface IpcDependencies {
   workDirectory?: string;
   history?: DeploymentHistoryService;
   resourceLocks?: ResourceLockService;
+  appSettings?: AppSettingsService;
+  updateService?: UpdateService;
   rendererEntry: string;
 }
 
@@ -216,6 +222,28 @@ export function registerIpcHandlers(dependencies: IpcDependencies): void {
   handle('recovery:restore', idArgsSchema, async (args) => recoverSession(args[0] as string, dependencies));
   handle('recovery:discard', idArgsSchema, async (args) => discardSession(args[0] as string, dependencies));
   handle('history:list', noArgsSchema, () => dependencies.history?.list() || Promise.resolve([]));
+
+  // 发布任务状态供更新服务判断：更新重启不能打断正在执行的构建/上传。
+  dependencies.updateService?.setDeployActiveGetter(() => Boolean(activeController));
+  dependencies.updateService?.subscribe((status) => {
+    for (const window of BrowserWindow.getAllWindows()) window.webContents.send('update:status', status);
+  });
+  const requireUpdateService = (): UpdateService => {
+    if (!dependencies.updateService) throw new UserFacingError('update-unavailable', '当前环境未启用应用自动更新');
+    return dependencies.updateService;
+  };
+  handle('app-settings:get', noArgsSchema, () => dependencies.appSettings?.get() ?? Promise.resolve({ ...DEFAULT_APP_SETTINGS }));
+  handle('app-settings:save', appSettingsSaveArgsSchema, async (args) => {
+    const input = args[0] as AppSettingsInput;
+    const settings = dependencies.appSettings
+      ? await dependencies.appSettings.save(input)
+      : { updateFeedUrl: input.updateFeedUrl?.trim() || undefined, autoCheckUpdates: input.autoCheckUpdates ?? true };
+    await dependencies.updateService?.refreshSettings();
+    return settings;
+  });
+  handle('update:get-status', noArgsSchema, () => requireUpdateService().getStatus());
+  handle('update:check', noArgsSchema, () => requireUpdateService().check());
+  handle('update:install', noArgsSchema, () => requireUpdateService().install());
 }
 
 /**

@@ -31,6 +31,31 @@ npm run package
 npm run make
 ```
 
+## 应用自动更新（Windows 安装版）
+
+应用本身使用 Electron 内置 `autoUpdater` + Squirrel 的 `RELEASES` 协议自检更新，不引入额外依赖。**仅对通过 `Setup.exe` 安装的 Windows 版本生效**；开发模式和直接运行打包目录不检查更新。
+
+### 首次配置
+
+在「管理配置 → 应用设置 / 检查更新」中填写更新源，或点「填入本项目 GitHub Releases 地址」自动填入 `https://github.com/2556588/FE-DEPLOYER/releases/latest/download`。地址留空则完全关闭更新检查。
+
+### 发布新版本（维护者）
+
+1. 把 `package.json` 的 `version` 升到新版本号（如 1.0.0 → 1.0.1），执行 `npm run make`。
+2. 在 GitHub 上创建 Release（如 tag `v1.0.1`），上传 `out/make/squirrel.windows/x64/` 中的两个附件：
+   - `RELEASES`（文件名必须保持原样，无扩展名）
+   - `fe-deployer-<新版本>-full.nupkg`（delta nupkg 可选，仅加速下载）
+3. `/releases/latest/download/<文件名>` 会自动指向最新 Release 的同名附件，因此 feed 地址固定不变，以后每次只需发布附件。
+
+版本号来自 `package.json`，`RELEASES` 中的版本必须高于本机安装版本才会触发更新。GitHub Release 附件走 CDN，需确保网络可达；私有仓库不可用（Squirrel 更新请求不带鉴权）。
+
+### 更新行为
+
+- 启动 30 秒后静默检查一次（可在应用设置中关闭），也可随时点「检查更新」；检查失败不打扰、只在设置里显示错误。
+- 发现新版本后 Squirrel 自动下载；下载完成弹出横幅「立即更新并重启 / 稍后」。
+- **发布任务进行中拒绝重启更新**，避免中断构建/上传；更新需要用户显式确认，绝不强制重启。
+- 更新包由 Squirrel 按 `RELEASES` 中的 SHA1 校验完整性；签名仍是独立、显式的发布步骤，不在自动更新流程内。
+
 ## 配置文件
 
 配置保存在 Electron 的用户数据目录 `configs/*.fe-deploy.json`，而不是被打包项目目录。每个项目/环境一个文件，界面可以新增、复制、导入、删除和选择配置。为避免应用没有可用配置，界面和注册表都会保留至少一个配置文件。
