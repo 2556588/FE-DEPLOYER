@@ -1501,16 +1501,105 @@ textarea {
   gap: 8px;
 }
 
-/* 发布环境选择器（单配置多环境）：复用全局 select 外观（含自定义箭头），
-   仅调整在执行栏里的布局：按内容自适应宽度，不参与 flex 拉伸。 */
-.env-deploy-select {
+/* 发布环境多选器（单配置多环境，执行栏内）：触发按钮 + 向上弹出的勾选列表。 */
+.env-picker {
+  position: relative;
+  flex: 0 0 auto;
+}
+
+.env-picker-trigger {
+  max-width: 260px;
+  gap: 6px;
+}
+
+/* 按钮基础样式 line-height:1 会把字形的下伸部（如 g/y）裁掉，
+   给省略标签加纵向内边距让字形完整显示，横向省略不受影响。 */
+.env-picker-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 3px 0;
+}
+
+.env-picker-dropdown {
+  position: absolute;
+  bottom: calc(100% + 8px);
+  right: 0;
+  z-index: 60;
+  min-width: 200px;
+  max-width: 280px;
+  border: 1px solid var(--gray-3);
+  border-radius: var(--radius-md);
+  background: rgba(255, 255, 255, .97);
+  box-shadow: 0 16px 44px rgba(15, 23, 42, .14);
+  padding: 7px;
+  animation: menuIn var(--dur-fast) var(--ease);
+}
+
+.env-picker-item {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-height: 32px;
+  border-radius: 9px;
+  padding: 6px 10px;
+  font-size: 12.5px;
+  color: var(--gray-9);
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease);
+}
+
+.env-picker-item span {
+  white-space: nowrap;
+}
+
+.env-picker-item:hover {
+  background: var(--brand-50);
+}
+
+/* 对齐执行栏「跳过构建」的 checkbox：小尺寸 + 品牌色，覆盖全局 input 外观。 */
+.env-picker-item input[type="checkbox"] {
+  flex: 0 0 auto;
+  width: 15px;
+  height: 15px;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  border: none;
+  background: transparent;
+  accent-color: var(--brand-500);
+  cursor: pointer;
+}
+
+.env-picker-item input[type="checkbox"]:focus-visible {
+  outline: 2px solid var(--brand-500);
+  outline-offset: 2px;
+}
+
+/* 发布说明来源选择（多环境）：行内下拉 + 提示，位于说明输入框上方。 */
+.notes-source-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+
+.notes-source-label {
+  flex: 0 0 auto;
+  font-size: 12.5px;
+  color: var(--gray-7);
+}
+
+.notes-source-row select {
   width: auto;
   flex: 0 0 auto;
-  min-width: 108px;
-  max-width: 180px;
-  height: var(--control-h);
-  padding-top: 0;
-  padding-bottom: 0;
+  min-width: 132px;
+}
+
+.notes-source-hint {
+  font-size: 12px;
+  color: var(--gray-6);
 }
 
 .skip-build-toggle {

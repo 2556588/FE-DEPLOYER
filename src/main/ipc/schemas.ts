@@ -116,7 +116,7 @@ export const idArgsSchema = z.tuple([idSchema]);
 export const duplicateArgsSchema = z.tuple([idSchema, z.string().max(256).optional()]);
 export const importArgsSchema = z.tuple([z.string().min(1).max(4096), idSchema.optional()]);
 export const importJsonArgsSchema = z.tuple([z.string().min(1).max(1024 * 1024), idSchema.optional()]);
-export const saveArgsSchema = z.tuple([z.object({ config: publicDeployConfigSchema, credentials: runtimeCredentialsSchema.optional() })]);
+export const saveArgsSchema = z.tuple([z.object({ config: publicDeployConfigSchema, credentials: runtimeCredentialsSchema.optional(), environmentId: environmentIdSchema.optional() })]);
 export const directoryArgsSchema = z.tuple([pathSchema]);
 export const remoteArgsSchema = z.tuple([pathSchema, z.string().max(256).optional()]);
 export const sshTestArgsSchema = z.tuple([
@@ -148,6 +148,10 @@ export const deployStartArgsSchema = z.tuple([
     trustUnknownHost: z.boolean().optional(),
     releaseNotes: z.string().max(4096).optional(),
     environmentId: environmentIdSchema.optional(),
+    /** 多环境发布：环境 id 列表（上限与环境数组一致，另含默认环境）。 */
+    environmentIds: z.array(environmentIdSchema).max(21).optional(),
+    /** 多环境发布：各环境各自的发布说明。 */
+    releaseNotesByEnvironment: z.record(environmentIdSchema, z.string().max(4096)).optional(),
     skipBuild: z.boolean().optional(),
   }),
 ]);

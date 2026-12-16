@@ -20,6 +20,17 @@ function publicConfig(id: string, directory: string): PublicDeployConfig {
   } as PublicDeployConfig;
 }
 
+function multiEnvironmentConfig(): PublicDeployConfig {
+  const base = publicConfig('multi', 'C:/multi');
+  return {
+    ...base,
+    environments: [
+      { id: 'env-beta', name: '测试环境', server: { ...base.server, host: '192.0.2.10', remotePath: '/srv/beta' } },
+      { id: 'env-prod', name: '正式环境', server: { ...base.server, host: '192.0.2.20', remotePath: '/srv/prod' } },
+    ],
+  } as PublicDeployConfig;
+}
+
 function installApi(
   configs: ReturnType<typeof publicConfig>[],
   load: (id: string) => Promise<ReturnType<typeof publicConfig>>,
@@ -167,6 +178,84 @@ describe('App configuration state', () => {
     await waitFor(() => expect(window.feDeployer.deploy.start).toHaveBeenCalledTimes(1));
     expect(window.feDeployer.deploy.start).toHaveBeenCalledWith({ config: one, credentials: {}, trustUnknownHost: false, releaseNotes: undefined });
     expect(screen.queryByRole('dialog', { name: '确认发布' })).not.toBeInTheDocument();
+  });
+
+  it('publishes selected environments in order with per-environment release notes', async () => {
+    const one = multiEnvironmentConfig();
+    installApi([one], async () => one);
+    const start = window.feDeployer.deploy.start as unknown as { mockResolvedValue: (value: unknown) => unknown };
+    start.mockResolvedValue({ sessionId: 's', releaseId: 'r', status: 'success', message: '全部 2 个环境发布成功：默认环境：成功；测试环境：成功' });
+    localStorage.setItem('fe-deployer.notes.multi', '默认环境说明');
+    localStorage.setItem('fe-deployer.notes.multi.env-beta', '测试环境说明');
+
+    render(<App />);
+    await screen.findByDisplayValue('C:/multi');
+    fireEvent.click(screen.getByRole('button', { name: /默认环境/u }));
+    fireEvent.click(screen.getByLabelText('测试环境'));
+
+    // 说明来源默认选「默认环境」；本用例显式切回“各环境各自说明”验证逐环境说明。
+    expect(screen.getByLabelText('说明来源')).toHaveValue('default');
+    fireEvent.change(screen.getByLabelText('说明来源'), { target: { value: '' } });
+
+    fireEvent.click(screen.getByRole('button', { name: '开始构建并发布' }));
+    await waitFor(() => expect(window.feDeployer.deploy.start).toHaveBeenCalledTimes(1));
+    expect(window.feDeployer.deploy.start).toHaveBeenCalledWith(expect.objectContaining({
+      environmentIds: ['default', 'env-beta'],
+      releaseNotesByEnvironment: { default: '默认环境说明', 'env-beta': '测试环境说明' },
+      environmentId: undefined,
+      releaseNotes: undefined,
+    }));
+    expect(await screen.findByText('全部 2 个环境发布成功：默认环境：成功；测试环境：成功')).toBeInTheDocument();
+  });
+
+  it('keeps at least one target environment selected and falls back to a single publish', async () => {
+    const one = multiEnvironmentConfig();
+    installApi([one], async () => one);
+    const start = window.feDeployer.deploy.start as unknown as { mockResolvedValue: (value: unknown) => unknown };
+    start.mockResolvedValue({ sessionId: 's', releaseId: 'r', status: 'success', message: '发布成功' });
+
+    render(<App />);
+    await screen.findByDisplayValue('C:/multi');
+    fireEvent.click(screen.getByRole('button', { name: /默认环境/u }));
+
+    // 唯一勾选的环境不允许取消：checkbox 保持勾选，发布按钮可用
+    const defaultCheckbox = screen.getByLabelText('默认环境') as HTMLInputElement;
+    fireEvent.click(defaultCheckbox);
+    expect(defaultCheckbox.checked).toBe(true);
+
+    fireEvent.click(screen.getByRole('button', { name: '开始构建并发布' }));
+    await waitFor(() => expect(window.feDeployer.deploy.start).toHaveBeenCalledTimes(1));
+    expect(window.feDeployer.deploy.start).toHaveBeenCalledWith(expect.objectContaining({
+      environmentIds: undefined,
+      environmentId: undefined,
+    }));
+  });
+
+  it('applies the chosen notes source with edits to all selected environments', async () => {
+    const one = multiEnvironmentConfig();
+    installApi([one], async () => one);
+    const start = window.feDeployer.deploy.start as unknown as { mockResolvedValue: (value: unknown) => unknown };
+    start.mockResolvedValue({ sessionId: 's', releaseId: 'r', status: 'success', message: '全部 2 个环境发布成功' });
+    localStorage.setItem('fe-deployer.notes.multi.env-beta', '测试环境说明');
+
+    render(<App />);
+    await screen.findByDisplayValue('C:/multi');
+    fireEvent.click(screen.getByRole('button', { name: /默认环境/u }));
+    fireEvent.click(screen.getByLabelText('测试环境'));
+
+    // 选择说明来源 = 测试环境：输入框载入其已保存说明，二次修改后发布
+    fireEvent.change(screen.getByLabelText('说明来源'), { target: { value: 'env-beta' } });
+    const notesInput = screen.getByRole('textbox', { name: '发布说明内容' });
+    expect(notesInput).toHaveValue('测试环境说明');
+    fireEvent.change(notesInput, { target: { value: '测试环境说明（已修改）' } });
+
+    fireEvent.click(screen.getByRole('button', { name: '开始构建并发布' }));
+    await waitFor(() => expect(window.feDeployer.deploy.start).toHaveBeenCalledTimes(1));
+    expect(window.feDeployer.deploy.start).toHaveBeenCalledWith(expect.objectContaining({
+      environmentIds: ['default', 'env-beta'],
+      releaseNotes: undefined,
+      releaseNotesByEnvironment: { default: '测试环境说明（已修改）', 'env-beta': '测试环境说明（已修改）' },
+    }));
   });
 
   it('shows the APK download QR dialog after a successful reactNative deploy', async () => {

@@ -526,4 +526,348 @@ describe('DeploymentOrchestrator', () => {
       await fs.rm(root, { recursive: true, force: true });
     }
   });
+
+  it('builds once and reuses the archive for same-source environments in a batch', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'fe-deployer-orchestrator-batch-'));
+    const workDirectory = path.join(root, 'sessions');
+    const projectDirectory = path.join(root, 'project');
+    await fs.mkdir(path.join(projectDirectory, 'build'), { recursive: true });
+    await fs.writeFile(path.join(projectDirectory, 'build', 'index.html'), '<h1>batch</h1>');
+    const connection: SshConnection = {
+      fingerprint: 'SHA256:test',
+      exec: async () => ({ code: 0, stdout: 'ok', stderr: '' }),
+      upload: async () => undefined,
+      writeFile: async () => undefined,
+      close: () => undefined,
+    };
+    const remoteState: RemoteDeploymentState = {
+      targetPath: '/srv/site',
+      packagePath: '/srv/.incoming/release.tar.gz',
+      checksumPath: '/srv/.incoming/release.tar.gz.sha256',
+      releasePath: '/srv/.releases/release',
+      releaseRootPath: '/srv/.releases',
+      versioned: true,
+      releaseId: 'release',
+    };
+    const installAndBuild = vi.fn(async () => undefined);
+    const archiveCreate = vi.fn(async (options: { releaseId: string }) => ({
+      archivePath: path.join(root, `${options.releaseId}.tar.gz`),
+      archiveName: `${options.releaseId}.tar.gz`,
+      sha256: 'checksum',
+      sizeBytes: 1,
+      outputDirectory: path.join(projectDirectory, 'build'),
+      releaseId: options.releaseId,
+      branch: 'main',
+      commit: 'a'.repeat(40),
+    }));
+    const connect = vi.fn(async () => connection);
+    const prepare = vi.fn(async () => remoteState);
+    const fakeBuild = {
+      prepareArtifact: async () => ({
+        outputDirectory: path.join(projectDirectory, 'build'),
+        hadOutput: false,
+        nodeModulesDirectory: path.join(projectDirectory, 'node_modules'),
+        hadNodeModules: false,
+        dependenciesReused: false,
+      }),
+      installAndBuild,
+      validateArtifact: async () => ({ outputDirectory: path.join(projectDirectory, 'build'), sizeBytes: 1 }),
+      restoreArtifact: async () => undefined,
+      cleanupDependencies: async () => undefined,
+    } as unknown as BuildService;
+    const fakeArchive = { create: archiveCreate } as unknown as ArchiveService;
+    const fakeGit = {
+      isRepository: async () => true,
+      getStatus: async () => ({ currentBranch: 'main', currentCommit: 'a'.repeat(40), detached: false, dirty: false, modifiedFiles: [], untrackedFiles: [], stagedFiles: [] }),
+      switchAndRecord: async () => ({ projectDirectory, originalBranch: 'main', originalCommit: 'a'.repeat(40), originalDetached: false, targetRef: 'main', phase: 'switched' }),
+      restore: async () => undefined,
+    } as unknown as GitService;
+    const fakeRemote = {
+      prepare,
+      activate: async () => ({ ...remoteState, activated: true }),
+      healthCheck: async () => undefined,
+      cleanup: async () => undefined,
+      rollback: async () => undefined,
+    } as unknown as RemoteDeployService;
+    const makeConfig = (remotePath: string, defaultRef: string): StoredDeployConfig => ({
+      ...structuredClone(DEFAULT_CONFIG),
+      id: 'batch',
+      displayName: 'Batch',
+      project: { ...structuredClone(DEFAULT_CONFIG.project), directory: projectDirectory },
+      server: { ...structuredClone(DEFAULT_CONFIG.server), host: `host-${remotePath}`, username: 'deploy', remotePath },
+      source: { ...structuredClone(DEFAULT_CONFIG.source), defaultRef, refType: 'branch' },
+    });
+    try {
+      const results = await new DeploymentOrchestrator({
+        workDirectory,
+        recovery: new RecoveryService(path.join(root, 'recovery')),
+        git: fakeGit,
+        build: fakeBuild,
+        archive: fakeArchive,
+        ssh: { connect } as unknown as SshService,
+        remote: fakeRemote,
+      }).executeBatch([
+        { runtime: { config: makeConfig('/srv/a', 'main'), credentials: {} } },
+        { runtime: { config: makeConfig('/srv/b', 'main'), credentials: {} } },
+      ], { configId: 'batch', configName: 'Batch' });
+
+      expect(results).toHaveLength(2);
+      expect(results[0]!.status).toBe('success');
+      expect(results[1]!.status).toBe('success');
+      // 同源组：依赖安装与构建、打包各只执行一次；远端部署每个环境各一次。
+      expect(installAndBuild).toHaveBeenCalledTimes(1);
+      expect(archiveCreate).toHaveBeenCalledTimes(1);
+      expect(connect).toHaveBeenCalledTimes(2);
+      expect(prepare).toHaveBeenCalledTimes(2);
+      // 复用环境与首个环境使用同一份发布包（同 SHA）。
+      expect(results[1]!.artifact?.sha256).toBe(results[0]!.artifact?.sha256);
+      // 批次目录在结束后被清理。
+      expect(await fs.readdir(workDirectory)).toHaveLength(0);
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('builds separately for environments with different source overrides', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'fe-deployer-orchestrator-batch-split-'));
+    const projectDirectory = path.join(root, 'project');
+    await fs.mkdir(path.join(projectDirectory, 'build'), { recursive: true });
+    await fs.writeFile(path.join(projectDirectory, 'build', 'index.html'), '<h1>batch</h1>');
+    const connection: SshConnection = {
+      fingerprint: 'SHA256:test',
+      exec: async () => ({ code: 0, stdout: 'ok', stderr: '' }),
+      upload: async () => undefined,
+      writeFile: async () => undefined,
+      close: () => undefined,
+    };
+    const remoteState: RemoteDeploymentState = {
+      targetPath: '/srv/site',
+      packagePath: '/srv/.incoming/release.tar.gz',
+      checksumPath: '/srv/.incoming/release.tar.gz.sha256',
+      releasePath: '/srv/.releases/release',
+      releaseRootPath: '/srv/.releases',
+      versioned: true,
+      releaseId: 'release',
+    };
+    const installAndBuild = vi.fn(async () => undefined);
+    const fakeBuild = {
+      prepareArtifact: async () => ({
+        outputDirectory: path.join(projectDirectory, 'build'),
+        hadOutput: false,
+        nodeModulesDirectory: path.join(projectDirectory, 'node_modules'),
+        hadNodeModules: false,
+        dependenciesReused: false,
+      }),
+      installAndBuild,
+      validateArtifact: async () => ({ outputDirectory: path.join(projectDirectory, 'build'), sizeBytes: 1 }),
+      restoreArtifact: async () => undefined,
+      cleanupDependencies: async () => undefined,
+    } as unknown as BuildService;
+    const fakeArchive = {
+      create: async (options: { releaseId: string }) => ({
+        archivePath: path.join(root, `${options.releaseId}.tar.gz`),
+        archiveName: `${options.releaseId}.tar.gz`,
+        sha256: 'checksum',
+        sizeBytes: 1,
+        outputDirectory: path.join(projectDirectory, 'build'),
+        releaseId: options.releaseId,
+      }),
+    } as unknown as ArchiveService;
+    const fakeGit = {
+      isRepository: async () => true,
+      getStatus: async () => ({ currentBranch: 'main', currentCommit: 'a'.repeat(40), detached: false, dirty: false, modifiedFiles: [], untrackedFiles: [], stagedFiles: [] }),
+      switchAndRecord: async () => ({ projectDirectory, originalBranch: 'main', originalCommit: 'a'.repeat(40), originalDetached: false, targetRef: 'x', phase: 'switched' }),
+      restore: async () => undefined,
+    } as unknown as GitService;
+    const fakeRemote = {
+      prepare: async () => remoteState,
+      activate: async () => ({ ...remoteState, activated: true }),
+      healthCheck: async () => undefined,
+      cleanup: async () => undefined,
+      rollback: async () => undefined,
+    } as unknown as RemoteDeployService;
+    const makeConfig = (host: string, defaultRef: string): StoredDeployConfig => ({
+      ...structuredClone(DEFAULT_CONFIG),
+      id: 'batch-split',
+      displayName: 'BatchSplit',
+      project: { ...structuredClone(DEFAULT_CONFIG.project), directory: projectDirectory },
+      server: { ...structuredClone(DEFAULT_CONFIG.server), host, username: 'deploy', remotePath: '/srv/site' },
+      source: { ...structuredClone(DEFAULT_CONFIG.source), defaultRef, refType: 'branch' },
+    });
+    try {
+      const results = await new DeploymentOrchestrator({
+        workDirectory: path.join(root, 'sessions'),
+        recovery: new RecoveryService(path.join(root, 'recovery')),
+        git: fakeGit,
+        build: fakeBuild,
+        archive: fakeArchive,
+        ssh: { connect: async () => connection } as unknown as SshService,
+        remote: fakeRemote,
+      }).executeBatch([
+        { runtime: { config: makeConfig('host-a', 'main'), credentials: {} } },
+        { runtime: { config: makeConfig('host-b', 'release'), credentials: {} } },
+      ], { configId: 'batch-split', configName: 'BatchSplit' });
+
+      // 分支不同（生效源码不同）：各环境独立构建。
+      expect(installAndBuild).toHaveBeenCalledTimes(2);
+      expect(results.every((result) => result.status === 'success')).toBe(true);
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('skips remaining same-source environments when the first one fails before archiving', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'fe-deployer-orchestrator-batch-fail-'));
+    const projectDirectory = path.join(root, 'project');
+    await fs.mkdir(path.join(projectDirectory, 'build'), { recursive: true });
+    await fs.writeFile(path.join(projectDirectory, 'build', 'index.html'), '<h1>batch</h1>');
+    const connect = vi.fn(async () => ({
+      fingerprint: 'SHA256:test',
+      exec: async () => ({ code: 0, stdout: 'ok', stderr: '' }),
+      upload: async () => undefined,
+      writeFile: async () => undefined,
+      close: () => undefined,
+    }) as SshConnection);
+    const installAndBuild = vi.fn(async () => { throw new Error('compile error'); });
+    const fakeBuild = {
+      prepareArtifact: async () => ({
+        outputDirectory: path.join(projectDirectory, 'build'),
+        hadOutput: false,
+        nodeModulesDirectory: path.join(projectDirectory, 'node_modules'),
+        hadNodeModules: false,
+        dependenciesReused: false,
+      }),
+      installAndBuild,
+      validateArtifact: async () => ({ outputDirectory: path.join(projectDirectory, 'build'), sizeBytes: 1 }),
+      restoreArtifact: async () => undefined,
+      cleanupDependencies: async () => undefined,
+    } as unknown as BuildService;
+    const fakeGit = {
+      isRepository: async () => false,
+      getStatus: async () => ({ currentCommit: '', detached: false, dirty: false, modifiedFiles: [], untrackedFiles: [], stagedFiles: [] }),
+    } as unknown as GitService;
+    const makeConfig = (host: string): StoredDeployConfig => ({
+      ...structuredClone(DEFAULT_CONFIG),
+      id: 'batch-fail',
+      displayName: 'BatchFail',
+      project: { ...structuredClone(DEFAULT_CONFIG.project), directory: projectDirectory },
+      server: { ...structuredClone(DEFAULT_CONFIG.server), host, username: 'deploy', remotePath: '/srv/site' },
+      source: { ...structuredClone(DEFAULT_CONFIG.source), defaultRef: '', refType: 'branch' },
+    });
+    try {
+      const results = await new DeploymentOrchestrator({
+        workDirectory: path.join(root, 'sessions'),
+        recovery: new RecoveryService(path.join(root, 'recovery')),
+        git: fakeGit,
+        build: fakeBuild,
+        ssh: { connect } as unknown as SshService,
+        remote: {} as unknown as RemoteDeployService,
+      }).executeBatch([
+        { runtime: { config: makeConfig('host-a'), credentials: {} }, environment: { id: 'env-a', name: '测试' } },
+        { runtime: { config: makeConfig('host-b'), credentials: {} }, environment: { id: 'env-b', name: '正式' } },
+      ], { configId: 'batch-fail', configName: 'BatchFail' });
+
+      expect(installAndBuild).toHaveBeenCalledTimes(1);
+      expect(connect).toHaveBeenCalledTimes(0);
+      expect(results[0]!.status).toBe('failed');
+      expect(results[1]!.status).toBe('failed');
+      expect(results[1]!.message).toContain('同源环境构建失败');
+      expect(results[1]!.environmentName).toBe('正式');
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('reuses the archive for later environments even when an earlier reuse deployment fails', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'fe-deployer-orchestrator-batch-reuse-'));
+    const projectDirectory = path.join(root, 'project');
+    await fs.mkdir(path.join(projectDirectory, 'build'), { recursive: true });
+    await fs.writeFile(path.join(projectDirectory, 'build', 'index.html'), '<h1>batch</h1>');
+    const connection: SshConnection = {
+      fingerprint: 'SHA256:test',
+      exec: async () => ({ code: 0, stdout: 'ok', stderr: '' }),
+      upload: async () => undefined,
+      writeFile: async () => undefined,
+      close: () => undefined,
+    };
+    const remoteState: RemoteDeploymentState = {
+      targetPath: '/srv/site',
+      packagePath: '/srv/.incoming/release.tar.gz',
+      checksumPath: '/srv/.incoming/release.tar.gz.sha256',
+      releasePath: '/srv/.releases/release',
+      releaseRootPath: '/srv/.releases',
+      versioned: true,
+      releaseId: 'release',
+    };
+    const installAndBuild = vi.fn(async () => undefined);
+    let healthChecks = 0;
+    const fakeBuild = {
+      prepareArtifact: async () => ({
+        outputDirectory: path.join(projectDirectory, 'build'),
+        hadOutput: false,
+        nodeModulesDirectory: path.join(projectDirectory, 'node_modules'),
+        hadNodeModules: false,
+        dependenciesReused: false,
+      }),
+      installAndBuild,
+      validateArtifact: async () => ({ outputDirectory: path.join(projectDirectory, 'build'), sizeBytes: 1 }),
+      restoreArtifact: async () => undefined,
+      cleanupDependencies: async () => undefined,
+    } as unknown as BuildService;
+    const fakeArchive = {
+      create: async (options: { releaseId: string }) => ({
+        archivePath: path.join(root, `${options.releaseId}.tar.gz`),
+        archiveName: `${options.releaseId}.tar.gz`,
+        sha256: 'checksum',
+        sizeBytes: 1,
+        outputDirectory: path.join(projectDirectory, 'build'),
+        releaseId: options.releaseId,
+      }),
+    } as unknown as ArchiveService;
+    const fakeGit = {
+      isRepository: async () => false,
+      getStatus: async () => ({ currentCommit: '', detached: false, dirty: false, modifiedFiles: [], untrackedFiles: [], stagedFiles: [] }),
+    } as unknown as GitService;
+    const fakeRemote = {
+      prepare: async () => remoteState,
+      activate: async () => ({ ...remoteState, activated: true }),
+      healthCheck: async () => {
+        healthChecks += 1;
+        if (healthChecks === 1) throw new Error('health check failed');
+      },
+      cleanup: async () => undefined,
+      rollback: async () => undefined,
+    } as unknown as RemoteDeployService;
+    const makeConfig = (host: string): StoredDeployConfig => ({
+      ...structuredClone(DEFAULT_CONFIG),
+      id: 'batch-reuse',
+      displayName: 'BatchReuse',
+      project: { ...structuredClone(DEFAULT_CONFIG.project), directory: projectDirectory },
+      server: { ...structuredClone(DEFAULT_CONFIG.server), host, username: 'deploy', remotePath: '/srv/site' },
+      source: { ...structuredClone(DEFAULT_CONFIG.source), defaultRef: '', refType: 'branch' },
+    });
+    try {
+      const results = await new DeploymentOrchestrator({
+        workDirectory: path.join(root, 'sessions'),
+        recovery: new RecoveryService(path.join(root, 'recovery')),
+        git: fakeGit,
+        build: fakeBuild,
+        archive: fakeArchive,
+        ssh: { connect: async () => connection } as unknown as SshService,
+        remote: fakeRemote,
+      }).executeBatch([
+        { runtime: { config: makeConfig('host-a'), credentials: {} } },
+        { runtime: { config: makeConfig('host-b'), credentials: {} } },
+        { runtime: { config: makeConfig('host-c'), credentials: {} } },
+      ], { configId: 'batch-reuse', configName: 'BatchReuse' });
+
+      // 组首部署失败（健康检查且已激活 → 自动回滚），但归档有效：后续环境仍然复用，不重新构建。
+      expect(installAndBuild).toHaveBeenCalledTimes(1);
+      expect(results[0]!.status).toBe('rolledBack');
+      expect(results[1]!.status).toBe('success');
+      expect(results[2]!.status).toBe('success');
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
 });

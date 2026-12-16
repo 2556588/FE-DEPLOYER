@@ -19,6 +19,8 @@ import type {
 export interface SaveConfigRequest {
   config: PublicDeployConfig;
   credentials?: RuntimeCredentials;
+  /** 本次输入凭据归属的环境 id（当前编辑环境）；缺省或 'default' 表示默认环境（顶层 server）。 */
+  environmentId?: string;
 }
 
 export interface DeployRequest {
@@ -27,14 +29,27 @@ export interface DeployRequest {
   trustUnknownHost?: boolean;
   /** 用户手填的更新说明，随本次发布固化到远端 manifest 与本地历史。 */
   releaseNotes?: string;
-  /** 本次发布使用的环境 id（单配置多环境）；缺省或 'default' 表示默认环境。 */
+  /**
+   * 本次输入凭据归属的环境 id（单配置多环境）；缺省或 'default' 表示默认环境。
+   * 多环境发布（environmentIds 传多个）时仅该环境使用本次输入的凭据，其余环境用各自已保存凭据。
+   */
   environmentId?: string;
+  /** 多环境发布：按顺序依次发布的环境 id 列表（可含 'default'）；缺省时按 environmentId 单环境发布。 */
+  environmentIds?: string[];
+  /** 多环境发布：各环境各自的发布说明（缺省的环境不带说明）。 */
+  releaseNotesByEnvironment?: Record<string, string>;
   /**
    * 一次性跳过构建：不切分支、不装依赖、不执行构建命令，
    * 直接校验并打包项目里现有的构建产物发布；仅在本次任务生效，不写入配置。
    */
   skipBuild?: boolean;
 }
+
+/** deploy:start 的返回：多环境发布时额外携带逐环境结果。 */
+export type DeployStartResult = import('./config-types').DeploymentResult & {
+  /** 多环境发布（environmentIds 传入多个环境）时的逐环境发布结果；单环境发布无此字段。 */
+  environmentResults?: import('./config-types').DeploymentResult[];
+};
 
 export interface FeDeployerApi {
   config: {
@@ -68,7 +83,7 @@ export interface FeDeployerApi {
     }>;
   };
   deploy: {
-    start(request: DeployRequest): Promise<import('./config-types').DeploymentResult>;
+    start(request: DeployRequest): Promise<DeployStartResult>;
     cancel(): Promise<void>;
     onProgress(listener: (progress: import('./config-types').DeployProgress) => void): () => void;
     /** 发布内容预览：只读远端 current 指针并做本地 git log 对比。 */

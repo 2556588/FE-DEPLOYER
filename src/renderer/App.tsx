@@ -123,6 +123,12 @@ export function App(): JSX.Element {
   const [isDirty, setIsDirty] = useState(false);
   /** 当前选中的发布环境 id（单配置多环境）；'default' 表示顶层共享配置。 */
   const [activeEnvironmentId, setActiveEnvironmentId] = useState(DEFAULT_ENVIRONMENT_ID);
+  /** 发布环境多选器：本次发布要依次发布的环境 id 列表（'default' 表示默认环境）。 */
+  const [deployEnvSelection, setDeployEnvSelection] = useState<string[]>([DEFAULT_ENVIRONMENT_ID]);
+  const [deployEnvPickerOpen, setDeployEnvPickerOpen] = useState(false);
+  /** 说明来源：默认与「默认环境」一致（可二次修改，仅本次发布生效）；'' = 各环境各自说明。 */
+  const [notesSourceId, setNotesSourceId] = useState(DEFAULT_ENVIRONMENT_ID);
+  const [syncedNotes, setSyncedNotes] = useState('');
   const loadRequestRef = useRef(0);
   const logWindowRef = useRef<HTMLDivElement>(null);
   const logStickBottomRef = useRef(true);
@@ -170,7 +176,10 @@ export function App(): JSX.Element {
     setLogs([]);
     setNotice(undefined);
     // 发布说明按配置（及环境）记忆在 localStorage，下次发布自动带出、可修改。
+    // 说明来源默认选「默认环境」，输入框载入其已保存说明供二次修改。
     try { setReleaseNotes(localStorage.getItem(environmentNotesKey(id, DEFAULT_ENVIRONMENT_ID)) || ''); } catch { setReleaseNotes(''); }
+    setNotesSourceId(DEFAULT_ENVIRONMENT_ID);
+    try { setSyncedNotes(localStorage.getItem(environmentNotesKey(id, DEFAULT_ENVIRONMENT_ID)) || ''); } catch { setSyncedNotes(''); }
     if (clearDirty) setIsDirty(false);
     if (loaded.project.directory) {
       void inspectProject(loaded.project.directory, (next) => {
@@ -280,7 +289,49 @@ export function App(): JSX.Element {
     setCredentials({});
     setPendingFingerprint('');
     setTrustUnknownHost(false);
+    // 说明来源保持不变（默认「默认环境」，与编辑环境解耦）；仅刷新当前编辑环境各自说明。
     try { setReleaseNotes(localStorage.getItem(environmentNotesKey(config.id, environmentId)) || ''); } catch { setReleaseNotes(''); }
+  };
+
+  // ---- 发布环境多选：可勾选默认环境与附加环境的任意组合，按顺序串行发布 ----
+  const deployEnvironmentOptions = useMemo(() => [
+    { id: DEFAULT_ENVIRONMENT_ID, name: '默认环境' },
+    ...environments.map((item) => ({ id: item.id, name: item.name })),
+  ], [environments]);
+  /** 过滤掉已被删除的环境；全部失效时回退到默认环境，保证至少发布一个目标。 */
+  const deployTargetIds = useMemo(() => {
+    const valid = deployEnvSelection.filter((id) => deployEnvironmentOptions.some((item) => item.id === id));
+    return valid.length ? valid : [DEFAULT_ENVIRONMENT_ID];
+  }, [deployEnvSelection, deployEnvironmentOptions]);
+  const deployTargetLabel = useMemo(() => {
+    if (deployEnvironmentOptions.length > 1 && deployTargetIds.length === deployEnvironmentOptions.length) return `全部环境（${deployTargetIds.length}）`;
+    return deployTargetIds.map((id) => deployEnvironmentOptions.find((item) => item.id === id)?.name || id).join('、');
+  }, [deployTargetIds, deployEnvironmentOptions]);
+
+  /** 勾选/取消一个发布环境；至少保留一个目标，最后一个不允许取消。 */
+  const toggleDeployEnvironment = (environmentId: string): void => {
+    setDeployEnvSelection((previous) => {
+      if (!previous.includes(environmentId)) {
+        const order = deployEnvironmentOptions.map((item) => item.id);
+        return order.filter((id) => previous.includes(id) || id === environmentId);
+      }
+      if (previous.length <= 1) return previous;
+      const order = deployEnvironmentOptions.map((item) => item.id);
+      return order.filter((id) => previous.includes(id) && id !== environmentId);
+    });
+  };
+
+  /** 某个环境的发布说明：当前编辑环境用输入框实时内容，其余环境读按环境记忆的 localStorage。 */
+  const releaseNotesFor = (environmentId: string): string => {
+    if (environmentId === activeEnvironmentId) return releaseNotes.trim();
+    if (!config) return '';
+    try { return (localStorage.getItem(environmentNotesKey(config.id, environmentId)) || '').trim(); } catch { return ''; }
+  };
+
+  /** 选定说明来源：载入来源环境已保存的说明供二次修改；清空来源恢复“各环境各自说明”。 */
+  const chooseNotesSource = (environmentId: string): void => {
+    setNotesSourceId(environmentId);
+    setSyncedNotes(environmentId ? releaseNotesFor(environmentId) : '');
   };
 
   /** 添加环境：复制当前环境的服务器配置作为起点，字段（含保存的加密凭据）独立维护。 */
@@ -417,7 +468,8 @@ export function App(): JSX.Element {
     if (!config) return;
     setBusy(true);
     try {
-      const saved = await window.feDeployer.config.save({ config, credentials });
+      // 凭据归属当前编辑环境：附加环境保存时带上 environmentId，避免密码写进默认环境。
+      const saved = await window.feDeployer.config.save({ config, credentials, environmentId: activeEnvironmentId !== DEFAULT_ENVIRONMENT_ID ? activeEnvironmentId : undefined });
       setConfig(saved);
       setSelectedId(saved.id);
       setCredentials({});
@@ -671,6 +723,7 @@ export function App(): JSX.Element {
   /** 发布入口：当前环境开启 requireDeployConfirm 时先要求输入配置名称确认，每次发布都重新确认。 */
   const startDeploy = (): void => {
     if (!config) return;
+    setDeployEnvPickerOpen(false);
     if (effectiveDeployment?.requireDeployConfirm) {
       setDeployConfirmDialog({ value: '' });
       return;
@@ -688,22 +741,37 @@ export function App(): JSX.Element {
 
   const runDeploy = async (): Promise<void> => {
     if (!config) return;
+    const multiEnvironment = deployTargetIds.length > 1;
     setBusy(true);
     setDeploying(true);
     setLogs([]);
     setProgress(undefined);
-    setNotice({ kind: 'info', text: '发布任务已开始。界面临时修改会用于本次任务，但不会自动写入配置文件。' });
+    setNotice({ kind: 'info', text: multiEnvironment
+      ? `多环境发布任务已开始：将按顺序发布 ${deployTargetLabel}；某环境失败不影响后续环境，结束后统一汇总。`
+      : '发布任务已开始。界面临时修改会用于本次任务，但不会自动写入配置文件。' });
     try {
       // 发送前按“workspace 或目标分支留空”收敛：引用类型中途被切换时，隐藏的勾选不会把 skipBuild 带出去。
       // 环境覆盖分支时以环境的生效 source 为准。
       const source = effectiveSource || config.source;
       const usesCurrentWorkspace = source.refType === 'workspace' || !source.defaultRef.trim();
+      // environmentId 始终表示“本次输入凭据归属的环境”（即当前编辑环境）；
+      // 多环境时其余环境使用各自已保存凭据。说明来源选定后，所有勾选环境用同一份（可改后的）说明。
+      const useSyncedNotes = notesSourceId !== '';
+      const syncedNotesValue = syncedNotes.trim();
       const result = await window.feDeployer.deploy.start({
         config,
         credentials,
         trustUnknownHost,
-        releaseNotes: releaseNotes.trim() || undefined,
+        releaseNotes: multiEnvironment
+          ? undefined
+          : useSyncedNotes ? syncedNotesValue || undefined : releaseNotesFor(deployTargetIds[0]!) || undefined,
         environmentId: activeEnvironmentId !== DEFAULT_ENVIRONMENT_ID ? activeEnvironmentId : undefined,
+        environmentIds: multiEnvironment ? deployTargetIds : undefined,
+        releaseNotesByEnvironment: multiEnvironment
+          ? useSyncedNotes
+            ? Object.fromEntries(deployTargetIds.map((id) => [id, syncedNotesValue]).filter(([, notes]) => Boolean(notes)))
+            : Object.fromEntries(deployTargetIds.map((id) => [id, releaseNotesFor(id)]).filter(([, notes]) => Boolean(notes)))
+          : undefined,
         skipBuild: skipBuild && usesCurrentWorkspace ? true : undefined,
       });
       setLastDeploy({ ...result, configId: config.id });
@@ -1100,7 +1168,15 @@ export function App(): JSX.Element {
           {deployment.healthCheck.enabled && <div className="two-columns"><Field label="检查 URL"><input value={deployment.healthCheck.url || ''} placeholder="https://example.com/health" onChange={(event) => { const url = event.target.value; if (deployOverrideActive) updateDeploymentOverrides((overrides) => ({ ...overrides, healthCheck: { ...(overrides.healthCheck ?? config.deployment.healthCheck), url } })); else updateConfig((previous) => ({ ...previous, deployment: { ...previous.deployment, healthCheck: { ...previous.deployment.healthCheck, url } } })); }} /></Field><Field label="预期 HTTP 状态"><input type="number" value={deployment.healthCheck.expectedStatus} onChange={(event) => { const expectedStatus = Number(event.target.value); if (deployOverrideActive) updateDeploymentOverrides((overrides) => ({ ...overrides, healthCheck: { ...(overrides.healthCheck ?? config.deployment.healthCheck), expectedStatus } })); else updateConfig((previous) => ({ ...previous, deployment: { ...previous.deployment, healthCheck: { ...previous.deployment.healthCheck, expectedStatus } } })); }} /></Field></div>}
           <Toggle label="发布前需输入配置名称确认" hint="开启后每次点击发布都要完整输入配置名称才会执行；建议正式环境开启，防止误发。可按环境独立覆盖。" checked={Boolean(deployment.requireDeployConfirm)} onChange={(checked) => { const requireDeployConfirm = checked || undefined; if (deployOverrideActive) updateDeploymentOverrides((overrides) => ({ ...overrides, requireDeployConfirm })); else updateConfig((previous) => ({ ...previous, deployment: { ...previous.deployment, requireDeployConfirm } })); }} />
           <Field label="发布说明（可选）" hint="本次更新内容，例如：更新：1. xxx 2. xxx。会随版本固化，回滚列表里可看到每个版本当时填的说明；按配置和环境自动记忆上次内容">
-            <textarea value={releaseNotes} rows={3} placeholder={'更新：1. 修复xx页面样式\n     2. 新增xx导出功能'} onChange={(event) => { const value = event.target.value; setReleaseNotes(value); try { localStorage.setItem(environmentNotesKey(config.id, activeEnvironmentId), value); } catch { /* 忽略存储失败 */ } }} />
+            {deployEnvironmentOptions.length > 1 && <div className="notes-source-row">
+              <label className="notes-source-label">说明来源</label>
+              <select aria-label="说明来源" value={notesSourceId} onChange={(event) => chooseNotesSource(event.target.value)}>
+                <option value="">各环境各自说明</option>
+                {deployEnvironmentOptions.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
+              </select>
+              {notesSourceId && <span className="notes-source-hint">与「{deployEnvironmentOptions.find((item) => item.id === notesSourceId)?.name || notesSourceId}」一致：可修改，发布时应用于所有勾选环境，不写入各环境已保存说明</span>}
+            </div>}
+            <textarea aria-label="发布说明内容" value={notesSourceId ? syncedNotes : releaseNotes} rows={3} placeholder={'更新：1. 修复xx页面样式\n     2. 新增xx导出功能'} onChange={(event) => { const value = event.target.value; const persist = (environmentId: string): void => { try { localStorage.setItem(environmentNotesKey(config.id, environmentId), value); } catch { /* 忽略存储失败 */ } }; if (notesSourceId) { setSyncedNotes(value); if (notesSourceId === activeEnvironmentId) { setReleaseNotes(value); persist(activeEnvironmentId); } return; } setReleaseNotes(value); persist(activeEnvironmentId); }} />
           </Field>
           <div className="action-row"><button className="button secondary" disabled={busy || !isDirty} onClick={discardChanges}>放弃临时修改</button><button className={`button secondary${isDirty ? ' warning-pulse' : ''}`} disabled={busy} onClick={() => void saveConfig()}>保存配置</button></div>
           {isDirty && <div className="unsaved">● 当前有未保存的临时修改</div>}
@@ -1135,10 +1211,21 @@ export function App(): JSX.Element {
         </div>
         <div className="execution-actions">
           {deploying && <button className="button danger" onClick={() => void cancelDeploy()}>取消任务</button>}
-          {environments.length > 0 && <select aria-label="发布环境" className="env-deploy-select" value={activeEnvironmentId} disabled={busy || deploying} title="选择本次发布的目标环境" onChange={(event) => switchEnvironment(event.target.value)}>
-            <option value={DEFAULT_ENVIRONMENT_ID}>默认环境</option>
-            {environments.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
-          </select>}
+          {deployEnvironmentOptions.length > 1 && <div className="env-picker">
+            <button type="button" className="button secondary env-picker-trigger" aria-haspopup="listbox" aria-expanded={deployEnvPickerOpen} disabled={busy || deploying} title="选择本次发布的目标环境（可多选，按顺序串行发布）" onClick={() => setDeployEnvPickerOpen((v) => !v)}>
+              <Icon name="git-branch" size={13} />
+              <span className="env-picker-label">{deployTargetLabel}</span>
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6" /></svg>
+            </button>
+            {deployEnvPickerOpen && <div className="env-picker-dropdown" role="listbox" aria-label="发布环境多选" onKeyDown={(event) => { if (event.key === 'Escape') setDeployEnvPickerOpen(false); }}>
+              {deployEnvironmentOptions.map((item) => (
+                <label key={item.id} className="env-picker-item">
+                  <input type="checkbox" checked={deployTargetIds.includes(item.id)} disabled={busy || deploying} onChange={() => toggleDeployEnvironment(item.id)} />
+                  <span>{item.name}</span>
+                </label>
+              ))}
+            </div>}
+          </div>}
           <button className="button secondary" disabled={busy || deploying} title="把远端发布目录切换回保留的历史版本（数据以远端实际保留内容为准）" onClick={() => void openRollbackDialog()}><Icon name="refresh" size={13} />回滚到历史版本</button>
           <button className="button secondary" disabled={busy || deploying} title="查看当前线上版本到目标版本之间的提交列表" onClick={() => void openPreview()}><Icon name="git-branch" size={13} />预览发布内容</button>
           <button className="button secondary" disabled={busy || deploying} title="查看本机的发布记录（状态、耗时与过程日志，只读）" onClick={() => void openHistoryDialog()}><Icon name="terminal" size={13} />发布历史</button>
@@ -1169,7 +1256,7 @@ export function App(): JSX.Element {
           <p className="modal-message">此配置已开启发布确认。请核对目标信息，并完整输入配置名称后才能执行发布。</p>
           <ul className="deploy-confirm-list">
             <li><span>配置</span><strong>{config.displayName}</strong></li>
-            <li><span>环境</span><strong>{activeEnvironment ? activeEnvironment.name : '默认环境'}</strong></li>
+            <li><span>环境</span><strong>{deployTargetIds.map((id) => deployEnvironmentOptions.find((item) => item.id === id)?.name || id).join('、')}{deployTargetIds.length > 1 && '（按顺序依次发布；失败继续后续环境，说明与凭据按各环境已保存内容使用）'}</strong></li>
             <li><span>发布目标</span><strong>{source.refType === 'workspace' ? '当前工作区' : source.defaultRef || '当前分支'}</strong></li>
             <li><span>服务器</span><strong>{server.host}:{server.port}</strong></li>
             <li><span>远程目录</span><strong>{server.remotePath || '（未填写）'}</strong></li>

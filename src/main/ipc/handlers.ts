@@ -4,7 +4,6 @@ import type { IpcMainInvokeEvent } from 'electron';
 import type {
   PublicDeployConfig,
   RuntimeCredentials,
-  ServerAuthentication,
   StoredDeployConfig,
   GitSessionState,
   DeploymentHistoryRecord,
@@ -13,14 +12,13 @@ import type {
   RemoteCurrentDeployment,
   RemoteReleasesResult,
 } from '../../shared/config-types';
-import type { DeployRequest, SaveConfigRequest } from '../../shared/ipc-types';
+import type { DeployRequest, DeployStartResult, SaveConfigRequest } from '../../shared/ipc-types';
 import type { AppSettingsInput } from '../../shared/update-types';
-import { parseDeployConfig } from '../../shared/config-schema';
 import { listEnvironments, resolveEnvironment } from '../../shared/deploy-environments';
 import { errorMessage, UserFacingError } from '../../shared/errors';
 import { ConfigRegistry } from '../services/config-registry';
 import { removeTree } from '../services/build-service';
-import { DeploymentOrchestrator } from '../services/deployment-orchestrator';
+import { DeploymentOrchestrator, type BatchDeployItem } from '../services/deployment-orchestrator';
 import { GitService, isFullCommitHash } from '../services/git-service';
 import { ProjectInspector } from '../services/project-inspector';
 import { RecoveryService } from '../services/recovery-service';
@@ -34,6 +32,7 @@ import { UpdateService } from '../services/update-service';
 import { buildDeployNotificationContent, shouldNotifyDeployResult } from '../services/deploy-notify-content';
 import { defaultResourceLockService, type ResourceLockService } from '../services/resource-lock';
 import { isAllowedRendererNavigation } from '../navigation-policy';
+import { editableToStored } from './credential-wiring';
 import {
   appSettingsSaveArgsSchema,
   defaultPathArgsSchema,
@@ -88,7 +87,7 @@ export function registerIpcHandlers(dependencies: IpcDependencies): void {
   handle('config:save', saveArgsSchema, async (args) => {
     const request = args[0] as SaveConfigRequest;
     const existing = await loadExisting(dependencies.registry, request.config.id);
-    const stored = await editableToStored(request.config, existing, request.credentials, secretStorage);
+    const stored = await editableToStored(request.config, existing, request.credentials, secretStorage, true, request.environmentId);
     return dependencies.registry.toPublic(await dependencies.registry.save(stored));
   });
 
@@ -132,25 +131,88 @@ export function registerIpcHandlers(dependencies: IpcDependencies): void {
     const controller = new AbortController();
     activeController = controller;
     try {
+      const environmentIds = request.environmentIds?.length
+        ? [...new Set(request.environmentIds)]
+        : [request.environmentId || 'default'];
+      // 多环境串行发布：同一项目的资源锁不支持并发，失败后继续剩余环境，最后聚合结果。
+      const multiEnvironment = environmentIds.length > 1;
+      const environmentNames = await loadEnvironmentNames(dependencies, request.config);
       const existing = await loadExisting(dependencies.registry, request.config.id);
-      const stored = await editableToStored(request.config, existing, request.credentials, secretStorage, false, request.environmentId);
-      const resolved = resolveRuntimeEnvironment(stored, request.environmentId);
-      const credentials = await resolveCredentials(resolved.runtime, request.credentials, secretStorage);
-      return await dependencies.orchestrator.execute({
-        runtime: { config: resolved.runtime, credentials },
-        signal: controller.signal,
-        trustUnknownHost: request.trustUnknownHost,
-        releaseNotes: request.releaseNotes,
-        config: { id: request.config.id, name: request.config.displayName },
-        environment: resolved.environment,
-        skipBuild: request.skipBuild,
-        onProgress: (progress) => {
-          for (const window of BrowserWindow.getAllWindows()) window.webContents.send('deploy:progress', progress);
-        },
-      }).then((result) => {
-        notifyDeployOutcome(result);
-        return result;
-      });
+      const credentialOwner = request.environmentId || 'default';
+      const results: DeploymentResult[] = [];
+      const items: BatchDeployItem[] = [];
+      for (const [index, environmentId] of environmentIds.entries()) {
+        const environmentLabel = environmentNames.get(environmentId) || environmentId;
+        try {
+          // 本次输入的凭据只归属 environmentId 对应的环境；其余环境沿用各自已保存凭据。
+          // 旧版单环境请求（无 environmentIds）始终使用本次输入的凭据，行为不变。
+          const credentialEnvironmentId = environmentId === 'default' ? undefined : environmentId;
+          const itemCredentials = !multiEnvironment || environmentId === credentialOwner ? request.credentials : undefined;
+          const stored = await editableToStored(request.config, existing, itemCredentials, secretStorage, false, credentialEnvironmentId);
+          const resolved = resolveRuntimeEnvironment(stored, credentialEnvironmentId);
+          const credentials = await resolveCredentials(resolved.runtime, itemCredentials, secretStorage);
+          const releaseNotes = multiEnvironment
+            ? request.releaseNotesByEnvironment?.[environmentId]?.trim() || undefined
+            : request.releaseNotes;
+          items.push({
+            runtime: { config: resolved.runtime, credentials },
+            trustUnknownHost: request.trustUnknownHost,
+            releaseNotes,
+            environment: resolved.environment,
+            onProgress: (progress) => {
+              // 多环境时日志加环境前缀、百分比按环境数分段折算，整体仍覆盖 0-100。
+              const percent = multiEnvironment && progress.percent !== undefined
+                ? Math.round(((index + Math.max(0, Math.min(100, progress.percent)) / 100) / environmentIds.length) * 100)
+                : progress.percent;
+              const message = multiEnvironment ? `[${environmentLabel} ${index + 1}/${environmentIds.length}] ${progress.message}` : progress.message;
+              for (const window of BrowserWindow.getAllWindows()) window.webContents.send('deploy:progress', { ...progress, message, percent });
+            },
+          });
+        } catch (error) {
+          // 单环境保持抛错（渲染层按原逻辑展示）；多环境记为该环境失败后继续。
+          if (!multiEnvironment) throw error;
+          results.push({
+            sessionId: '',
+            releaseId: '',
+            status: 'failed',
+            message: errorMessage(error),
+            configId: request.config.id,
+            configName: request.config.displayName,
+            environmentId: environmentId === 'default' ? undefined : environmentId,
+            environmentName: environmentId === 'default' ? undefined : environmentLabel,
+          });
+        }
+      }
+      if (items.length > 1) {
+        // 同源环境共享一次构建：批次内按生效源码配置分组，组内复用同一份发布包。
+        results.push(...await dependencies.orchestrator.executeBatch(items, {
+          signal: controller.signal,
+          configId: request.config.id,
+          configName: request.config.displayName,
+          skipBuild: request.skipBuild,
+        }));
+      } else if (items.length === 1) {
+        const item = items[0]!;
+        results.push(await dependencies.orchestrator.execute({
+          runtime: item.runtime,
+          signal: controller.signal,
+          trustUnknownHost: item.trustUnknownHost,
+          releaseNotes: item.releaseNotes,
+          config: { id: request.config.id, name: request.config.displayName },
+          environment: item.environment,
+          skipBuild: request.skipBuild,
+          onProgress: item.onProgress,
+        }));
+      }
+      if (!multiEnvironment) {
+        const single = results[0];
+        if (!single) throw new UserFacingError('deploy-cancelled', '发布任务未执行');
+        notifyDeployOutcome(single);
+        return single;
+      }
+      const aggregate = aggregateDeployResults(results, environmentIds, environmentNames, request, controller.signal.aborted);
+      notifyDeployOutcome(aggregate);
+      return aggregate;
     } finally {
       if (activeController === controller) activeController = undefined;
     }
@@ -299,69 +361,78 @@ export function assertTrustedIpcSender(event: IpcMainInvokeEvent, rendererEntry:
   }
 }
 
-async function editableToStored(
-  editable: PublicDeployConfig,
-  existing: StoredDeployConfig | undefined,
-  credentials: RuntimeCredentials | undefined,
-  secretStorage: SecretStorageAdapter,
-  persistCredential = true,
-  environmentId?: string,
-): Promise<StoredDeployConfig> {
-  const stored = {
-    ...editable,
-    server: {
-      ...editable.server,
-      authentication: await wireAuthentication(editable.server.authentication, existing?.server.authentication, credentials, persistCredential, secretStorage),
-    },
-  } as unknown as StoredDeployConfig;
-  // 各环境的凭据独立挂靠在环境的 authentication 里；当前选中环境才接收本次输入的凭据。
-  if (editable.environments?.length) {
-    stored.environments = await Promise.all(editable.environments.map(async (environment) => {
-      const existingEnvironment = existing?.environments?.find((item) => item.id === environment.id);
-      const environmentCredentials = environment.id === environmentId ? credentials : undefined;
-      return {
-        ...environment,
-        server: {
-          ...environment.server,
-          authentication: await wireAuthentication(environment.server.authentication, existingEnvironment?.server.authentication, environmentCredentials, persistCredential, secretStorage),
-        },
-      } as NonNullable<StoredDeployConfig['environments']>[number];
-    }));
-  }
-  return parseDeployConfig(stored);
-}
-
-/** 把界面提交的认证配置与已保存的加密凭据合并：勾选记住且本次有输入则加密，否则沿用已保存凭据。 */
-async function wireAuthentication(
-  authenticationInput: PublicDeployConfig['server']['authentication'],
-  existingAuthentication: StoredDeployConfig['server']['authentication'] | undefined,
-  credentials: RuntimeCredentials | undefined,
-  persistCredential: boolean,
-  secretStorage: SecretStorageAdapter,
-): Promise<ServerAuthentication> {
-  const authentication: ServerAuthentication = authenticationInput.type === 'password'
-    ? { type: 'password', savePassword: authenticationInput.savePassword }
-    : { type: 'privateKey', savePassword: authenticationInput.savePassword };
-  if (persistCredential && authentication.savePassword && credentials) {
-    if (authentication.type === 'password' && credentials.password) authentication.encryptedPassword = await secretStorage.encrypt(credentials.password);
-    if (authentication.type === 'privateKey' && credentials.privateKey) authentication.encryptedPrivateKey = await secretStorage.encrypt(credentials.privateKey);
-  } else if (persistCredential && authentication.savePassword && existingAuthentication?.type === authentication.type) {
-    if (authentication.type === 'password' && existingAuthentication.type === 'password') authentication.encryptedPassword = existingAuthentication.encryptedPassword;
-    if (authentication.type === 'privateKey' && existingAuthentication.type === 'privateKey') authentication.encryptedPrivateKey = existingAuthentication.encryptedPrivateKey;
-  } else if (!persistCredential && existingAuthentication?.type === authentication.type) {
-    if (authentication.type === 'password' && existingAuthentication.type === 'password') authentication.encryptedPassword = existingAuthentication.encryptedPassword;
-    if (authentication.type === 'privateKey' && existingAuthentication.type === 'privateKey') authentication.encryptedPrivateKey = existingAuthentication.encryptedPrivateKey;
-  }
-  return authentication;
-}
-
-/** 解析本次任务使用的环境并返回运行时配置与环境展示信息。 */
 function resolveRuntimeEnvironment(config: StoredDeployConfig, environmentId?: string): { runtime: StoredDeployConfig; environment?: { id: string; name: string } } {
   if (!environmentId || environmentId === 'default') return { runtime: config };
   const environment = listEnvironments(config).find((item) => item.id === environmentId);
   return {
     runtime: resolveEnvironment(config, environmentId),
     environment: { id: environmentId, name: environment?.name || environmentId },
+  };
+}
+
+/** 加载配置内的环境名称映射（id → 展示名，含默认环境），供多环境发布日志与汇总展示。 */
+async function loadEnvironmentNames(dependencies: IpcDependencies, config: PublicDeployConfig): Promise<Map<string, string>> {
+  const names = new Map<string, string>([['default', '默认环境']]);
+  for (const environment of config.environments ?? []) names.set(environment.id, environment.name);
+  // 以已保存配置为准补齐（临时界面修改可能缺少环境定义）。
+  try {
+    const existing = await loadExisting(dependencies.registry, config.id);
+    for (const environment of listEnvironments(existing ?? ({} as StoredDeployConfig))) {
+      if (!names.has(environment.id)) names.set(environment.id, environment.name);
+    }
+  } catch {
+    // 名称仅用于展示，读取失败不影响发布。
+  }
+  return names;
+}
+
+/**
+ * 聚合多环境发布结果：失败后继续的策略下，逐环境状态汇总为一条结果。
+ * 全部成功 → success；任一结果未知 → uncertain；有成功 → partialSuccess；全部取消 → cancelled；其余 → failed。
+ */
+function aggregateDeployResults(
+  results: DeploymentResult[],
+  environmentIds: string[],
+  environmentNames: Map<string, string>,
+  request: DeployRequest,
+  cancelled: boolean,
+): DeployStartResult {
+  const succeeded = results.filter((item) => item.status === 'success');
+  const attempted = new Set(results.map((item) => item.environmentId || 'default'));
+  const skipped = environmentIds.filter((id) => !attempted.has(id));
+  const statusLabel: Record<DeploymentResult['status'], string> = {
+    success: '成功',
+    failed: '失败',
+    rolledBack: '已回滚',
+    partialSuccess: '部分成功',
+    cancelled: '已取消',
+    uncertain: '结果未知',
+  };
+  const parts = results.map((item) => {
+    const label = item.environmentName || (item.environmentId ? environmentNames.get(item.environmentId) || item.environmentId : '默认环境');
+    return `${label}：${statusLabel[item.status]}${item.status === 'success' ? '' : `（${item.message.slice(0, 160)}）`}`;
+  });
+  if (skipped.length) {
+    parts.push(`${skipped.map((id) => environmentNames.get(id) || id).join('、')}：未执行（任务${cancelled ? '已取消' : '中止'}）`);
+  }
+  let status: DeploymentResult['status'];
+  if (succeeded.length === environmentIds.length) status = 'success';
+  else if (results.some((item) => item.status === 'uncertain')) status = 'uncertain';
+  else if (succeeded.length > 0) status = 'partialSuccess';
+  else if (results.length > 0 && results.every((item) => item.status === 'cancelled')) status = 'cancelled';
+  else status = 'failed';
+  const message = status === 'success'
+    ? `全部 ${environmentIds.length} 个环境发布成功：${parts.join('；')}`
+    : `多环境发布结束（成功 ${succeeded.length}/${environmentIds.length}）：${parts.join('；')}`;
+  const firstSuccess = succeeded[0];
+  return {
+    sessionId: firstSuccess?.sessionId || results[0]?.sessionId || '',
+    releaseId: firstSuccess?.releaseId || '',
+    status,
+    message,
+    configId: request.config.id,
+    configName: request.config.displayName,
+    environmentResults: results,
   };
 }
 

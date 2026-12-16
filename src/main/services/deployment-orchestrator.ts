@@ -57,7 +57,103 @@ export interface DeployExecutionOptions {
    * 直接校验并打包项目里现有的构建产物发布；仅在本次任务生效，不写入配置。
    */
   skipBuild?: boolean;
+  /** 批次复用：直接使用本批次已构建的发布包，跳过本地构建阶段（仅 executeBatch 内部使用）。 */
+  preparedArtifact?: PreparedBatchArtifact;
+  /** 批次模式下的会话目录覆盖（默认按项目/工作目录推导）。 */
+  sessionDirectory?: string;
+  /** 保留会话目录（批次模式下组内首个环境的归档需存活到批次结束，由批次统一清理）。 */
+  preserveSessionDirectory?: boolean;
   onProgress?: (progress: DeployProgress) => void;
+}
+
+type BatchArchive = Awaited<ReturnType<ArchiveService['create']>>;
+
+/** 同源组内首个环境构建产出的发布包上下文，供组内后续环境复用。 */
+export interface PreparedBatchArtifact {
+  archive: BatchArchive;
+  releaseId: string;
+  branch?: string;
+  commit?: string;
+}
+
+/** 批次发布中的单个环境执行项。 */
+export interface BatchDeployItem {
+  runtime: RuntimeDeployConfig;
+  trustUnknownHost?: boolean;
+  releaseNotes?: string;
+  environment?: { id?: string; name?: string };
+  onProgress?: (progress: DeployProgress) => void;
+}
+
+export interface BatchDeployOptions {
+  signal?: AbortSignal;
+  configId: string;
+  configName: string;
+  skipBuild?: boolean;
+}
+
+interface ExecuteOutcome {
+  result: DeploymentResult;
+  /** 本批次产生的归档（同源复用的判断依据）：本地打包阶段完成后存在。 */
+  archive?: BatchArchive;
+}
+
+interface BuildOutcome {
+  artifact: BatchArchive;
+  actualReleaseId: string;
+  branch?: string;
+  commit?: string;
+  artifactBytes: number;
+  dependencyCacheHit?: boolean;
+  gitAvailable: boolean;
+  excludeFiles: string[];
+  state?: GitSessionState;
+  journal?: RecoverySession;
+  preparation?: ArtifactPreparation;
+  branchSwitched: boolean;
+}
+
+/** 本地构建阶段的失败：携带阶段内已产生的部分恢复状态，交由外层统一回滚与恢复。 */
+class BuildPhaseFailure extends Error {
+  constructor(
+    readonly partial: Pick<BuildOutcome, 'state' | 'journal' | 'preparation' | 'branchSwitched'>,
+    readonly underlying: unknown,
+  ) {
+    super('build phase failed');
+  }
+}
+
+/** 事件日志截断采集（沿用 execute 的 300 条 / 256KB 上限），供发布历史展示过程日志。 */
+function captureEvents(onProgress?: (progress: DeployProgress) => void): { events: string[]; onProgress: (progress: DeployProgress) => void } {
+  const events: string[] = [];
+  let eventBytes = 0;
+  return {
+    events,
+    onProgress: (progress) => {
+      const event = `[${progress.phase}] ${progress.message}`.slice(-4096);
+      events.push(event);
+      eventBytes += Buffer.byteLength(event);
+      while (events.length > 300 || eventBytes > 256 * 1024) {
+        const removed = events.shift();
+        if (removed === undefined) break;
+        eventBytes -= Buffer.byteLength(removed);
+      }
+      onProgress?.(progress);
+    },
+  };
+}
+
+/** 稳定的 JSON 序列化（键排序、忽略 undefined 值），用于同源分组比较。 */
+function stableStringify(value: unknown): string {
+  if (value === undefined) return 'null';
+  if (Array.isArray(value)) return `[${value.map((item) => stableStringify(item)).join(',')}]`;
+  if (value && typeof value === 'object') {
+    const entries = Object.entries(value as Record<string, unknown>)
+      .filter(([, item]) => item !== undefined)
+      .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0));
+    return `{${entries.map(([key, item]) => `${JSON.stringify(key)}:${stableStringify(item)}`).join(',')}}`;
+  }
+  return JSON.stringify(value);
 }
 
 export class DeploymentOrchestrator {
@@ -83,36 +179,98 @@ export class DeploymentOrchestrator {
     const remoteKey = `remote:${config.server.host.trim().toLowerCase()}:${config.server.port}:${config.server.remotePath}`;
     const resourceLock = this.resourceLocks.acquire([projectKey, remoteKey]);
     try {
-      const events: string[] = [];
-      let eventBytes = 0;
-      const result = await this.executeUnlocked({
-        ...options,
-        onProgress: (progress) => {
-          const event = `[${progress.phase}] ${progress.message}`.slice(-4096);
-          events.push(event);
-          eventBytes += Buffer.byteLength(event);
-          while (events.length > 300 || eventBytes > 256 * 1024) {
-            const removed = events.shift();
-            if (removed === undefined) break;
-            eventBytes -= Buffer.byteLength(removed);
-          }
-          options.onProgress?.(progress);
-        },
-      });
-      if (this.dependencies.history) await this.dependencies.history.record(result, new Date(), events).catch(() => undefined);
+      const captured = captureEvents(options.onProgress);
+      const { result } = await this.executeUnlocked({ ...options, onProgress: captured.onProgress });
+      if (this.dependencies.history) await this.dependencies.history.record(result, new Date(), captured.events).catch(() => undefined);
       return result;
     } finally {
       resourceLock.release();
     }
   }
 
-  private async executeUnlocked(options: DeployExecutionOptions): Promise<DeploymentResult> {
+  /**
+   * 批次发布：多个环境串行执行，生效源码配置相同的环境共享一次构建
+   * （组内首个环境完整构建，其余环境复用同一份发布包直接远端部署）。
+   * 组内首个环境在归档产生前失败（如编译错误）时，同源后续环境直接记为失败并继续下一组。
+   */
+  async executeBatch(items: BatchDeployItem[], options: BatchDeployOptions): Promise<DeploymentResult[]> {
+    if (!items.length) return [];
+    const firstConfig = items[0]!.runtime.config;
+    const projectKey = `project:${path.resolve(firstConfig.project.directory)}`;
+    const remoteKeys = [...new Set(items.map((item) => `remote:${item.runtime.config.server.host.trim().toLowerCase()}:${item.runtime.config.server.port}:${item.runtime.config.server.remotePath}`))];
+    const resourceLock = this.resourceLocks.acquire([projectKey, ...remoteKeys]);
+    const batchDirectory = path.join(resolveSessionRoot(firstConfig.project.directory, this.dependencies.workDirectory), randomUUID());
+    try {
+      await fs.mkdir(batchDirectory, { recursive: true });
+    } catch (error) {
+      resourceLock.release();
+      throw error;
+    }
+    const results: DeploymentResult[] = [];
+    let groupKey: string | undefined;
+    let groupArtifact: PreparedBatchArtifact | undefined;
+    let groupFailureMessage: string | undefined;
+    try {
+      for (const [index, item] of items.entries()) {
+        if (options.signal?.aborted) break;
+        const key = stableStringify(item.runtime.config.source);
+        const sameGroup = groupKey !== undefined && key === groupKey;
+        if (sameGroup && !groupArtifact && groupFailureMessage) {
+          results.push({
+            sessionId: '',
+            releaseId: '',
+            status: 'failed',
+            message: `同源环境构建失败，已跳过：${groupFailureMessage.slice(0, 200)}`,
+            configId: options.configId,
+            configName: options.configName,
+            environmentId: item.environment?.id,
+            environmentName: item.environment?.name,
+          });
+          continue;
+        }
+        const captured = captureEvents(item.onProgress);
+        const { result, archive } = await this.executeUnlocked({
+          runtime: item.runtime,
+          signal: options.signal,
+          trustUnknownHost: item.trustUnknownHost,
+          releaseNotes: item.releaseNotes,
+          config: { id: options.configId, name: options.configName },
+          environment: item.environment,
+          skipBuild: options.skipBuild,
+          preparedArtifact: sameGroup ? groupArtifact : undefined,
+          sessionDirectory: path.join(batchDirectory, `env-${index}`),
+          // 组内首个环境的会话目录（含归档）需存活到批次结束，供后续环境复用。
+          preserveSessionDirectory: !sameGroup,
+          onProgress: captured.onProgress,
+        });
+        if (this.dependencies.history) await this.dependencies.history.record(result, new Date(), captured.events).catch(() => undefined);
+        results.push(result);
+        if (result.status === 'cancelled') break;
+        if (!sameGroup) groupKey = key;
+        if (archive) {
+          // 归档已产生（无论该环境最终成功与否），组内后续环境可复用。
+          groupArtifact = { archive, releaseId: archive.releaseId, branch: archive.branch, commit: archive.commit };
+          groupFailureMessage = undefined;
+        } else if (!sameGroup || !groupArtifact) {
+          groupArtifact = undefined;
+          groupFailureMessage = result.message;
+        }
+      }
+    } finally {
+      resourceLock.release();
+      await removeTree(batchDirectory).catch(() => undefined);
+    }
+    return results;
+  }
+
+  private async executeUnlocked(options: DeployExecutionOptions): Promise<ExecuteOutcome> {
     const config = options.runtime.config;
     const skipBuild = options.skipBuild === true;
+    const prepared = options.preparedArtifact;
     const sessionId = randomUUID();
     const releaseId = createReleaseId(config.source.defaultRef || undefined, undefined);
     const sessionRoot = resolveSessionRoot(config.project.directory, this.dependencies.workDirectory);
-    const sessionDirectory = path.join(sessionRoot, sessionId);
+    const sessionDirectory = options.sessionDirectory || path.join(sessionRoot, sessionId);
     await fs.mkdir(sessionDirectory, { recursive: true });
     const phaseMs: Partial<Record<DeployPhase, number>> = {};
     let activePhase: DeployPhase | undefined;
@@ -139,7 +297,7 @@ export class DeploymentOrchestrator {
     let journal: RecoverySession | undefined;
     let preparation: ArtifactPreparation | undefined;
     let branchSwitched = false;
-    let artifact: Awaited<ReturnType<ArchiveService['create']>> | undefined;
+    let artifact: BatchArchive | undefined;
     let connection: SshConnection | undefined;
     let remoteState: RemoteDeploymentState | undefined;
     let localRestored = false;
@@ -151,13 +309,311 @@ export class DeploymentOrchestrator {
     let remotePreparePromise: Promise<RemoteDeploymentState> | undefined;
     let resultStatus: DeploymentResult['status'] = 'failed';
     let failureMessage = '';
+    let actualReleaseId = '';
+    let branch: string | undefined;
+    let commit: string | undefined;
+    let excludeFiles: string[];
+    let gitAvailable: boolean;
     const restartCommand = config.deployment.remoteRestartCommand?.trim() || undefined;
 
     try {
       progress('validating', '校验项目、分支、产物目录和服务器参数', 3);
-      validateConfig(config);      if (skipBuild && config.source.refType !== 'workspace' && config.source.defaultRef.trim()) {
-        throw new UserFacingError('skip-build-ref', '跳过构建只支持“工作区当前状态”（或目标分支留空）模式；请把打包引用类型切换为工作区当前状态，或清空目标分支');
+      validateConfig(config);
+      if (prepared) {
+        // 批次复用路径：本地无任何改动，直接使用同组首个环境构建出的发布包进入远端部署。
+        progress('packaging', `复用本批次已构建的发布包（${prepared.archive.sha256.slice(0, 12)}…），跳过本地构建与打包`, 55);
+        artifact = prepared.archive;
+        actualReleaseId = prepared.releaseId;
+        branch = prepared.branch;
+        commit = prepared.commit;
+        artifactBytes = prepared.archive.sizeBytes;
+        gitAvailable = false;
+        excludeFiles = (config.project.excludeFiles ?? []).map((file) => file.trim()).filter(Boolean);
+      } else {
+        if (skipBuild && config.source.refType !== 'workspace' && config.source.defaultRef.trim()) {
+          throw new UserFacingError('skip-build-ref', '跳过构建只支持“工作区当前状态”（或目标分支留空）模式；请把打包引用类型切换为工作区当前状态，或清空目标分支');
+        }
+        let outcome: BuildOutcome;
+        try {
+          outcome = await this.buildAndPackage(options, config, sessionId, sessionDirectory, skipBuild, progress);
+        } catch (buildError) {
+          // 构建阶段失败要带回阶段内已产生的恢复状态（产物/依赖暂存、分支切换），否则外层无法回滚。
+          if (buildError instanceof BuildPhaseFailure) {
+            state = buildError.partial.state;
+            journal = buildError.partial.journal;
+            preparation = buildError.partial.preparation;
+            branchSwitched = buildError.partial.branchSwitched;
+            throw buildError.underlying;
+          }
+          throw buildError;
+        }
+        artifact = outcome.artifact;
+        actualReleaseId = outcome.actualReleaseId;
+        branch = outcome.branch;
+        commit = outcome.commit;
+        artifactBytes = outcome.artifactBytes;
+        dependencyCacheHit = outcome.dependencyCacheHit;
+        excludeFiles = outcome.excludeFiles;
+        gitAvailable = outcome.gitAvailable;
+        state = outcome.state;
+        journal = outcome.journal;
+        preparation = outcome.preparation;
+        branchSwitched = outcome.branchSwitched;
       }
+
+      progress('connecting', '连接远程服务器并校验主机指纹', 70);
+      connection = await this.ssh.connect(config.server, options.runtime.credentials || {}, {
+        trustUnknownHost: options.trustUnknownHost,
+        signal: options.signal,
+      });
+      progress('uploading', '通过 SSH/SFTP 上传发布包', 76);
+      const remoteOptions = {
+        connection,
+        server: config.server,
+        deployment: config.deployment,
+        artifact,
+        releaseId: actualReleaseId,
+        requiredFile: config.project.requiredFiles[0] || 'index.html',
+        requiredFiles: config.project.requiredFiles,
+        excludeFiles,
+        extractedSizeBytes: artifactBytes ?? 0,
+        commit,
+        branch,
+        releaseNotes: options.releaseNotes?.trim() || undefined,
+        onProgress: (transferred: number, total: number) => progress('uploading', `已上传 ${transferred}/${total} 字节`, 76 + Math.floor((transferred / Math.max(total, 1)) * 12)),
+        onMessage: (message: string) => progress('deploying', message, 90),
+        signal: options.signal,
+      };
+      const restoreLocal = async (): Promise<void> => {
+        if (preparation) {
+          progress('restoring-local', config.source.artifactPolicy === 'clean'
+            ? '构建完成，清理本地临时状态'
+            : '构建完成，先恢复本地项目和原有产物', 65);
+          await this.build.restoreArtifact(preparation, (message) => progress('restoring-local', message, 65));
+          artifactRestored = true;
+          await this.build.cleanupDependencies(preparation, config.source.restoreDependencies, (message) => progress('restoring-local', message, 65));
+          dependenciesRestored = true;
+        } else {
+          progress('restoring-local', '跳过构建模式：本地产物和依赖未做暂存，无需恢复', 65);
+        }
+        // 只有真正切换过分支才需要恢复；跳过构建/工作区模式下不触碰分支，
+        // 避免 restore() 的脏工作区检查误伤允许脏工作区的发布。
+        if (branchSwitched && config.source.restoreOriginalBranch && state && gitAvailable) await this.git.restore(state);
+        localRestored = true;
+        if (journal && state) journal = await this.dependencies.recovery.update(journal, { status: 'active', state: { ...state, phase: 'local-restored' } });
+      };
+
+      const supportsPrepareActivate = typeof (this.remote as Partial<RemoteDeployService>).prepare === 'function'
+        && typeof (this.remote as Partial<RemoteDeployService>).activate === 'function';
+      if (supportsPrepareActivate) {
+        remotePreparePromise = this.remote.prepare(remoteOptions);
+        const localRestorePromise = restoreLocal();
+        const [remotePrepared, localRestoredResult] = await Promise.allSettled([remotePreparePromise, localRestorePromise]);
+        if (remotePrepared.status === 'fulfilled') remoteState = remotePrepared.value;
+        if (localRestoredResult.status === 'rejected') throw localRestoredResult.reason;
+        if (remotePrepared.status === 'rejected') throw remotePrepared.reason;
+        const prepared = remotePrepared.value;
+        throwIfCancelled(options.signal);
+        remoteActivationStarted = true;
+        remoteDeployed = true;
+        remoteState = await this.remote.activate(connection, prepared, options.signal, (message) => progress('deploying', message, 90));
+      } else {
+        await restoreLocal();
+        remoteDeployed = true;
+        remoteState = await this.remote.deploy(remoteOptions);
+      }
+      remoteReleaseReused = remoteState.releaseReused;
+      throwIfCancelled(options.signal);
+      if (restartCommand && supportsRestartService(this.remote)) {
+        progress('deploying', '执行远程服务重启命令', 91);
+        await this.remote.restartService(connection, restartCommand, options.signal);
+      }
+      progress('health-checking', '执行发布后健康检查', 94);
+      await this.remote.healthCheck(config.deployment.healthCheck, options.signal);
+      throwIfCancelled(options.signal);
+      if (remoteState) remoteState = { ...remoteState, phase: 'verified' };
+      // 健康检查通过后记录 current 指针，供下次发布前预览 diff；失败不影响本次发布。
+      if (typeof (this.remote as Partial<RemoteDeployService>).writeCurrentDeployment === 'function') {
+        try {
+          await this.remote.writeCurrentDeployment(connection, config.server.remotePath, {
+            releaseId: actualReleaseId,
+            commit,
+            branch,
+            artifactSha256: artifact.sha256,
+            strategy: config.deployment.strategy,
+            releaseNotes: options.releaseNotes?.trim() || undefined,
+          }, options.signal);
+        } catch (pointerError) {
+          progress('health-checking', `当前版本指针写入失败（不影响本次发布）：${errorMessage(pointerError)}`);
+        }
+      }
+      try {
+        await this.remote.cleanup(connection, remoteState);
+      } catch (cleanupError) {
+        // Cleanup failure does not invalidate a deployment that already passed health checks.
+        progress('completed', `发布已成功，但远程临时文件清理失败：${errorMessage(cleanupError)}`, 98);
+      }
+      resultStatus = 'success';
+      progress('completed', prepared
+        ? '发布成功（复用本批次发布包），远端部署与健康检查已完成'
+        : skipBuild
+          ? '发布成功（跳过构建，使用现有产物），本地分支和产物未被改动'
+          : config.source.artifactPolicy === 'clean'
+            ? '发布成功，本地分支已恢复，旧生成产物未暂存'
+            : '发布成功，本地分支和原有产物已恢复', 100, { releaseId: actualReleaseId });
+      if (journal && state) journal = await this.dependencies.recovery.update(journal, { status: 'completed', state: { ...state, phase: 'completed' } });
+      return {
+        result: {
+          sessionId,
+          releaseId: actualReleaseId,
+          status: resultStatus,
+          message: prepared
+            ? '复用本批次发布包，上传、解压和健康检查均已完成'
+            : skipBuild
+              ? '已跳过构建，将现有产物打包上传并完成部署和健康检查'
+              : config.source.artifactPolicy === 'clean'
+                ? '构建、上传、解压和健康检查均已完成（未暂存旧本地产物）'
+                : '构建、上传、解压和健康检查均已完成',
+          releaseNotes: options.releaseNotes?.trim() || undefined,
+          configId: options.config?.id,
+          configName: options.config?.name,
+          environmentId: options.environment?.id,
+          environmentName: options.environment?.name,
+          artifact,
+          branch,
+          commit,
+          metrics: metrics(),
+        },
+        archive: artifact,
+      };
+    } catch (error) {
+      if (error instanceof RemoteDeploymentCancelledError || error instanceof RemoteInplaceDeploymentError || error instanceof RemoteDeploymentUncertainError) {
+        remoteState = error.remoteState;
+        remoteDeployed = remoteActivationStarted || Boolean(error.remoteState.activated) || Boolean(error.remoteState.targetMutationStarted);
+        remoteOutcomeUncertain = error instanceof RemoteDeploymentUncertainError;
+      }
+      const cancelled = options.signal?.aborted || (error instanceof UserFacingError && error.code === 'cancelled');
+      failureMessage = cancelled ? '操作已取消' : errorMessage(error);
+      progress(cancelled ? 'cancelled' : 'failed', cancelled ? '操作已取消，正在尝试恢复本地状态' : failureMessage, undefined);
+      try {
+        if (preparation && !artifactRestored) {
+          await this.build.restoreArtifact(preparation, (message) => progress('restoring-local', message));
+          artifactRestored = true;
+        }
+        if (preparation && !dependenciesRestored) {
+          await this.build.cleanupDependencies(preparation, config.source.restoreDependencies, (message) => progress('restoring-local', message));
+          dependenciesRestored = true;
+        }
+        if (branchSwitched && state && !localRestored && config.source.restoreOriginalBranch && await this.git.isRepository(state.projectDirectory)) {
+          progress('restoring-local', '恢复本地分支和提交', undefined);
+          await this.git.restore(state);
+          localRestored = true;
+        }
+      } catch (restoreError) {
+        failureMessage += `；本地恢复失败：${errorMessage(restoreError)}`;
+      }
+      if (remotePreparePromise && !remoteState) {
+        try {
+          remoteState = await remotePreparePromise;
+        } catch {
+          // The prepare operation already reported its own error and cleanup.
+        }
+      }
+      if (remoteState && connection && !remoteDeployed) {
+        try {
+          await this.remote.cleanup(connection, remoteState);
+        } catch (cleanupError) {
+          failureMessage += `；远程临时文件清理失败：${errorMessage(cleanupError)}`;
+        }
+      }
+      if (remoteDeployed && remoteState && connection && !remoteOutcomeUncertain) {
+        if (remoteState.strategy === 'inplace') {
+          failureMessage += '；原地解压策略不会替换整个发布目录，无法自动回滚已覆盖的文件，请确认目录状态后手工重新解压保留的发布包';
+          resultStatus = 'partialSuccess';
+        } else {
+          try {
+            progress('rolling-back', cancelled ? '任务已取消，正在远程回滚' : '健康检查失败，正在远程回滚', undefined);
+            await this.remote.rollback(connection, remoteState);
+            if (restartCommand && supportsRestartService(this.remote)) {
+              // 回滚后旧版本文件已恢复，重启一次让旧进程加载回滚后的内容。
+              await this.remote.restartService(connection, restartCommand).catch((restartError) => {
+                failureMessage += `；重启旧版本服务失败：${errorMessage(restartError)}`;
+              });
+            }
+            resultStatus = 'rolledBack';
+          } catch (rollbackError) {
+            failureMessage += `；远程回滚失败：${errorMessage(rollbackError)}`;
+            if (rollbackError instanceof RemoteDeploymentUncertainError) {
+              remoteState = rollbackError.remoteState;
+              remoteOutcomeUncertain = true;
+            } else {
+              resultStatus = 'partialSuccess';
+            }
+          }
+        }
+      }
+      // 本地是否还需要恢复：跳过构建且未切分支/未暂存任何内容时，本地无需任何恢复动作。
+      const localSettled = localRestored || !(branchSwitched || preparation);
+      if (journal) {
+        journal = await this.dependencies.recovery.update(journal, {
+          status: localSettled && !remoteOutcomeUncertain ? 'completed' : 'failed',
+          error: localSettled && !remoteOutcomeUncertain ? undefined : failureMessage,
+          state: state ? { ...state, phase: remoteOutcomeUncertain ? 'remote-uncertain' : localSettled ? 'cancelled' : 'failed' } : journal.state,
+        });
+      }
+      return {
+        result: {
+          sessionId,
+          releaseId,
+          status: remoteOutcomeUncertain ? 'uncertain' : cancelled && resultStatus !== 'partialSuccess' ? 'cancelled' : resultStatus,
+          message: failureMessage,
+          configId: options.config?.id,
+          configName: options.config?.name,
+          environmentId: options.environment?.id,
+          environmentName: options.environment?.name,
+          artifact,
+          metrics: metrics(),
+        },
+        archive: artifact,
+      };
+    } finally {
+      connection?.close();
+      // 只有本地状态真的被改动过（切分支/产物或依赖暂存）才需要留恢复任务；
+      // 跳过构建模式本地未被触碰，失败时不显示误导性的“未完成恢复任务”。
+      if (state && !localRestored && journal && (branchSwitched || preparation)) {
+        // Leave an active/failed journal for the recovery screen if automatic restoration did not complete.
+        await this.dependencies.recovery.update(journal, { status: 'failed', error: failureMessage || '本地恢复未完成', state: { ...state, phase: 'needs-recovery' } }).catch(() => undefined);
+      }
+      // 批次模式下组内首个环境的会话目录（含可复用归档）由 executeBatch 统一清理。
+      if (!options.preserveSessionDirectory && (((localRestored || !(branchSwitched || preparation)) && !remoteOutcomeUncertain) || !journal)) {
+        await removeTree(sessionDirectory).catch(() => undefined);
+      }
+    }
+  }
+
+  /**
+   * 本地构建阶段：git 切换、产物/依赖暂存、依赖安装与构建、校验与打包。
+   * 失败时以 BuildPhaseFailure 抛出并携带阶段内已产生的恢复状态，供 executeUnlocked 统一回滚与恢复。
+   */
+  private async buildAndPackage(
+    options: DeployExecutionOptions,
+    config: StoredDeployConfig,
+    sessionId: string,
+    sessionDirectory: string,
+    skipBuild: boolean,
+    progress: (phase: DeployProgress['phase'], message: string, percent?: number, details?: Record<string, unknown>) => void,
+  ): Promise<BuildOutcome> {
+    let state: GitSessionState | undefined;
+    let journal: RecoverySession | undefined;
+    let preparation: ArtifactPreparation | undefined;
+    let branchSwitched = false;
+    let artifact: BatchArchive | undefined;
+    let artifactBytes = 0;
+    let dependencyCacheHit: boolean | undefined;
+    let branch: string | undefined;
+    let commit: string | undefined;
+    let actualReleaseId = '';
+    try {
       throwIfCancelled(options.signal);
       const projectDirectory = path.resolve(config.project.directory);
       const gitAvailable = await this.git.isRepository(projectDirectory, options.signal);
@@ -307,8 +763,8 @@ export class DeploymentOrchestrator {
       }
       progress('packaging', '校验产物并生成 tar.gz 发布包', 55, { sizeBytes: validation.sizeBytes });
       const builtGitStatus = gitAvailable ? await this.git.getStatus(projectDirectory, options.signal) : undefined;
-      const commit = builtGitStatus?.currentCommit || undefined;
-      const branch = builtGitStatus?.currentBranch;
+      commit = builtGitStatus?.currentCommit || undefined;
+      branch = builtGitStatus?.currentBranch;
       if (gitAvailable && builtGitStatus && !config.source.allowTemporaryChange && state) {
         assertNoUnexpectedSourceChanges(status, builtGitStatus, config.project.artifactDirectory);
       }
@@ -340,225 +796,24 @@ export class DeploymentOrchestrator {
         },
         signal: options.signal,
       });
-      const actualReleaseId = createArtifactReleaseId(artifact.sha256);
+      actualReleaseId = createArtifactReleaseId(artifact.sha256);
       artifact = { ...artifact, releaseId: actualReleaseId };
-
-      progress('connecting', '连接远程服务器并校验主机指纹', 70);
-      connection = await this.ssh.connect(config.server, options.runtime.credentials || {}, {
-        trustUnknownHost: options.trustUnknownHost,
-        signal: options.signal,
-      });
-      progress('uploading', '通过 SSH/SFTP 上传发布包', 76);
-      const remoteOptions = {
-        connection,
-        server: config.server,
-        deployment: config.deployment,
-        artifact,
-        releaseId: actualReleaseId,
-        requiredFile: config.project.requiredFiles[0] || 'index.html',
-        requiredFiles: config.project.requiredFiles,
-        excludeFiles,
-        extractedSizeBytes: validation.sizeBytes,
-        commit,
-        branch,
-        releaseNotes: options.releaseNotes?.trim() || undefined,
-        onProgress: (transferred: number, total: number) => progress('uploading', `已上传 ${transferred}/${total} 字节`, 76 + Math.floor((transferred / Math.max(total, 1)) * 12)),
-        onMessage: (message: string) => progress('deploying', message, 90),
-        signal: options.signal,
-      };
-      const restoreLocal = async (): Promise<void> => {
-        if (preparation) {
-          progress('restoring-local', config.source.artifactPolicy === 'clean'
-            ? '构建完成，清理本地临时状态'
-            : '构建完成，先恢复本地项目和原有产物', 65);
-          await this.build.restoreArtifact(preparation, (message) => progress('restoring-local', message, 65));
-          artifactRestored = true;
-          await this.build.cleanupDependencies(preparation, config.source.restoreDependencies, (message) => progress('restoring-local', message, 65));
-          dependenciesRestored = true;
-        } else {
-          progress('restoring-local', '跳过构建模式：本地产物和依赖未做暂存，无需恢复', 65);
-        }
-        // 只有真正切换过分支才需要恢复；跳过构建/工作区模式下不触碰分支，
-        // 避免 restore() 的脏工作区检查误伤允许脏工作区的发布。
-        if (branchSwitched && config.source.restoreOriginalBranch && state && gitAvailable) await this.git.restore(state);
-        localRestored = true;
-        journal = await this.dependencies.recovery.update(journal!, { status: 'active', state: { ...state!, phase: 'local-restored' } });
-      };
-
-      const supportsPrepareActivate = typeof (this.remote as Partial<RemoteDeployService>).prepare === 'function'
-        && typeof (this.remote as Partial<RemoteDeployService>).activate === 'function';
-      if (supportsPrepareActivate) {
-        remotePreparePromise = this.remote.prepare(remoteOptions);
-        const localRestorePromise = restoreLocal();
-        const [remotePrepared, localRestoredResult] = await Promise.allSettled([remotePreparePromise, localRestorePromise]);
-        if (remotePrepared.status === 'fulfilled') remoteState = remotePrepared.value;
-        if (localRestoredResult.status === 'rejected') throw localRestoredResult.reason;
-        if (remotePrepared.status === 'rejected') throw remotePrepared.reason;
-        const prepared = remotePrepared.value;
-        throwIfCancelled(options.signal);
-        remoteActivationStarted = true;
-        remoteDeployed = true;
-        remoteState = await this.remote.activate(connection, prepared, options.signal, (message) => progress('deploying', message, 90));
-      } else {
-        await restoreLocal();
-        remoteDeployed = true;
-        remoteState = await this.remote.deploy(remoteOptions);
-      }
-      remoteReleaseReused = remoteState.releaseReused;
-      throwIfCancelled(options.signal);
-      if (restartCommand && supportsRestartService(this.remote)) {
-        progress('deploying', '执行远程服务重启命令', 91);
-        await this.remote.restartService(connection, restartCommand, options.signal);
-      }
-      progress('health-checking', '执行发布后健康检查', 94);
-      await this.remote.healthCheck(config.deployment.healthCheck, options.signal);
-      throwIfCancelled(options.signal);
-      if (remoteState) remoteState = { ...remoteState, phase: 'verified' };
-      // 健康检查通过后记录 current 指针，供下次发布前预览 diff；失败不影响本次发布。
-      if (typeof (this.remote as Partial<RemoteDeployService>).writeCurrentDeployment === 'function') {
-        try {
-          await this.remote.writeCurrentDeployment(connection, config.server.remotePath, {
-            releaseId: actualReleaseId,
-            commit,
-            branch,
-            artifactSha256: artifact.sha256,
-            strategy: config.deployment.strategy,
-            releaseNotes: options.releaseNotes?.trim() || undefined,
-          }, options.signal);
-        } catch (pointerError) {
-          progress('health-checking', `当前版本指针写入失败（不影响本次发布）：${errorMessage(pointerError)}`);
-        }
-      }
-      try {
-        await this.remote.cleanup(connection, remoteState);
-      } catch (cleanupError) {
-        // Cleanup failure does not invalidate a deployment that already passed health checks.
-        progress('completed', `发布已成功，但远程临时文件清理失败：${errorMessage(cleanupError)}`, 98);
-      }
-      resultStatus = 'success';
-      progress('completed', skipBuild
-        ? '发布成功（跳过构建，使用现有产物），本地分支和产物未被改动'
-        : config.source.artifactPolicy === 'clean'
-          ? '发布成功，本地分支已恢复，旧生成产物未暂存'
-          : '发布成功，本地分支和原有产物已恢复', 100, { releaseId: actualReleaseId });
-      journal = await this.dependencies.recovery.update(journal, { status: 'completed', state: { ...state, phase: 'completed' } });
       return {
-        sessionId,
-        releaseId: actualReleaseId,
-        status: resultStatus,
-        message: skipBuild
-          ? '已跳过构建，将现有产物打包上传并完成部署和健康检查'
-          : config.source.artifactPolicy === 'clean'
-            ? '构建、上传、解压和健康检查均已完成（未暂存旧本地产物）'
-            : '构建、上传、解压和健康检查均已完成',
-        releaseNotes: options.releaseNotes?.trim() || undefined,
-        configId: options.config?.id,
-        configName: options.config?.name,
-        environmentId: options.environment?.id,
-        environmentName: options.environment?.name,
         artifact,
+        actualReleaseId,
         branch,
         commit,
-        metrics: metrics(),
+        artifactBytes,
+        dependencyCacheHit,
+        gitAvailable,
+        excludeFiles,
+        state,
+        journal,
+        preparation,
+        branchSwitched,
       };
     } catch (error) {
-      if (error instanceof RemoteDeploymentCancelledError || error instanceof RemoteInplaceDeploymentError || error instanceof RemoteDeploymentUncertainError) {
-        remoteState = error.remoteState;
-        remoteDeployed = remoteActivationStarted || Boolean(error.remoteState.activated) || Boolean(error.remoteState.targetMutationStarted);
-        remoteOutcomeUncertain = error instanceof RemoteDeploymentUncertainError;
-      }
-      const cancelled = options.signal?.aborted || (error instanceof UserFacingError && error.code === 'cancelled');
-      failureMessage = cancelled ? '操作已取消' : errorMessage(error);
-      progress(cancelled ? 'cancelled' : 'failed', cancelled ? '操作已取消，正在尝试恢复本地状态' : failureMessage, undefined);
-      try {
-        if (preparation && !artifactRestored) {
-          await this.build.restoreArtifact(preparation, (message) => progress('restoring-local', message));
-          artifactRestored = true;
-        }
-        if (preparation && !dependenciesRestored) {
-          await this.build.cleanupDependencies(preparation, config.source.restoreDependencies, (message) => progress('restoring-local', message));
-          dependenciesRestored = true;
-        }
-        if (branchSwitched && state && !localRestored && config.source.restoreOriginalBranch && await this.git.isRepository(state.projectDirectory)) {
-          progress('restoring-local', '恢复本地分支和提交', undefined);
-          await this.git.restore(state);
-          localRestored = true;
-        }
-      } catch (restoreError) {
-        failureMessage += `；本地恢复失败：${errorMessage(restoreError)}`;
-      }
-      if (remotePreparePromise && !remoteState) {
-        try {
-          remoteState = await remotePreparePromise;
-        } catch {
-          // The prepare operation already reported its own error and cleanup.
-        }
-      }
-      if (remoteState && connection && !remoteDeployed) {
-        try {
-          await this.remote.cleanup(connection, remoteState);
-        } catch (cleanupError) {
-          failureMessage += `；远程临时文件清理失败：${errorMessage(cleanupError)}`;
-        }
-      }
-      if (remoteDeployed && remoteState && connection && !remoteOutcomeUncertain) {
-        if (remoteState.strategy === 'inplace') {
-          failureMessage += '；原地解压策略不会替换整个发布目录，无法自动回滚已覆盖的文件，请确认目录状态后手工重新解压保留的发布包';
-          resultStatus = 'partialSuccess';
-        } else {
-          try {
-            progress('rolling-back', cancelled ? '任务已取消，正在远程回滚' : '健康检查失败，正在远程回滚', undefined);
-            await this.remote.rollback(connection, remoteState);
-            if (restartCommand && supportsRestartService(this.remote)) {
-              // 回滚后旧版本文件已恢复，重启一次让旧进程加载回滚后的内容。
-              await this.remote.restartService(connection, restartCommand).catch((restartError) => {
-                failureMessage += `；重启旧版本服务失败：${errorMessage(restartError)}`;
-              });
-            }
-            resultStatus = 'rolledBack';
-          } catch (rollbackError) {
-            failureMessage += `；远程回滚失败：${errorMessage(rollbackError)}`;
-            if (rollbackError instanceof RemoteDeploymentUncertainError) {
-              remoteState = rollbackError.remoteState;
-              remoteOutcomeUncertain = true;
-            } else {
-              resultStatus = 'partialSuccess';
-            }
-          }
-        }
-      }
-      // 本地是否还需要恢复：跳过构建且未切分支/未暂存任何内容时，本地无需任何恢复动作。
-      const localSettled = localRestored || !(branchSwitched || preparation);
-      if (journal) {
-        journal = await this.dependencies.recovery.update(journal, {
-          status: localSettled && !remoteOutcomeUncertain ? 'completed' : 'failed',
-          error: localSettled && !remoteOutcomeUncertain ? undefined : failureMessage,
-          state: state ? { ...state, phase: remoteOutcomeUncertain ? 'remote-uncertain' : localSettled ? 'cancelled' : 'failed' } : journal.state,
-        });
-      }
-      return {
-        sessionId,
-        releaseId,
-        status: remoteOutcomeUncertain ? 'uncertain' : cancelled && resultStatus !== 'partialSuccess' ? 'cancelled' : resultStatus,
-        message: failureMessage,
-        configId: options.config?.id,
-        configName: options.config?.name,
-        environmentId: options.environment?.id,
-        environmentName: options.environment?.name,
-        artifact,
-        metrics: metrics(),
-      };
-    } finally {
-      connection?.close();
-      // 只有本地状态真的被改动过（切分支/产物或依赖暂存）才需要留恢复任务；
-      // 跳过构建模式本地未被触碰，失败时不显示误导性的“未完成恢复任务”。
-      if (state && !localRestored && journal && (branchSwitched || preparation)) {
-        // Leave an active/failed journal for the recovery screen if automatic restoration did not complete.
-        await this.dependencies.recovery.update(journal, { status: 'failed', error: failureMessage || '本地恢复未完成', state: { ...state, phase: 'needs-recovery' } }).catch(() => undefined);
-      }
-      if (((localRestored || !(branchSwitched || preparation)) && !remoteOutcomeUncertain) || !journal) {
-        await removeTree(sessionDirectory).catch(() => undefined);
-      }
+      throw new BuildPhaseFailure({ state, journal, preparation, branchSwitched }, error);
     }
   }
 }

@@ -23,5 +23,9 @@
 - 应用设置与项目发布配置分离：`app-settings.json` 在 userData 根；UpdateService 注入 AutoUpdaterLike，仅 packaged+win32+Update.exe 存在时启用；发布中拒绝 quitAndInstall。
 - 维护者发版：bump package.json version → npm run make → 上传 RELEASES + full.nupkg 到 GitHub Release 附件（名字保持原样）。
 
+## 发布环境多选（2026-12-15 落地）
+- `DeployRequest.environmentIds`（目标列表）+ `releaseNotesByEnvironment`（各环境说明）；`environmentId` = 凭据归属环境。deploy:start 串行循环（资源锁不支持并发），失败继续、聚合返回 `DeployStartResult.environmentResults`；单环境路径行为不变。
+- 执行栏多选弹层 `.env-picker`；至少一个目标、最后一个不可取消；各环境说明/凭据用各自已保存内容（当前输入凭据只归属编辑中环境）。
+
 ## 用户偏好
 - 先方案确认再改代码；喜欢分条编号反馈；先读截图再改 UI。
