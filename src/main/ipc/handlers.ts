@@ -29,6 +29,7 @@ import { RemoteDeployService } from '../services/remote-deploy-service';
 import { DeploymentHistoryService } from '../services/deployment-history';
 import { AppSettingsService, DEFAULT_APP_SETTINGS } from '../services/app-settings';
 import { UpdateService } from '../services/update-service';
+import { BranchMonitorService } from '../services/branch-monitor-service';
 import { buildDeployNotificationContent, shouldNotifyDeployResult } from '../services/deploy-notify-content';
 import { defaultResourceLockService, type ResourceLockService } from '../services/resource-lock';
 import { isAllowedRendererNavigation } from '../navigation-policy';
@@ -40,6 +41,7 @@ import {
   directoryArgsSchema,
   duplicateArgsSchema,
   idArgsSchema,
+  branchMonitorResolveArgsSchema,
   importArgsSchema,
   importJsonArgsSchema,
   noArgsSchema,
@@ -65,6 +67,7 @@ export interface IpcDependencies {
   resourceLocks?: ResourceLockService;
   appSettings?: AppSettingsService;
   updateService?: UpdateService;
+  branchMonitor?: BranchMonitorService;
   rendererEntry: string;
 }
 
@@ -78,10 +81,28 @@ export function registerIpcHandlers(dependencies: IpcDependencies): void {
   ): void => guardedHandle(channel, schema, handler, dependencies.rendererEntry);
 
   handle('config:list', noArgsSchema, () => dependencies.registry.list());
+  handle('branch-monitor:status', noArgsSchema, () => dependencies.branchMonitor?.getStatus() ?? []);
+  handle('branch-monitor:history', idArgsSchema, async (args) => dependencies.branchMonitor?.getHistory(args[0] as string) ?? []);
+  handle('branch-monitor:check', idArgsSchema, async (args) => dependencies.branchMonitor?.checkNow(args[0] as string));
+  handle('branch-monitor:resolve', branchMonitorResolveArgsSchema, async (args) => {
+    const [configId, action, releaseNotes, confirmation] = args as [string, 'publish' | 'later' | 'disable', string | undefined, string | undefined];
+    if (!dependencies.branchMonitor) return;
+    if (action === 'disable') {
+      const config = await dependencies.registry.load(configId);
+      config.branchMonitor.enabled = false;
+      await dependencies.registry.save(config);
+      return dependencies.branchMonitor.resolvePending(configId, 'dismissed');
+    }
+    return dependencies.branchMonitor.resolvePending(configId, action === 'publish' ? 'deployed' : 'dismissed', releaseNotes, confirmation);
+  });
   handle('config:load', idArgsSchema, async (args) => dependencies.registry.toPublic(await dependencies.registry.load(args[0] as string)));
   handle('config:create', optionalDisplayNameArgsSchema, async (args) => dependencies.registry.toPublic(await dependencies.registry.create(args[0] as string | undefined)));
   handle('config:duplicate', duplicateArgsSchema, async (args) => dependencies.registry.toPublic(await dependencies.registry.duplicate(args[0] as string, args[1] as string | undefined)));
-  handle('config:delete', idArgsSchema, async (args) => dependencies.registry.delete(args[0] as string));
+  handle('config:delete', idArgsSchema, async (args) => {
+    const id = args[0] as string;
+    await dependencies.registry.delete(id);
+    await dependencies.branchMonitor?.removeConfig(id).catch(() => undefined);
+  });
   handle('config:import', importArgsSchema, async (args) => dependencies.registry.toPublic(await dependencies.registry.importFile(args[0] as string, args[1] as string | undefined)));
   handle('config:import-json', importJsonArgsSchema, async (args) => dependencies.registry.toPublic(await dependencies.registry.importJson(args[0] as string, args[1] as string | undefined)));
   handle('config:save', saveArgsSchema, async (args) => {

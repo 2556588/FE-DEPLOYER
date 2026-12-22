@@ -104,6 +104,12 @@ const deploymentSchema = z.object({
   requireDeployConfirm: z.boolean().optional(),
 }).passthrough();
 
+const branchMonitorSchema = z.object({
+  enabled: z.boolean().default(false),
+  intervalMinutes: z.number().int().min(1).max(1440).default(5),
+  autoDeploy: z.boolean().default(false),
+}).default({ enabled: false, intervalMinutes: 5, autoDeploy: false });
+
 const sourceOverridesSchema = z.object({
   refType: z.enum(['branch', 'tag', 'commit', 'workspace']).optional(),
   defaultRef: z.string().optional(),
@@ -135,6 +141,7 @@ export const deployConfigSchema = z.object({
   project: projectSchema.default(projectSchema.parse({})),
   server: serverSchema.default(serverSchema.parse({})),
   deployment: deploymentSchema.default(deploymentSchema.parse({})),
+  branchMonitor: branchMonitorSchema,
   environments: z.array(environmentSchema).optional(),
   extensions: z.record(z.string(), z.unknown()).optional(),
 }).passthrough();
@@ -190,6 +197,7 @@ export const DEFAULT_CONFIG: StoredDeployConfig = {
     },
     maxArtifactBytes: 1024 * 1024 * 1024,
   },
+  branchMonitor: { enabled: false, intervalMinutes: 5, autoDeploy: false },
 };
 
 export type ConfigInput = z.input<typeof deployConfigSchema>;

@@ -20,6 +20,18 @@ describe('deploy config schema', () => {
     expect(config.source.artifactPolicy).toBe('preserve');
     expect(config.source.dependencyInstallPolicy).toBe('always');
     expect(config.project.installDependencies).toBe(true);
+    expect(config.branchMonitor).toEqual({ enabled: false, intervalMinutes: 5, autoDeploy: false });
+  });
+
+  it('validates and preserves per-config branch monitoring settings', () => {
+    const enabled = parseDeployConfig({
+      ...structuredClone(DEFAULT_CONFIG),
+      id: 'monitored',
+      branchMonitor: { enabled: true, intervalMinutes: 10, autoDeploy: true },
+    });
+    expect(enabled.branchMonitor).toEqual({ enabled: true, intervalMinutes: 10, autoDeploy: true });
+    expect(safeParseDeployConfig({ ...structuredClone(DEFAULT_CONFIG), branchMonitor: { enabled: true, intervalMinutes: 0, autoDeploy: false } }).success).toBe(false);
+    expect(safeParseDeployConfig({ ...structuredClone(DEFAULT_CONFIG), branchMonitor: { enabled: true, intervalMinutes: 1441, autoDeploy: false } }).success).toBe(false);
   });
 
   it('provides the requested safe defaults', () => {

@@ -96,6 +96,34 @@ export class GitService {
     }
   }
 
+  async getRemoteBranchCommit(directory: string, remote: string, branch: string, signal?: AbortSignal): Promise<string> {
+    if (!remote.trim() || !branch.trim() || remote.startsWith('-') || branch.startsWith('-')) {
+      throw new UserFacingError('branch-monitor-invalid-ref', '远程名称和目标分支必须是有效值');
+    }
+    await this.fetch(directory, remote, false, signal);
+    const ref = `refs/remotes/${remote}/${branch}`;
+    await this.run(directory, ['check-ref-format', ref], signal);
+    const result = await this.run(directory, ['rev-parse', '--verify', `${ref}^{commit}`], signal);
+    const commit = result.stdout.trim();
+    if (!isFullCommitHash(commit)) throw new UserFacingError('branch-monitor-invalid-ref', `远端分支 ${branch} 未解析为有效提交`);
+    return commit;
+  }
+
+  async getCommitSummaries(directory: string, fromCommit: string, toCommit: string, signal?: AbortSignal): Promise<Array<{ sha: string; subject: string }>> {
+    if (!isFullCommitHash(fromCommit) || !isFullCommitHash(toCommit)) {
+      throw new UserFacingError('branch-monitor-invalid-checkpoint', '分支监听检查点不是有效的完整提交 hash');
+    }
+    const ancestry = await this.run(directory, ['merge-base', '--is-ancestor', fromCommit, toCommit], signal, { acceptExitCodes: [1] });
+    if (ancestry.code !== 0) throw new UserFacingError('branch-monitor-diverged', '远端分支已不再包含上次成功发布的提交，请检查分支是否被强制回退');
+    const result = await this.run(directory, [
+      'log', '--reverse', '--no-decorate', '--pretty=format:%h%x1f%s', `${fromCommit}..${toCommit}`,
+    ], signal);
+    return result.stdout.split(/\r?\n/u).filter(Boolean).map((line) => {
+      const [sha, ...subjectParts] = line.split('\x1f');
+      return { sha: sha || '', subject: subjectParts.join('\x1f') };
+    }).filter((item) => item.sha && item.subject);
+  }
+
   /**
    * 列出 fromCommit..toCommit 之间的提交（不含 fromCommit）。
    * fromCommit 来自远端指针文件，必须校验为完整 40 位十六进制 hash 后才允许进入 git 参数。

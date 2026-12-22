@@ -14,6 +14,8 @@ import { UpdateService } from './main/services/update-service';
 import { defaultResourceLockService } from './main/services/resource-lock';
 import { loadRendererEntry } from './main/renderer-entry';
 import { isAllowedRendererNavigation } from './main/navigation-policy';
+import { BranchMonitorService } from './main/services/branch-monitor-service';
+import { ElectronSecretStorage } from './main/services/secret-storage';
 import { exitAfterStartupFailure } from './main/startup-failure';
 import { completeStartupSmoke, isStartupSmoke } from './main/startup-smoke';
 
@@ -27,6 +29,7 @@ const ownsSingleInstance = !started && app.requestSingleInstanceLock();
 if (process.platform === 'win32') app.setAppUserModelId(process.execPath);
 
 let handlersRegistered = false;
+let branchMonitorService: BranchMonitorService | undefined;
 
 async function createWindow(): Promise<void> {
   const configDirectory = path.join(app.getPath('userData'), 'configs');
@@ -45,6 +48,37 @@ async function createWindow(): Promise<void> {
   const ssh = new SshService();
   const inspector = new ProjectInspector(git);
   const orchestrator = new DeploymentOrchestrator({ recovery, workDirectory, git, ssh, history, resourceLocks: defaultResourceLockService });
+  const secretStorage = new ElectronSecretStorage();
+  const branchMonitor = branchMonitorService ?? new BranchMonitorService({
+    stateFile: path.join(app.getPath('userData'), 'branch-monitor-state.json'),
+    listConfigs: async () => {
+      const summaries = await registry.list();
+      return Promise.all(summaries.filter((item) => item.valid).map((item) => registry.load(item.id)));
+    },
+    git,
+    deploy: async (config, releaseNotes) => {
+      const auth = config.server.authentication;
+      const credentials = auth.type === 'password' && auth.encryptedPassword
+        ? { password: await secretStorage.decrypt(auth.encryptedPassword) }
+        : auth.type === 'privateKey' && auth.encryptedPrivateKey
+          ? { privateKey: await secretStorage.decrypt(auth.encryptedPrivateKey), passphrase: undefined }
+          : undefined;
+      const result = await orchestrator.execute({
+        runtime: { config, credentials },
+        releaseNotes,
+        config: { id: config.id, name: config.displayName },
+      });
+      return result;
+    },
+    onUpdate: (update) => {
+      for (const window of BrowserWindow.getAllWindows()) window.webContents.send('branch-monitor:update', update);
+    },
+    onCheck: (record) => {
+      for (const window of BrowserWindow.getAllWindows()) window.webContents.send('branch-monitor:checked', record);
+    },
+    isProjectBusy: (config) => defaultResourceLockService.isLocked(`project:${path.resolve(config.project.directory)}`),
+  });
+  branchMonitorService = branchMonitor;
 
   // Clean up orphaned session directories and stale recovery journals from
   // previous runs. This reclaims disk space from node_modules backups that
@@ -64,6 +98,7 @@ async function createWindow(): Promise<void> {
       resourceLocks: defaultResourceLockService,
       appSettings,
       updateService,
+      branchMonitor,
       rendererEntry: MAIN_WINDOW_WEBPACK_ENTRY,
     });
     handlersRegistered = true;
@@ -93,6 +128,7 @@ async function createWindow(): Promise<void> {
     event.preventDefault();
   });
   await loadRendererEntry(mainWindow, MAIN_WINDOW_WEBPACK_ENTRY);
+  branchMonitor.start();
   if (isStartupSmoke(process.argv)) completeStartupSmoke(app, process.stdout);
 }
 
@@ -113,6 +149,8 @@ if (!ownsSingleInstance) {
   app.on('window-all-closed', () => {
     if (process.platform !== 'darwin') app.quit();
   });
+
+  app.on('before-quit', () => branchMonitorService?.stop());
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) void createWindow();

@@ -18,6 +18,8 @@ import type {
   NextjsOutputMode,
   ProjectInspection,
   ProjectType,
+  BranchMonitorStatus,
+  BranchMonitorCheckRecord,
   PublicDeployConfig,
   RecoverySession,
   RemoteReleasesResult,
@@ -31,6 +33,16 @@ import type { AppSettings, UpdateStatus } from '../shared/update-types';
 export { BranchPicker } from './components/BranchPicker';
 
 type Notice = { kind: 'success' | 'error' | 'warning' | 'info'; text: string };
+const MONITOR_OUTCOME_LABEL: Record<BranchMonitorCheckRecord['outcome'], string> = {
+  baseline: '建立基线',
+  unchanged: '无更新',
+  updateAvailable: '发现更新',
+  publishSuccess: '发布成功',
+  publishFailed: '发布失败',
+  checkFailed: '检查失败',
+  skippedBusy: '跳过检查',
+  invalidTarget: '目标无效',
+};
 type NameDialogState = { mode: 'create' | 'duplicate'; value: string };
 type JsonImportDialogState = { value: string };
 type DeployConfirmDialogState = { value: string };
@@ -113,6 +125,12 @@ export function App(): JSX.Element {
   const [historyDialog, setHistoryDialog] = useState<HistoryDialogState | undefined>();
   const [appSettings, setAppSettings] = useState<AppSettings | undefined>();
   const [updateStatus, setUpdateStatus] = useState<UpdateStatus | undefined>();
+  const [branchUpdates, setBranchUpdates] = useState<BranchMonitorStatus[]>([]);
+  const branchUpdate = branchUpdates[0];
+  const [branchUpdateNotes, setBranchUpdateNotes] = useState('');
+  const [branchUpdateConfirmation, setBranchUpdateConfirmation] = useState('');
+  const [monitorHistory, setMonitorHistory] = useState<BranchMonitorCheckRecord[]>([]);
+  const [monitorChecking, setMonitorChecking] = useState(false);
   const [appSettingsOpen, setAppSettingsOpen] = useState(false);
   const [dismissedUpdate, setDismissedUpdate] = useState('');
   const [releaseNotes, setReleaseNotes] = useState('');
@@ -219,6 +237,92 @@ export function App(): JSX.Element {
     setProgress(next);
     setLogs((previous) => [...previous, `[${next.phase}] ${next.message}`].slice(-300));
   }), []);
+
+  useEffect(() => {
+    let disposed = false;
+    const receive = (status: BranchMonitorStatus): void => {
+      if (status.phase === 'updateAvailable' || status.phase === 'error') {
+        setBranchUpdates((previous) => previous.some((item) => item.configId === status.configId && item.pendingCommit === status.pendingCommit)
+          ? previous.map((item) => item.configId === status.configId && item.pendingCommit === status.pendingCommit ? status : item)
+          : [...previous, status]);
+      }
+    };
+    const unsubscribe = window.feDeployer.branchMonitor.onUpdate(receive);
+    void window.feDeployer.branchMonitor.getStatus().then((statuses) => {
+      if (!disposed) statuses.forEach(receive);
+    }).catch(() => undefined);
+    return () => { disposed = true; unsubscribe(); };
+  }, []);
+
+  useEffect(() => {
+    if (!branchUpdate) return;
+    setBranchUpdateNotes(branchUpdate.commits.map(({ sha, subject }) => `${sha} ${subject}`).join('\n'));
+    setBranchUpdateConfirmation('');
+  }, [branchUpdate?.configId, branchUpdate?.pendingCommit]);
+
+  useEffect(() => {
+    let disposed = false;
+    const refresh = async (): Promise<void> => {
+      try {
+        const records = await window.feDeployer.branchMonitor.getHistory(selectedId);
+        if (!disposed) setMonitorHistory(records);
+      } catch { /* 历史读取失败不影响配置编辑和发布 */ }
+    };
+    setMonitorHistory([]);
+    if (selectedId) void refresh();
+    const unsubscribe = window.feDeployer.branchMonitor.onCheck((record) => {
+      if (record.configId === selectedId) void refresh();
+    });
+    return () => { disposed = true; unsubscribe(); };
+  }, [selectedId]);
+
+  const clearBranchUpdate = (configId: string): void => setBranchUpdates((previous) => previous.filter((item) => item.configId !== configId));
+
+  const resolveBranchUpdate = async (action: 'publish' | 'later' | 'disable'): Promise<void> => {
+    if (!branchUpdate) return;
+    const { configId } = branchUpdate;
+    try {
+      await window.feDeployer.branchMonitor.resolve(configId, action, branchUpdateNotes, branchUpdateConfirmation);
+      clearBranchUpdate(configId);
+      if (action === 'disable' && selectedId === configId) await loadConfig(configId, true);
+    } catch (error) {
+      setNotice({ kind: 'error', text: getErrorMessage(error) });
+    }
+  };
+
+  const checkMonitorNow = async (): Promise<void> => {
+    if (!config || monitorChecking) return;
+    setMonitorChecking(true);
+    setNotice({ kind: 'info', text: '正在检查远端分支，请稍候…' });
+    try {
+      const result = await window.feDeployer.branchMonitor.checkNow(config.id);
+      setMonitorHistory(await window.feDeployer.branchMonitor.getHistory(config.id));
+      if (!result) {
+        setNotice({ kind: 'warning', text: '检查未启动：请确认已保存配置并开启远端更新监听。' });
+        return;
+      }
+      const defaultText: Record<BranchMonitorCheckRecord['outcome'], string> = {
+        baseline: '首次检查已建立基线。',
+        unchanged: '检查完成，远端没有更新。',
+        updateAvailable: '已发现远端更新。',
+        publishSuccess: '自动发布已完成。',
+        publishFailed: '自动发布失败。',
+        checkFailed: '远端检查失败。',
+        skippedBusy: '项目正在发布，本次检查已跳过。',
+        invalidTarget: '监听目标无效，无法检查。',
+      };
+      const detail = result.message || defaultText[result.outcome];
+      const commitCount = result.commitCount !== undefined ? `（${result.commitCount} 条新提交）` : '';
+      const kind: Notice['kind'] = result.outcome === 'checkFailed' || result.outcome === 'publishFailed' || result.outcome === 'invalidTarget'
+        ? 'error'
+        : result.outcome === 'skippedBusy' ? 'warning' : 'success';
+      setNotice({ kind, text: `${detail}${result.outcome === 'updateAvailable' ? commitCount : ''}` });
+    } catch (error) {
+      setNotice({ kind: 'error', text: getErrorMessage(error) });
+    } finally {
+      setMonitorChecking(false);
+    }
+  };
 
   // 应用自身设置与更新状态：状态变化由主进程主动推送。
   useEffect(() => {
@@ -1033,6 +1137,18 @@ export function App(): JSX.Element {
       </div>}
 
       <main className="content-grid">
+      {branchUpdate && <div className="modal-backdrop" role="presentation"><section className="modal-card" role="dialog" aria-modal="true" aria-label="远端分支更新">
+        <h2>发现远端分支更新</h2>
+        <p>{branchUpdate.configName} · {branchUpdate.branch} · {branchUpdate.commits.length} 条新提交</p>
+        {branchUpdate.lastError && <div className="notice error">{branchUpdate.lastError}</div>}
+        <Field label="发布说明（默认为 Git 提交记录）"><textarea aria-label="自动发布说明" rows={6} value={branchUpdateNotes} onChange={(event) => setBranchUpdateNotes(event.target.value)} /></Field>
+        {branchUpdate.requireDeployConfirm && <Field label={`输入配置名称“${branchUpdate.configName}”确认发布`}><input aria-label="分支监听发布确认" value={branchUpdateConfirmation} onChange={(event) => setBranchUpdateConfirmation(event.target.value)} /></Field>}
+        <div className="action-row">
+          <button className="button secondary" onClick={() => void resolveBranchUpdate('later')}>稍后</button>
+          <button className="button secondary" onClick={() => void resolveBranchUpdate('disable')}>取消监听</button>
+          <button className="button primary" disabled={branchUpdate.requireDeployConfirm && branchUpdateConfirmation !== branchUpdate.configName} onClick={() => void resolveBranchUpdate('publish')}>发布</button>
+        </div>
+      </section></div>}
         <section className="card project-card">
           <SectionTitle number="01" title="项目与构建" subtitle="支持 Web 静态站点、Next.js standalone 与 React Native（APK）；默认切换当前项目分支后再构建。" icon="folder" />
           <Field label="项目目录" hint="可以是 React、Vue、Angular、Vite、Next.js、React Native 或静态项目">
@@ -1095,6 +1211,31 @@ export function App(): JSX.Element {
         <section className="card source-card">
           <SectionTitle number="02" title="分支与 Codeup" subtitle="默认选择“当前项目分支”；选择目标分支时会安全切换并在完成后恢复。" icon="git-branch" />
           <Field label="Git 远程名称" hint="Codeup、GitHub 等平台均通过本地 Git 仓库及其远程名称访问"><input value={config.source.remote} placeholder="origin" onChange={(event) => updateConfig((previous) => ({ ...previous, source: { ...previous.source, remote: event.target.value } }))} /></Field>
+          <div className="toggle-group monitor-settings">
+            <div className="toggle-group-title">远端更新监听</div>
+            <Toggle label="监听远端更新并提示发布" hint={config.source.refType !== 'branch' || !config.source.defaultRef ? '请先选择一个明确的目标分支后再开启监听' : '应用运行期间按间隔检查该配置的目标分支'} checked={config.branchMonitor.enabled} disabled={config.source.refType !== 'branch' || !config.source.defaultRef} onChange={(enabled) => updateConfig((previous) => ({ ...previous, branchMonitor: { ...previous.branchMonitor, enabled } }))} />
+            <div className="two-columns monitor-options">
+              <div>{config.branchMonitor.enabled && <Field label="检查间隔（分钟）"><input type="number" min={1} max={1440} value={config.branchMonitor.intervalMinutes} onChange={(event) => updateConfig((previous) => ({ ...previous, branchMonitor: { ...previous.branchMonitor, intervalMinutes: Math.min(1440, Math.max(1, Number(event.target.value) || 1)) } }))} /></Field>}</div>
+              <div><Toggle label="有更新时无需确认，自动构建并发布" hint={!config.branchMonitor.enabled ? '先开启远端更新监听后可启用自动发布' : config.deployment.requireDeployConfirm ? '默认环境要求二次确认，自动发布不可用' : '自动模式仍使用当前构建、上传和健康检查规则'} checked={config.branchMonitor.autoDeploy} disabled={!config.branchMonitor.enabled || Boolean(config.deployment.requireDeployConfirm)} onChange={(autoDeploy) => updateConfig((previous) => ({ ...previous, branchMonitor: { ...previous.branchMonitor, autoDeploy } }))} /></div>
+            </div>
+            {activeEnvironment && <div className="mode-note"><span className="dot green" />监听配置的共享目标分支；自动发布仅使用默认环境。</div>}
+            <div className="monitor-history">
+              <div className="monitor-history-heading"><strong>最近检查</strong><button type="button" className="button secondary" title={!config.branchMonitor.enabled ? '请先开启远端更新监听' : config.source.refType !== 'branch' || !config.source.defaultRef ? '请先选择明确的目标分支' : undefined} disabled={!config.branchMonitor.enabled || monitorChecking || config.source.refType !== 'branch' || !config.source.defaultRef} onClick={() => void checkMonitorNow()}>{monitorChecking ? '检查中…' : '检查一次'}</button></div>
+              {monitorHistory.length === 0
+                ? <div className="monitor-history-empty">暂无检查记录</div>
+                : <div className="monitor-history-list" aria-label="最近 50 次监听检查">
+                  {monitorHistory.map((record, index) => <div className="monitor-history-item" key={`${record.checkedAt}-${index}`}>
+                    <time dateTime={record.checkedAt}>{new Date(record.checkedAt).toLocaleString()}</time>
+                    <span className={`monitor-history-outcome ${record.outcome}`}>{MONITOR_OUTCOME_LABEL[record.outcome]}</span>
+                    <span className="monitor-history-branch" title={record.branch || '未设置分支'}>{record.branch || '未设置分支'}</span>
+                    <span className="monitor-history-message" title={[record.remoteCommit && `远端 ${record.remoteCommit}`, record.checkpointCommit && `检查点 ${record.checkpointCommit}`, record.message].filter(Boolean).join(' · ')}>
+                      {[record.message, record.commitCount !== undefined ? `${record.commitCount} 条新提交` : undefined].filter(Boolean).join(' · ')}
+                      {record.remoteCommit && <small>远端 {record.remoteCommit.slice(0, 7)}{record.checkpointCommit ? ` · 检查点 ${record.checkpointCommit.slice(0, 7)}` : ''}</small>}
+                    </span>
+                  </div>)}
+                </div>}
+            </div>
+          </div>
           {activeEnvironment && <Toggle label="覆盖目标分支/引用（当前环境）" hint="开启后此环境使用独立的分支/标签/引用；关闭则沿用上方共享配置。典型用法：共享配置发 main，测试环境覆盖为 develop。" checked={refOverrideActive} onChange={toggleSourceOverride} />}
           <div className="two-columns">
             <Field label="打包引用类型" hint={refFieldsLocked ? '当前环境沿用共享配置的引用类型；开启上方覆盖开关后可独立设置' : undefined}><select value={source.refType} disabled={refFieldsLocked} onChange={(event) => { const refType = event.target.value as PublicDeployConfig['source']['refType']; if (refOverrideActive) updateSourceOverrides((overrides) => ({ ...overrides, refType })); else updateConfig((previous) => ({ ...previous, source: { ...previous.source, refType } })); }}><option value="branch">分支</option><option value="tag">标签</option><option value="commit">提交</option><option value="workspace">工作区当前状态</option></select></Field>
@@ -1447,8 +1588,8 @@ function CommandEditor({ command, onChange, disabled }: { command: { program: st
   return <div className="command-editor"><input value={command.program} disabled={disabled} onChange={(event) => onChange({ ...command, program: event.target.value })} title="可执行程序，例如 npm" /><input value={command.args.join(' ')} disabled={disabled} placeholder="参数，例如 run build" onChange={(event) => onChange({ ...command, args: splitArgs(event.target.value) })} title="程序参数" /></div>;
 }
 
-function Toggle({ label, hint, checked, onChange }: { label: string; hint?: string; checked: boolean; onChange: (value: boolean) => void }): JSX.Element {
-  return <label className="toggle-row"><input type="checkbox" role="switch" aria-checked={checked} checked={checked} onChange={(event) => onChange(event.target.checked)} /><span className="switch" /><span>{label}</span>{hint && <HintIcon tip={hint} />}</label>;
+function Toggle({ label, hint, checked, disabled = false, onChange }: { label: string; hint?: string; checked: boolean; disabled?: boolean; onChange: (value: boolean) => void }): JSX.Element {
+  return <label className={`toggle-row${disabled ? ' disabled' : ''}`}><input type="checkbox" role="switch" aria-checked={checked} checked={checked} disabled={disabled} onChange={(event) => onChange(event.target.checked)} /><span className="switch" /><span>{label}</span>{hint && <HintIcon tip={hint} />}</label>;
 }
 
 function StatusPill({ ok, text }: { ok: boolean; text: string }): JSX.Element {

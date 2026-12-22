@@ -19,6 +19,24 @@ class ScriptedRunner extends CommandRunner {
 }
 
 describe('GitService', () => {
+  it('returns commit summaries oldest first with short hashes', async () => {
+    const runner = new ScriptedRunner((spec) => spec.args[0] === 'log'
+      ? { code: 0, stdout: `bbbbbbb\u001fadd page\nccccccc\u001ffix menu\n`, stderr: '' }
+      : { code: 0, stdout: '', stderr: '' });
+    const summaries = await new GitService(runner).getCommitSummaries('C:\\project', 'a'.repeat(40), 'c'.repeat(40));
+    expect(summaries).toEqual([{ sha: 'bbbbbbb', subject: 'add page' }, { sha: 'ccccccc', subject: 'fix menu' }]);
+    expect(runner.calls.find((call) => call.args[0] === 'log')?.args).toContain(`${'a'.repeat(40)}..${'c'.repeat(40)}`);
+  });
+
+  it('fetches and resolves a named remote branch to a full commit hash', async () => {
+    const commit = 'd'.repeat(40);
+    const runner = new ScriptedRunner((spec) => spec.args[0] === 'rev-parse'
+      ? { code: 0, stdout: `${commit}\n`, stderr: '' }
+      : { code: 0, stdout: '', stderr: '' });
+    await expect(new GitService(runner).getRemoteBranchCommit('C:\\project', 'origin', 'release/2026')).resolves.toBe(commit);
+    expect(runner.calls.map((call) => call.args[0])).toEqual(['fetch', 'check-ref-format', 'rev-parse']);
+  });
+
   it('switches a clean local branch and restores the original branch', async () => {
     const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'fe-deployer-git-'));
     const runner = new CommandRunner();

@@ -100,6 +100,7 @@ export const publicDeployConfigSchema = z.object({
   project: projectSchema,
   server: serverSchema,
   deployment: deploymentSchema,
+  branchMonitor: z.object({ enabled: z.boolean(), intervalMinutes: z.number().int().min(1).max(1440), autoDeploy: z.boolean() }),
   environments: z.array(environmentSchema).max(20).optional(),
   extensions: z.record(z.string(), z.unknown()).optional(),
 }).passthrough();
@@ -113,6 +114,7 @@ export const runtimeCredentialsSchema = z.object({
 export const noArgsSchema = z.tuple([]);
 export const optionalDisplayNameArgsSchema = z.tuple([z.string().max(256).optional()]);
 export const idArgsSchema = z.tuple([idSchema]);
+export const branchMonitorResolveArgsSchema = z.tuple([idSchema, z.enum(['publish', 'later', 'disable']), z.string().max(4096).optional(), z.string().max(256).optional()]);
 export const duplicateArgsSchema = z.tuple([idSchema, z.string().max(256).optional()]);
 export const importArgsSchema = z.tuple([z.string().min(1).max(4096), idSchema.optional()]);
 export const importJsonArgsSchema = z.tuple([z.string().min(1).max(1024 * 1024), idSchema.optional()]);

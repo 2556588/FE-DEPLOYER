@@ -9,6 +9,8 @@ import type {
   RemoteReleasesResult,
   RuntimeCredentials,
   DeploymentHistoryRecord,
+  BranchMonitorStatus,
+  BranchMonitorCheckRecord,
 } from './config-types';
 import type {
   AppSettings,
@@ -52,6 +54,14 @@ export type DeployStartResult = import('./config-types').DeploymentResult & {
 };
 
 export interface FeDeployerApi {
+  branchMonitor: {
+    getStatus(): Promise<BranchMonitorStatus[]>;
+    getHistory(configId: string): Promise<BranchMonitorCheckRecord[]>;
+    checkNow(configId: string): Promise<BranchMonitorCheckRecord | undefined>;
+    resolve(configId: string, action: 'publish' | 'later' | 'disable', releaseNotes?: string, confirmation?: string): Promise<void>;
+    onUpdate(listener: (status: BranchMonitorStatus) => void): () => void;
+    onCheck(listener: (record: BranchMonitorCheckRecord) => void): () => void;
+  };
   config: {
     list(): Promise<ConfigSummary[]>;
     load(id: string): Promise<PublicDeployConfig>;

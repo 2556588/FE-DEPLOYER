@@ -2,6 +2,22 @@ import { contextBridge, ipcRenderer } from 'electron';
 import type { FeDeployerApi } from './shared/ipc-types';
 
 const api: FeDeployerApi = {
+  branchMonitor: {
+    getStatus: () => ipcRenderer.invoke('branch-monitor:status'),
+    getHistory: (configId) => ipcRenderer.invoke('branch-monitor:history', configId),
+    checkNow: (configId) => ipcRenderer.invoke('branch-monitor:check', configId),
+    resolve: (configId, action, releaseNotes, confirmation) => ipcRenderer.invoke('branch-monitor:resolve', configId, action, releaseNotes, confirmation),
+    onUpdate: (listener) => {
+      const handler = (_event: Electron.IpcRendererEvent, status: Parameters<typeof listener>[0]): void => listener(status);
+      ipcRenderer.on('branch-monitor:update', handler);
+      return () => ipcRenderer.removeListener('branch-monitor:update', handler);
+    },
+    onCheck: (listener) => {
+      const handler = (_event: Electron.IpcRendererEvent, record: Parameters<typeof listener>[0]): void => listener(record);
+      ipcRenderer.on('branch-monitor:checked', handler);
+      return () => ipcRenderer.removeListener('branch-monitor:checked', handler);
+    },
+  },
   config: {
     list: () => ipcRenderer.invoke('config:list'),
     load: (id) => ipcRenderer.invoke('config:load', id),

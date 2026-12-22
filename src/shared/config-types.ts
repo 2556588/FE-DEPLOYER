@@ -120,6 +120,34 @@ export interface DeploymentConfig {
   requireDeployConfirm?: boolean;
 }
 
+export interface BranchMonitorConfig {
+  enabled: boolean;
+  intervalMinutes: number;
+  autoDeploy: boolean;
+}
+
+export interface BranchMonitorStatus {
+  configId: string;
+  configName: string;
+  branch: string;
+  pendingCommit: string;
+  commits: Array<{ sha: string; subject: string }>;
+  requireDeployConfirm: boolean;
+  phase: 'idle' | 'checking' | 'updateAvailable' | 'deploying' | 'error';
+  lastError?: string;
+}
+
+export interface BranchMonitorCheckRecord {
+  checkedAt: string;
+  configId: string;
+  branch: string;
+  remoteCommit?: string;
+  checkpointCommit?: string;
+  outcome: 'baseline' | 'unchanged' | 'updateAvailable' | 'publishSuccess' | 'publishFailed' | 'checkFailed' | 'skippedBusy' | 'invalidTarget';
+  commitCount?: number;
+  message?: string;
+}
+
 /**
  * 单配置多环境：一个环境 = 独立的 server 副本 + 可选的 source/deployment 覆盖项。
  * 未填的覆盖字段沿用配置顶层的共享配置；凭据（加密密码/私钥）随各环境的 authentication 独立保存。
@@ -146,6 +174,7 @@ export interface StoredDeployConfig {
   project: ProjectConfig;
   server: ServerConfig;
   deployment: DeploymentConfig;
+  branchMonitor: BranchMonitorConfig;
   /** 附加环境列表；顶层 server/deployment 充当「默认环境」。 */
   environments?: DeployEnvironment[];
   extensions?: Record<string, unknown>;

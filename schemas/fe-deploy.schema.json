@@ -522,6 +522,36 @@
       ],
       "additionalProperties": {}
     },
+    "branchMonitor": {
+      "default": {
+        "enabled": false,
+        "intervalMinutes": 5,
+        "autoDeploy": false
+      },
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "default": false,
+          "type": "boolean"
+        },
+        "intervalMinutes": {
+          "default": 5,
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1440
+        },
+        "autoDeploy": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "enabled",
+        "intervalMinutes",
+        "autoDeploy"
+      ],
+      "additionalProperties": false
+    },
     "environments": {
       "type": "array",
       "items": {
@@ -720,7 +750,8 @@
     "source",
     "project",
     "server",
-    "deployment"
+    "deployment",
+    "branchMonitor"
   ],
   "additionalProperties": {},
   "$id": "https://loongin.local/schemas/fe-deploy.schema.json",

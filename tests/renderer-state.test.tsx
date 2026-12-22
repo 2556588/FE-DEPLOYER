@@ -38,6 +38,7 @@ function installApi(
   recoverySessions: RecoverySession[] = [],
 ): void {
   const api: FeDeployerApi = {
+    branchMonitor: { getStatus: vi.fn(async () => []), getHistory: vi.fn(async () => []), checkNow: vi.fn(async () => undefined), resolve: vi.fn(async () => undefined), onUpdate: vi.fn(() => () => undefined), onCheck: vi.fn(() => () => undefined) },
     config: {
       list: vi.fn(async () => configs.map((config) => ({ id: config.id, displayName: config.displayName, filePath: `${config.id}.json`, projectDirectory: config.project.directory, defaultRef: '', host: '', remotePath: '', valid: true, validationErrors: [], warnings: warnings[config.id] ?? [] }))),
       load: vi.fn(load),
@@ -82,6 +83,44 @@ function installApi(
 }
 
 describe('App configuration state', () => {
+  it('shows branch monitoring disabled by default and disables auto mode until monitoring is enabled', async () => {
+    const one = publicConfig('one', 'C:/one');
+    installApi([one], async () => one);
+    render(<App />);
+
+    // 开关 label 内含「提示：…」图标（aria-label），可访问名称会带上提示文案，故用正则匹配
+    const monitor = await screen.findByRole('switch', { name: /监听远端更新并提示发布/ });
+    const auto = screen.getByRole('switch', { name: /有更新时无需确认，自动构建并发布/ });
+    expect(monitor).not.toBeChecked();
+    expect(auto).toBeDisabled();
+  });
+
+  it('shows monitor check history and records an immediate check request', async () => {
+    const one = publicConfig('one', 'C:/one');
+    one.source = { ...one.source, defaultRef: 'main' };
+    one.branchMonitor = { enabled: true, intervalMinutes: 5, autoDeploy: false };
+    installApi([one], async () => one);
+    const checkedAt = '2026-12-21T01:05:00.000Z';
+    vi.mocked(window.feDeployer.branchMonitor.getHistory).mockResolvedValue([
+      { checkedAt, configId: 'one', branch: 'main', remoteCommit: 'a'.repeat(40), checkpointCommit: 'a'.repeat(40), outcome: 'unchanged', message: '远端与检查点一致，无需发布' },
+    ]);
+    vi.mocked(window.feDeployer.branchMonitor.checkNow).mockResolvedValue({
+      checkedAt,
+      configId: 'one',
+      branch: 'main',
+      remoteCommit: 'a'.repeat(40),
+      checkpointCommit: 'a'.repeat(40),
+      outcome: 'unchanged',
+      message: '手动检查完成：远端没有更新。',
+    });
+    render(<App />);
+
+    expect(await screen.findByText(/远端与检查点一致/u)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '检查一次' }));
+    await waitFor(() => expect(window.feDeployer.branchMonitor.checkNow).toHaveBeenCalledWith('one'));
+    expect(await screen.findByText('手动检查完成：远端没有更新。')).toBeInTheDocument();
+  });
+
   it('shows configuration migration warnings for the selected configuration', async () => {
     const one = publicConfig('one', 'C:/one');
     installApi([one], async () => one, { one: ['source.provider 已废弃并被忽略'] });

@@ -1,4 +1,4 @@
-import { appSettingsSaveArgsSchema, deployStartArgsSchema, parseIpcArgs, runtimeCredentialsSchema } from '../src/main/ipc/schemas';
+import { appSettingsSaveArgsSchema, branchMonitorResolveArgsSchema, deployStartArgsSchema, parseIpcArgs, runtimeCredentialsSchema } from '../src/main/ipc/schemas';
 import { DEFAULT_CONFIG } from '../src/shared/config-schema';
 
 describe('IPC input schemas', () => {
@@ -25,5 +25,12 @@ describe('IPC input schemas', () => {
     expect(appSettingsSaveArgsSchema.safeParse([{ updateFeedUrl: 'https://github.com/a/b/releases/latest/download', autoCheckUpdates: false }]).success).toBe(true);
     expect(appSettingsSaveArgsSchema.safeParse([{}]).success).toBe(true);
     expect(appSettingsSaveArgsSchema.safeParse([{ injected: true }]).success).toBe(false);
+  });
+
+  it('validates branch monitor resolution actions and notes', () => {
+    expect(branchMonitorResolveArgsSchema.safeParse(['demo', 'publish', '更新说明']).success).toBe(true);
+    expect(branchMonitorResolveArgsSchema.safeParse(['../demo', 'publish']).success).toBe(false);
+    expect(branchMonitorResolveArgsSchema.safeParse(['demo', 'unexpected']).success).toBe(false);
+    expect(branchMonitorResolveArgsSchema.safeParse(['demo', 'publish', 'x'.repeat(4097)]).success).toBe(false);
   });
 });
