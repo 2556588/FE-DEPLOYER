@@ -61,6 +61,8 @@ export interface FeDeployerApi {
     resolve(configId: string, action: 'publish' | 'later' | 'disable', releaseNotes?: string, confirmation?: string): Promise<void>;
     onUpdate(listener: (status: BranchMonitorStatus) => void): () => void;
     onCheck(listener: (record: BranchMonitorCheckRecord) => void): () => void;
+    /** 点击监听相关系统通知后，主进程要求界面定位到对应配置的更新弹窗。 */
+    onNavigate(listener: (target: { configId: string; pendingCommit: string }) => void): () => void;
   };
   config: {
     list(): Promise<ConfigSummary[]>;

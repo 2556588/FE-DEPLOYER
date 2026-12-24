@@ -17,6 +17,11 @@ const api: FeDeployerApi = {
       ipcRenderer.on('branch-monitor:checked', handler);
       return () => ipcRenderer.removeListener('branch-monitor:checked', handler);
     },
+    onNavigate: (listener) => {
+      const handler = (_event: Electron.IpcRendererEvent, target: Parameters<typeof listener>[0]): void => listener(target);
+      ipcRenderer.on('branch-monitor:navigate', handler);
+      return () => ipcRenderer.removeListener('branch-monitor:navigate', handler);
+    },
   },
   config: {
     list: () => ipcRenderer.invoke('config:list'),

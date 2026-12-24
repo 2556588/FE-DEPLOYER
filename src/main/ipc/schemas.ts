@@ -100,7 +100,12 @@ export const publicDeployConfigSchema = z.object({
   project: projectSchema,
   server: serverSchema,
   deployment: deploymentSchema,
-  branchMonitor: z.object({ enabled: z.boolean(), intervalMinutes: z.number().int().min(1).max(1440), autoDeploy: z.boolean() }),
+  branchMonitor: z.object({
+    enabled: z.boolean(),
+    intervalMinutes: z.number().int().min(1).max(1440),
+    autoDeploy: z.boolean(),
+    environmentIds: z.array(environmentIdSchema).max(21).optional(),
+  }),
   environments: z.array(environmentSchema).max(20).optional(),
   extensions: z.record(z.string(), z.unknown()).optional(),
 }).passthrough();

@@ -124,4 +124,29 @@ describe('ConfigRegistry', () => {
     await expect(registry.importJson(JSON.stringify(future))).rejects.toMatchObject({ code: 'config-future-version' });
     expect(await registry.list()).toHaveLength(0);
   });
+
+  it('persists normalized monitor environment ids and rejects invalid enabled selections', async () => {
+    const config = structuredClone(DEFAULT_CONFIG);
+    config.id = 'monitor-env';
+    config.displayName = '监听环境';
+    config.source.defaultRef = 'main';
+    config.server = { ...config.server, host: '10.0.0.1', remotePath: '/srv/prod' };
+    config.environments = [
+      { id: 'env-beta', name: '测试', server: { ...config.server, host: '10.0.0.2', remotePath: '/srv/test' } },
+      { id: 'env-prod', name: '正式', server: { ...config.server, host: '10.0.0.3', remotePath: '/srv/prod2' }, sourceOverrides: { refType: 'branch', defaultRef: 'develop' } },
+    ];
+    config.branchMonitor = { enabled: true, intervalMinutes: 5, autoDeploy: false };
+    const saved = await registry.save(config);
+    expect(saved.branchMonitor.environmentIds).toEqual(['default']);
+    expect((await registry.load('monitor-env')).branchMonitor.environmentIds).toEqual(['default']);
+
+    const invalid = structuredClone(saved);
+    invalid.branchMonitor.environmentIds = ['env-prod'];
+    await expect(registry.save(invalid)).rejects.toMatchObject({ code: 'branch-monitor-env-invalid' });
+    expect((await registry.load('monitor-env')).branchMonitor.environmentIds).toEqual(['default']);
+
+    const withBeta = structuredClone(saved);
+    withBeta.branchMonitor.environmentIds = ['default', 'env-beta'];
+    expect((await registry.save(withBeta)).branchMonitor.environmentIds).toEqual(['default', 'env-beta']);
+  });
 });

@@ -1,10 +1,10 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { App } from '../src/renderer/App';
 import { DEFAULT_CONFIG } from '../src/shared/config-schema';
 import type { FeDeployerApi } from '../src/shared/ipc-types';
-import type { PublicDeployConfig, RecoverySession } from '../src/shared/config-types';
+import type { BranchMonitorCheckRecord, BranchMonitorStatus, PublicDeployConfig, RecoverySession } from '../src/shared/config-types';
 
 function publicConfig(id: string, directory: string): PublicDeployConfig {
   const config = structuredClone(DEFAULT_CONFIG);
@@ -31,6 +31,31 @@ function multiEnvironmentConfig(): PublicDeployConfig {
   } as PublicDeployConfig;
 }
 
+function monitorStatus(
+  configId: string,
+  configName: string,
+  pendingCommit: string,
+  overrides: Partial<BranchMonitorStatus> = {},
+): BranchMonitorStatus {
+  return {
+    configId,
+    configName,
+    branch: 'main',
+    pendingCommit,
+    commits: [
+      { sha: 'b'.repeat(7), subject: 'feat: add dashboard' },
+      { sha: 'c'.repeat(7), subject: 'fix: typo' },
+    ],
+    requireDeployConfirm: true,
+    environments: [
+      { id: 'default', name: '默认环境', requiresDeployConfirm: false },
+      { id: 'env-beta', name: '测试环境', requiresDeployConfirm: true },
+    ],
+    phase: 'updateAvailable',
+    ...overrides,
+  };
+}
+
 function installApi(
   configs: ReturnType<typeof publicConfig>[],
   load: (id: string) => Promise<ReturnType<typeof publicConfig>>,
@@ -38,7 +63,7 @@ function installApi(
   recoverySessions: RecoverySession[] = [],
 ): void {
   const api: FeDeployerApi = {
-    branchMonitor: { getStatus: vi.fn(async () => []), getHistory: vi.fn(async () => []), checkNow: vi.fn(async () => undefined), resolve: vi.fn(async () => undefined), onUpdate: vi.fn(() => () => undefined), onCheck: vi.fn(() => () => undefined) },
+    branchMonitor: { getStatus: vi.fn(async () => []), getHistory: vi.fn(async () => []), checkNow: vi.fn(async () => undefined), resolve: vi.fn(async () => undefined), onUpdate: vi.fn(() => () => undefined), onCheck: vi.fn(() => () => undefined), onNavigate: vi.fn(() => () => undefined) },
     config: {
       list: vi.fn(async () => configs.map((config) => ({ id: config.id, displayName: config.displayName, filePath: `${config.id}.json`, projectDirectory: config.project.directory, defaultRef: '', host: '', remotePath: '', valid: true, validationErrors: [], warnings: warnings[config.id] ?? [] }))),
       load: vi.fn(load),
@@ -474,6 +499,188 @@ describe('App configuration state', () => {
 
     fireEvent.click(within(dialog).getByRole('button', { name: '检查更新' }));
     await waitFor(() => expect(window.feDeployer.update.check).toHaveBeenCalled());
+  });
+
+  it('toggles monitor target environments, keeps at least one selected and saves the selection', async () => {
+    const one = multiEnvironmentConfig();
+    one.source = { ...one.source, refType: 'branch', defaultRef: 'main' };
+    one.branchMonitor = { enabled: true, intervalMinutes: 5, autoDeploy: false };
+    installApi([one], async () => one);
+    render(<App />);
+
+    await screen.findByDisplayValue('C:/multi');
+    const defaultBox = screen.getByRole('checkbox', { name: '监听目标环境：默认环境' });
+    const betaBox = screen.getByRole('checkbox', { name: '监听目标环境：测试环境' });
+    expect(defaultBox).toBeChecked();
+    expect(betaBox).not.toBeChecked();
+
+    fireEvent.click(betaBox);
+    expect(screen.getByRole('checkbox', { name: '监听目标环境：测试环境' })).toBeChecked();
+    fireEvent.click(screen.getByRole('checkbox', { name: '监听目标环境：默认环境' }));
+    expect(screen.getByRole('checkbox', { name: '监听目标环境：默认环境' })).not.toBeChecked();
+
+    // 最后一个勾选不允许取消
+    fireEvent.click(screen.getByRole('checkbox', { name: '监听目标环境：测试环境' }));
+    expect(screen.getByRole('checkbox', { name: '监听目标环境：测试环境' })).toBeChecked();
+
+    fireEvent.click(screen.getByRole('button', { name: '保存配置' }));
+    await waitFor(() => expect(window.feDeployer.config.save).toHaveBeenCalled());
+    expect(window.feDeployer.config.save).toHaveBeenCalledWith(expect.objectContaining({
+      config: expect.objectContaining({ branchMonitor: expect.objectContaining({ environmentIds: ['env-beta'] }) }),
+    }));
+  });
+
+  it('disables non-monitorable environments and blocks auto deploy when a selected target requires confirmation', async () => {
+    const one = multiEnvironmentConfig();
+    one.source = { ...one.source, refType: 'branch', defaultRef: 'main' };
+    one.branchMonitor = { enabled: true, intervalMinutes: 5, autoDeploy: false };
+    one.environments = [
+      { ...one.environments![0]!, deploymentOverrides: { requireDeployConfirm: true } },
+      { ...one.environments![1]!, sourceOverrides: { refType: 'branch', defaultRef: 'develop' } },
+    ];
+    installApi([one], async () => one);
+    render(<App />);
+
+    await screen.findByDisplayValue('C:/multi');
+    const invalid = screen.getByRole('checkbox', { name: '监听目标环境：正式环境' });
+    expect(invalid).toBeDisabled();
+    expect(screen.getByText(/不可监听：覆盖了不同的目标分支/)).toBeInTheDocument();
+
+    const autoSwitch = screen.getByRole('switch', { name: /有更新时无需确认，自动构建并发布/ });
+    expect(autoSwitch).not.toBeDisabled();
+    fireEvent.click(screen.getByRole('checkbox', { name: '监听目标环境：测试环境' }));
+    expect(screen.getByRole('switch', { name: /有更新时无需确认，自动构建并发布/ })).toBeDisabled();
+  });
+
+  it('renders commit details on monitor check history records', async () => {
+    const one = publicConfig('one', 'C:/one');
+    one.source = { ...one.source, defaultRef: 'main' };
+    one.branchMonitor = { enabled: true, intervalMinutes: 5, autoDeploy: false };
+    installApi([one], async () => one);
+    vi.mocked(window.feDeployer.branchMonitor.getHistory).mockResolvedValue([
+      {
+        checkedAt: '2026-12-24T07:41:53.000Z',
+        configId: 'one',
+        branch: 'main',
+        remoteCommit: 'b'.repeat(40),
+        checkpointCommit: 'a'.repeat(40),
+        outcome: 'updateAvailable',
+        commitCount: 25,
+        commits: [{ sha: 'b'.repeat(40), subject: 'feat: add module' }],
+        message: '发现新提交，等待确认发布',
+      },
+    ]);
+    render(<App />);
+
+    expect(await screen.findByText('feat: add module')).toBeInTheDocument();
+    expect(screen.getByText('bbbbbbb')).toBeInTheDocument();
+    expect(screen.getByText('等共 25 条')).toBeInTheDocument();
+  });
+
+  it('shows the update dialog again when a manual check finds an existing pending update', async () => {
+    const one = publicConfig('one', 'C:/one');
+    one.source = { ...one.source, defaultRef: 'main' };
+    one.branchMonitor = { enabled: true, intervalMinutes: 5, autoDeploy: false };
+    installApi([one], async () => one);
+    const pending = monitorStatus('one', 'one', 'b'.repeat(40), { requireDeployConfirm: false });
+    vi.mocked(window.feDeployer.branchMonitor.getStatus).mockResolvedValueOnce([]).mockResolvedValue([pending]);
+    vi.mocked(window.feDeployer.branchMonitor.checkNow).mockResolvedValue({
+      checkedAt: '2026-12-24T09:00:00.000Z',
+      configId: 'one',
+      branch: 'main',
+      remoteCommit: 'b'.repeat(40),
+      checkpointCommit: 'a'.repeat(40),
+      outcome: 'updateAvailable',
+      commitCount: 2,
+      message: '存在待发布提交，已重新提示',
+    });
+    render(<App />);
+    await screen.findByDisplayValue('C:/one');
+
+    fireEvent.click(screen.getByRole('button', { name: '检查一次' }));
+
+    const dialog = await screen.findByRole('dialog', { name: '远端分支更新' });
+    expect(within(dialog).getByText(/one · main · 2 条新提交/)).toBeInTheDocument();
+  });
+
+  it('recovers a missing update dialog from a monitor check record', async () => {
+    const one = publicConfig('one', 'C:/one');
+    one.source = { ...one.source, defaultRef: 'main' };
+    one.branchMonitor = { enabled: true, intervalMinutes: 5, autoDeploy: false };
+    installApi([one], async () => one);
+    const pending = monitorStatus('one', 'one', 'b'.repeat(40), { requireDeployConfirm: false });
+    vi.mocked(window.feDeployer.branchMonitor.getStatus).mockResolvedValueOnce([]).mockResolvedValue([pending]);
+    let checkListener: ((record: BranchMonitorCheckRecord) => void) | undefined;
+    vi.mocked(window.feDeployer.branchMonitor.onCheck).mockImplementation((listener) => {
+      checkListener = listener;
+      return () => undefined;
+    });
+    render(<App />);
+    await screen.findByDisplayValue('C:/one');
+    await waitFor(() => expect(checkListener).toBeDefined());
+
+    await act(async () => {
+      checkListener?.({
+        checkedAt: '2026-12-24T09:00:00.000Z',
+        configId: 'one',
+        branch: 'main',
+        remoteCommit: 'b'.repeat(40),
+        checkpointCommit: 'a'.repeat(40),
+        outcome: 'updateAvailable',
+        commitCount: 2,
+        message: '存在待发布提交',
+      });
+    });
+
+    const dialog = await screen.findByRole('dialog', { name: '远端分支更新' });
+    expect(within(dialog).getByText(/one · main · 2 条新提交/)).toBeInTheDocument();
+  });
+
+  it('shows target environments in the update dialog and navigates on notification click', async () => {
+    const one = publicConfig('one', 'C:/one');
+    const two = publicConfig('two', 'C:/two');
+    installApi([one, two], async (id) => id === 'one' ? one : two);
+    const statusTwo = monitorStatus('two', 'two', 'b'.repeat(40));
+    vi.mocked(window.feDeployer.branchMonitor.getStatus).mockResolvedValueOnce([]).mockResolvedValue([statusTwo]);
+    let navigate: ((target: { configId: string; pendingCommit: string }) => void) | undefined;
+    vi.mocked(window.feDeployer.branchMonitor.onNavigate).mockImplementation((listener) => {
+      navigate = listener;
+      return () => undefined;
+    });
+
+    render(<App />);
+    await screen.findByDisplayValue('C:/one');
+    await act(async () => { navigate?.({ configId: 'two', pendingCommit: 'b'.repeat(40) }); });
+
+    await waitFor(() => expect(window.feDeployer.config.load).toHaveBeenCalledWith('two'));
+    const dialog = await screen.findByRole('dialog', { name: '远端分支更新' });
+    expect(within(dialog).getByText(/two · main · 2 条新提交/)).toBeInTheDocument();
+    expect(within(dialog).getByText(/发布到：默认环境、测试环境.*测试环境要求输入配置名称确认/)).toBeInTheDocument();
+    expect(await screen.findByDisplayValue('C:/two')).toBeInTheDocument();
+  });
+
+  it('keeps unsaved edits when navigation targets another config', async () => {
+    const one = publicConfig('one', 'C:/one');
+    const two = publicConfig('two', 'C:/two');
+    installApi([one, two], async (id) => id === 'one' ? one : two);
+    const statusTwo = monitorStatus('two', 'two', 'b'.repeat(40));
+    vi.mocked(window.feDeployer.branchMonitor.getStatus).mockResolvedValueOnce([]).mockResolvedValue([statusTwo]);
+    let navigate: ((target: { configId: string; pendingCommit: string }) => void) | undefined;
+    vi.mocked(window.feDeployer.branchMonitor.onNavigate).mockImplementation((listener) => {
+      navigate = listener;
+      return () => undefined;
+    });
+
+    render(<App />);
+    await screen.findByDisplayValue('C:/one');
+    fireEvent.change(screen.getByDisplayValue('C:/one'), { target: { value: 'C:/one-edited' } });
+    await act(async () => { navigate?.({ configId: 'two', pendingCommit: 'b'.repeat(40) }); });
+
+    const dialog = await screen.findByRole('dialog', { name: '远端分支更新' });
+    expect(within(dialog).getByText(/two · main/)).toBeInTheDocument();
+    expect(window.feDeployer.config.load).not.toHaveBeenCalledWith('two');
+    expect(screen.getByDisplayValue('C:/one-edited')).toBeInTheDocument();
+    expect(screen.getByText(/未切换配置以免丢失编辑/)).toBeInTheDocument();
   });
 
   it('offers a downloaded update in a banner and installs only on explicit confirmation', async () => {

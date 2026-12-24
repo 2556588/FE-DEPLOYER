@@ -101,6 +101,91 @@ export function validateEnvironmentDefinitions(config: StoredDeployConfig): void
   }
 }
 
+export interface MonitorEnvironmentOption {
+  id: string;
+  name: string;
+  /** 生效目标分支是否与配置共享目标分支一致（仅一致的环境可被监听发布到）。 */
+  monitorable: boolean;
+  /** 生效部署配置是否要求输入配置名称二次确认。 */
+  requiresDeployConfirm: boolean;
+  /** 不可监听时的原因说明。 */
+  reason?: string;
+}
+
+/**
+ * 列出监听发布可选环境：默认环境在前，随后按 environments 定义顺序。
+ * 生效分支/引用与共享配置不一致的环境不可勾选（避免盯着一个分支却发布另一个分支的内容）。
+ */
+export function listMonitorEnvironmentOptions(
+  config: Pick<StoredDeployConfig, 'source' | 'deployment' | 'environments'>,
+): MonitorEnvironmentOption[] {
+  const sharedBranchValid = config.source.refType === 'branch' && config.source.defaultRef.trim().length > 0;
+  return listEnvironments(config).map(({ id, name }) => {
+    const environment = id === DEFAULT_ENVIRONMENT_ID ? undefined : config.environments?.find((item) => item.id === id);
+    const source = environment?.sourceOverrides ? { ...config.source, ...environment.sourceOverrides } : config.source;
+    const deployment = environment?.deploymentOverrides ? { ...config.deployment, ...environment.deploymentOverrides } : config.deployment;
+    const sameTarget = source.refType === config.source.refType && source.defaultRef === config.source.defaultRef;
+    const monitorable = sharedBranchValid && source.refType === 'branch' && sameTarget;
+    const reason = monitorable
+      ? undefined
+      : !sharedBranchValid
+        ? '请先设置有效的目标分支'
+        : '覆盖了不同的目标分支/引用，不能参与监听';
+    return {
+      id,
+      name,
+      monitorable,
+      requiresDeployConfirm: Boolean(deployment.requireDeployConfirm),
+      ...(reason ? { reason } : {}),
+    };
+  });
+}
+
+/**
+ * 保存配置时规整并校验监听目标环境：
+ * - 清理不存在的环境 id；
+ * - 监听关闭：保留其余有效勾选（空则移除字段）；
+ * - 监听开启：缺省回退为默认环境；要求至少一个环境、共享目标分支有效、且所选环境未被覆盖成不同目标分支。
+ * 不满足时抛 UserFacingError（由配置保存返回给界面），不静默改动用户的选择。
+ */
+export function normalizeAndValidateBranchMonitor(config: StoredDeployConfig): void {
+  const options = listMonitorEnvironmentOptions(config);
+  const byId = new Map(options.map((option) => [option.id, option]));
+  const raw = config.branchMonitor.environmentIds;
+  if (raw === undefined) {
+    if (!config.branchMonitor.enabled) return;
+    if (config.source.refType !== 'branch' || !config.source.defaultRef.trim()) {
+      throw new UserFacingError('branch-monitor-target-invalid', '开启远端更新监听前，请先设置有效的目标分支');
+    }
+    config.branchMonitor.environmentIds = [DEFAULT_ENVIRONMENT_ID];
+    return;
+  }
+  const cleaned = [...new Set(raw)].filter((id) => byId.has(id));
+  if (!config.branchMonitor.enabled) {
+    if (cleaned.length) config.branchMonitor.environmentIds = cleaned;
+    else delete config.branchMonitor.environmentIds;
+    return;
+  }
+  if (config.source.refType !== 'branch' || !config.source.defaultRef.trim()) {
+    throw new UserFacingError('branch-monitor-target-invalid', '开启远端更新监听前，请先设置有效的目标分支');
+  }
+  if (!cleaned.length) {
+    throw new UserFacingError('branch-monitor-env-empty', '开启远端更新监听时至少需要选择一个可监听的目标环境');
+  }
+  const invalid = cleaned.filter((id) => !byId.get(id)?.monitorable);
+  if (invalid.length) {
+    const names = invalid.map((id) => {
+      const option = byId.get(id)!;
+      return `「${option.name}」${option.reason ? `（${option.reason}）` : ''}`;
+    });
+    throw new UserFacingError(
+      'branch-monitor-env-invalid',
+      `以下环境无法参与监听：${names.join('、')}；请取消勾选或修改其目标分支覆盖后再保存`,
+    );
+  }
+  config.branchMonitor.environmentIds = cleaned;
+}
+
 function endpointKey(server: { host: string; port: number; remotePath: string }): string {
   return `${server.host.trim().toLowerCase()}:${server.port}:${server.remotePath.trim()}`;
 }

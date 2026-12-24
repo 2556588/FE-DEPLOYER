@@ -108,6 +108,7 @@ const branchMonitorSchema = z.object({
   enabled: z.boolean().default(false),
   intervalMinutes: z.number().int().min(1).max(1440).default(5),
   autoDeploy: z.boolean().default(false),
+  environmentIds: z.array(z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/u)).max(21).optional(),
 }).default({ enabled: false, intervalMinutes: 5, autoDeploy: false });
 
 const sourceOverridesSchema = z.object({

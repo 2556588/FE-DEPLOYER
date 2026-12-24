@@ -124,6 +124,15 @@ export interface BranchMonitorConfig {
   enabled: boolean;
   intervalMinutes: number;
   autoDeploy: boolean;
+  /** 发现更新后要发布的目标环境 id 列表（含 'default'）；缺省/为空时回退为 ['default']。 */
+  environmentIds?: string[];
+}
+
+export interface BranchMonitorTargetEnvironment {
+  id: string;
+  name: string;
+  /** 该环境是否要求二次确认（输入配置名称）。 */
+  requiresDeployConfirm: boolean;
 }
 
 export interface BranchMonitorStatus {
@@ -133,6 +142,8 @@ export interface BranchMonitorStatus {
   pendingCommit: string;
   commits: Array<{ sha: string; subject: string }>;
   requireDeployConfirm: boolean;
+  /** 本次更新将发布到的目标环境（配置顺序：默认环境在前）。 */
+  environments?: BranchMonitorTargetEnvironment[];
   phase: 'idle' | 'checking' | 'updateAvailable' | 'deploying' | 'error';
   lastError?: string;
 }
@@ -145,6 +156,8 @@ export interface BranchMonitorCheckRecord {
   checkpointCommit?: string;
   outcome: 'baseline' | 'unchanged' | 'updateAvailable' | 'publishSuccess' | 'publishFailed' | 'checkFailed' | 'skippedBusy' | 'invalidTarget';
   commitCount?: number;
+  /** 当次检查发现的新提交（最多保存 20 条；旧记录可能没有该字段）。 */
+  commits?: Array<{ sha: string; subject: string }>;
   message?: string;
 }
 

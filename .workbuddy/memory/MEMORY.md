@@ -27,5 +27,14 @@
 - `DeployRequest.environmentIds`（目标列表）+ `releaseNotesByEnvironment`（各环境说明）；`environmentId` = 凭据归属环境。deploy:start 串行循环（资源锁不支持并发），失败继续、聚合返回 `DeployStartResult.environmentResults`；单环境路径行为不变。
 - 执行栏多选弹层 `.env-picker`；至少一个目标、最后一个不可取消；各环境说明/凭据用各自已保存内容（当前输入凭据只归属编辑中环境）。
 
+## 监听多环境与系统通知（2026-12-24 落地）
+- `branchMonitor.environmentIds?: string[]`（可选，不 bump schemaVersion）：监听发布目标环境，缺省/空回退 `['default']`；仅与共享目标分支一致的环境可勾选（覆盖不同分支的环境禁用）；`normalizeAndValidateBranchMonitor` 在 registry.save 时清理不存在 id，监听开启时拒绝空/不可监听目标并列出名称。
+- BranchMonitorService：所选环境按配置顺序串行发布（`deploy` 请求 `{config,environmentIds,releaseNotes}`，index.ts 用 executeBatch 共享构建、失败继续聚合）；任一环境生效 requireDeployConfirm → 整体确认弹窗且 autoDeploy 降级为提示；检查点仅在全部环境成功后前移；资源锁 `resource-busy` 记 `skippedBusy` 保留待发布下轮重试；历史记录带可选 `commits`（最多 20 条，commitCount 保留总数）。
+- 并发加固：saveState Promise 队列 + randomUUID 临时文件；checkAll 重入锁；getStatus 过滤 ignoredPromptCommit===pendingCommit。
+- 通知：`BranchMonitorNotifier` + `buildMonitorNotificationContent`（纯函数）；updateAvailable 不论前后台弹、按新 pending 提交只弹一次、点击发 `branch-monitor:navigate` 定位配置（脏编辑不切配置只置顶弹窗）；监听自动/确认发布结果仅失焦时弹，失败同 config+pending 去重；通知文案 180 字截断、win32 timeoutType never。
+- 渲染层：监听卡片内环境多选框（可见文案「发布到：环境名」，input aria-label「监听目标环境：环境名」避免与发布执行栏环境选择器标签冲突）；历史记录在消息行下显示短 sha+主题；`onCheck` 收到 publishSuccess 时清理待处理更新弹窗。
+- 对比基准（2026-12-24 调整）：只认完整 40 位 commit SHA（统一小写）；`GitService.getCommitSummaries` 改 `%H` 返回完整 SHA（历史记录存完整 sha，UI 显示前 7 位）；非完整远端 SHA 判 invalidTarget，旧短 hash 检查点自动重置基线；发布成功后检查点优先取部署结果各环境回报的实际提交 SHA（`BranchMonitorDeployOutcome.environments[].commit`，全部目标成功且一致时），否则回退待发布提交；默认发布说明仍用 7 位短 sha。
+- 提示与任务栏（2026-12-24）：IPC `branch-monitor:check` 传 `{manual:true}`，手动检查对已「稍后」的同一待发布提交解除忽略并重新提示（不重复系统通知）；渲染层 onCheck `updateAvailable` 用 `getStatus` 补齐/同步待更新弹窗，手动检查后将该配置弹窗置顶。`TaskbarUpdateIndicator`：win32 `setOverlayIcon` 红色角标（内嵌 16x16 PNG data URL）+ 未聚焦 `flashFrame(true)`，聚焦只停闪烁保留角标；主进程按 `getStatus` 队列刷新（onNotify/onCheck/resolve/save/delete/启动），无可见待更新时清空。
+
 ## 用户偏好
 - 先方案确认再改代码；喜欢分条编号反馈；先读截图再改 UI。

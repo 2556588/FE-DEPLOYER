@@ -19,13 +19,25 @@ class ScriptedRunner extends CommandRunner {
 }
 
 describe('GitService', () => {
-  it('returns commit summaries oldest first with short hashes', async () => {
+  it('returns commit summaries oldest first with full 40-character hashes', async () => {
+    const first = 'b'.repeat(40);
+    const second = 'c'.repeat(40);
     const runner = new ScriptedRunner((spec) => spec.args[0] === 'log'
-      ? { code: 0, stdout: `bbbbbbb\u001fadd page\nccccccc\u001ffix menu\n`, stderr: '' }
+      ? { code: 0, stdout: `${first}\u001fadd page\n${second}\u001ffix menu\n`, stderr: '' }
       : { code: 0, stdout: '', stderr: '' });
-    const summaries = await new GitService(runner).getCommitSummaries('C:\\project', 'a'.repeat(40), 'c'.repeat(40));
-    expect(summaries).toEqual([{ sha: 'bbbbbbb', subject: 'add page' }, { sha: 'ccccccc', subject: 'fix menu' }]);
-    expect(runner.calls.find((call) => call.args[0] === 'log')?.args).toContain(`${'a'.repeat(40)}..${'c'.repeat(40)}`);
+    const summaries = await new GitService(runner).getCommitSummaries('C:\\project', 'a'.repeat(40), 'd'.repeat(40));
+    expect(summaries).toEqual([{ sha: first, subject: 'add page' }, { sha: second, subject: 'fix menu' }]);
+    expect(runner.calls.find((call) => call.args[0] === 'log')?.args).toContain(`${'a'.repeat(40)}..${'d'.repeat(40)}`);
+    expect(runner.calls.find((call) => call.args[0] === 'log')?.args).toContain('--pretty=format:%H%x1f%s');
+  });
+
+  it('drops commit summary lines whose hash is not a full commit hash', async () => {
+    const full = 'e'.repeat(40);
+    const runner = new ScriptedRunner((spec) => spec.args[0] === 'log'
+      ? { code: 0, stdout: `shortsha\u001flegacy line\n${full}\u001freal commit\n`, stderr: '' }
+      : { code: 0, stdout: '', stderr: '' });
+    const summaries = await new GitService(runner).getCommitSummaries('C:\\project', 'a'.repeat(40), 'd'.repeat(40));
+    expect(summaries).toEqual([{ sha: full, subject: 'real commit' }]);
   });
 
   it('fetches and resolves a named remote branch to a full commit hash', async () => {

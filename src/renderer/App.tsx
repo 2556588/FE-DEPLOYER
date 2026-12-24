@@ -7,7 +7,7 @@ import {
   PROJECT_TYPE_PRESETS,
   resolveNextjsOutputMode,
 } from '../shared/config-schema';
-import { DEFAULT_ENVIRONMENT_ID } from '../shared/deploy-environments';
+import { DEFAULT_ENVIRONMENT_ID, listMonitorEnvironmentOptions } from '../shared/deploy-environments';
 import type {
   ConfigSummary,
   DeployEnvironment,
@@ -126,6 +126,7 @@ export function App(): JSX.Element {
   const [appSettings, setAppSettings] = useState<AppSettings | undefined>();
   const [updateStatus, setUpdateStatus] = useState<UpdateStatus | undefined>();
   const [branchUpdates, setBranchUpdates] = useState<BranchMonitorStatus[]>([]);
+  const branchUpdatesRef = useRef<BranchMonitorStatus[]>([]);
   const branchUpdate = branchUpdates[0];
   const [branchUpdateNotes, setBranchUpdateNotes] = useState('');
   const [branchUpdateConfirmation, setBranchUpdateConfirmation] = useState('');
@@ -239,11 +240,15 @@ export function App(): JSX.Element {
   }), []);
 
   useEffect(() => {
+    branchUpdatesRef.current = branchUpdates;
+  }, [branchUpdates]);
+
+  useEffect(() => {
     let disposed = false;
     const receive = (status: BranchMonitorStatus): void => {
       if (status.phase === 'updateAvailable' || status.phase === 'error') {
-        setBranchUpdates((previous) => previous.some((item) => item.configId === status.configId && item.pendingCommit === status.pendingCommit)
-          ? previous.map((item) => item.configId === status.configId && item.pendingCommit === status.pendingCommit ? status : item)
+        setBranchUpdates((previous) => previous.some((item) => item.configId === status.configId)
+          ? previous.map((item) => item.configId === status.configId ? status : item)
           : [...previous, status]);
       }
     };
@@ -254,9 +259,43 @@ export function App(): JSX.Element {
     return () => { disposed = true; unsubscribe(); };
   }, []);
 
+  // 点击监听相关系统通知：聚焦后定位对应配置的更新弹窗；当前编辑有未保存修改时不切换配置。
+  useEffect(() => {
+    const unsubscribe = window.feDeployer.branchMonitor.onNavigate(({ configId, pendingCommit }) => {
+      void (async () => {
+        let status = branchUpdatesRef.current.find((item) => item.configId === configId && (!pendingCommit || item.pendingCommit === pendingCommit))
+          || branchUpdatesRef.current.find((item) => item.configId === configId);
+        if (!status) {
+          try {
+            const statuses = await window.feDeployer.branchMonitor.getStatus();
+            status = statuses.find((item) => item.configId === configId && (!pendingCommit || item.pendingCommit === pendingCommit))
+              || statuses.find((item) => item.configId === configId);
+          } catch {
+            return;
+          }
+        }
+        if (!status) return;
+        const target = status;
+        setBranchUpdates((previous) => [target, ...previous.filter((item) => item.configId !== target.configId)]);
+        if (selectedId === configId) return;
+        if (isDirty) {
+          setNotice({ kind: 'info', text: `已打开配置「${target.configName}」的更新弹窗；当前配置有未保存修改，未切换配置以免丢失编辑。` });
+          return;
+        }
+        if (busy) return;
+        try {
+          await loadConfig(configId, true);
+        } catch (error) {
+          setNotice({ kind: 'error', text: getErrorMessage(error) });
+        }
+      })();
+    });
+    return unsubscribe;
+  }, [selectedId, isDirty, busy, loadConfig]);
+
   useEffect(() => {
     if (!branchUpdate) return;
-    setBranchUpdateNotes(branchUpdate.commits.map(({ sha, subject }) => `${sha} ${subject}`).join('\n'));
+    setBranchUpdateNotes(branchUpdate.commits.map(({ sha, subject }) => `${sha.slice(0, 7)} ${subject}`).join('\n'));
     setBranchUpdateConfirmation('');
   }, [branchUpdate?.configId, branchUpdate?.pendingCommit]);
 
@@ -272,6 +311,21 @@ export function App(): JSX.Element {
     if (selectedId) void refresh();
     const unsubscribe = window.feDeployer.branchMonitor.onCheck((record) => {
       if (record.configId === selectedId) void refresh();
+      if (record.outcome === 'publishSuccess') {
+        setBranchUpdates((previous) => previous.filter((item) => item.configId !== record.configId));
+      } else if (record.outcome === 'updateAvailable') {
+        // 已有待发布提交时主进程不会重复推送 onUpdate：由检查记录主动同步一次状态，补齐弹窗/入口。
+        void (async () => {
+          try {
+            const statuses = await window.feDeployer.branchMonitor.getStatus();
+            const status = statuses.find((item) => item.configId === record.configId);
+            if (!status) return;
+            setBranchUpdates((previous) => previous.some((item) => item.configId === status.configId)
+              ? previous.map((item) => item.configId === status.configId ? status : item)
+              : [...previous, status]);
+          } catch { /* 读取待发布状态失败不影响检查结果提示 */ }
+        })();
+      }
     });
     return () => { disposed = true; unsubscribe(); };
   }, [selectedId]);
@@ -300,6 +354,16 @@ export function App(): JSX.Element {
       if (!result) {
         setNotice({ kind: 'warning', text: '检查未启动：请确认已保存配置并开启远端更新监听。' });
         return;
+      }
+      if (result.outcome === 'updateAvailable') {
+        try {
+          // 手动检查发现待发布更新时，将当前配置的更新弹窗置顶显示（包括此前点过“稍后”的同一提交）。
+          const statuses = await window.feDeployer.branchMonitor.getStatus();
+          const status = statuses.find((item) => item.configId === config.id);
+          if (status) {
+            setBranchUpdates((previous) => [status, ...previous.filter((item) => item.configId !== status.configId)]);
+          }
+        } catch { /* 读取待发布状态失败不影响检查结果提示 */ }
       }
       const defaultText: Record<BranchMonitorCheckRecord['outcome'], string> = {
         baseline: '首次检查已建立基线。',
@@ -422,6 +486,47 @@ export function App(): JSX.Element {
       if (previous.length <= 1) return previous;
       const order = deployEnvironmentOptions.map((item) => item.id);
       return order.filter((id) => previous.includes(id) && id !== environmentId);
+    });
+  };
+
+  // ---- 远端更新监听：可选发布目标环境（默认环境 + 未覆盖成不同分支的附加环境） ----
+  const monitorEnvironmentOptions = useMemo(() => (config ? listMonitorEnvironmentOptions(config) : []), [config]);
+  const monitorSelectedEnvironmentIds = useMemo(() => {
+    const raw = config?.branchMonitor.environmentIds;
+    return raw && raw.length ? raw : [DEFAULT_ENVIRONMENT_ID];
+  }, [config]);
+  const monitorConfirmEnvironments = useMemo(
+    () => monitorEnvironmentOptions.filter((item) => monitorSelectedEnvironmentIds.includes(item.id) && item.monitorable && item.requiresDeployConfirm),
+    [monitorEnvironmentOptions, monitorSelectedEnvironmentIds],
+  );
+
+  /** 勾选/取消一个监听发布目标环境；至少保留一个，不可监听的环境不能被勾选。 */
+  const toggleMonitorEnvironment = (environmentId: string): void => {
+    if (!config) return;
+    updateConfig((previous) => {
+      const current = previous.branchMonitor.environmentIds?.length
+        ? [...previous.branchMonitor.environmentIds]
+        : [DEFAULT_ENVIRONMENT_ID];
+      if (current.includes(environmentId)) {
+        const next = current.filter((id) => id !== environmentId);
+        if (!next.length) {
+          const options = listMonitorEnvironmentOptions(previous);
+          const removedOption = options.find((item) => item.id === environmentId);
+          const defaultOption = options.find((item) => item.id === DEFAULT_ENVIRONMENT_ID);
+          // 最后一个有效勾选不可取消；若最后一个勾选本身已不可监听，则回退为默认环境以便修正。
+          if (removedOption && !removedOption.monitorable && environmentId !== DEFAULT_ENVIRONMENT_ID && defaultOption?.monitorable) {
+            next.push(DEFAULT_ENVIRONMENT_ID);
+          } else {
+            return previous;
+          }
+        }
+        return { ...previous, branchMonitor: { ...previous.branchMonitor, environmentIds: next } };
+      }
+      const option = listMonitorEnvironmentOptions(previous).find((item) => item.id === environmentId);
+      if (!option?.monitorable) return previous;
+      const wanted = new Set([...current, environmentId]);
+      const ordered = listMonitorEnvironmentOptions(previous).map((item) => item.id).filter((id) => wanted.has(id));
+      return { ...previous, branchMonitor: { ...previous.branchMonitor, environmentIds: ordered } };
     });
   };
 
@@ -1053,6 +1158,13 @@ export function App(): JSX.Element {
       </span>
     </label>
   );
+  const branchUpdateEnvironments = branchUpdate?.environments ?? [];
+  const branchUpdateEnvironmentNames = branchUpdateEnvironments.length
+    ? branchUpdateEnvironments.map((item) => item.name).join('、')
+    : '默认环境';
+  const branchUpdateConfirmEnvironmentNames = branchUpdateEnvironments
+    .filter((item) => item.requiresDeployConfirm)
+    .map((item) => item.name);
   return (
     <div className="app-shell">
       <header className="topbar">
@@ -1140,6 +1252,7 @@ export function App(): JSX.Element {
       {branchUpdate && <div className="modal-backdrop" role="presentation"><section className="modal-card" role="dialog" aria-modal="true" aria-label="远端分支更新">
         <h2>发现远端分支更新</h2>
         <p>{branchUpdate.configName} · {branchUpdate.branch} · {branchUpdate.commits.length} 条新提交</p>
+        <p className="monitor-update-targets">发布到：{branchUpdateEnvironmentNames}{branchUpdateConfirmEnvironmentNames.length > 0 ? `（${branchUpdateConfirmEnvironmentNames.join('、')}要求输入配置名称确认）` : ''}</p>
         {branchUpdate.lastError && <div className="notice error">{branchUpdate.lastError}</div>}
         <Field label="发布说明（默认为 Git 提交记录）"><textarea aria-label="自动发布说明" rows={6} value={branchUpdateNotes} onChange={(event) => setBranchUpdateNotes(event.target.value)} /></Field>
         {branchUpdate.requireDeployConfirm && <Field label={`输入配置名称“${branchUpdate.configName}”确认发布`}><input aria-label="分支监听发布确认" value={branchUpdateConfirmation} onChange={(event) => setBranchUpdateConfirmation(event.target.value)} /></Field>}
@@ -1216,9 +1329,21 @@ export function App(): JSX.Element {
             <Toggle label="监听远端更新并提示发布" hint={config.source.refType !== 'branch' || !config.source.defaultRef ? '请先选择一个明确的目标分支后再开启监听' : '应用运行期间按间隔检查该配置的目标分支'} checked={config.branchMonitor.enabled} disabled={config.source.refType !== 'branch' || !config.source.defaultRef} onChange={(enabled) => updateConfig((previous) => ({ ...previous, branchMonitor: { ...previous.branchMonitor, enabled } }))} />
             <div className="two-columns monitor-options">
               <div>{config.branchMonitor.enabled && <Field label="检查间隔（分钟）"><input type="number" min={1} max={1440} value={config.branchMonitor.intervalMinutes} onChange={(event) => updateConfig((previous) => ({ ...previous, branchMonitor: { ...previous.branchMonitor, intervalMinutes: Math.min(1440, Math.max(1, Number(event.target.value) || 1)) } }))} /></Field>}</div>
-              <div><Toggle label="有更新时无需确认，自动构建并发布" hint={!config.branchMonitor.enabled ? '先开启远端更新监听后可启用自动发布' : config.deployment.requireDeployConfirm ? '默认环境要求二次确认，自动发布不可用' : '自动模式仍使用当前构建、上传和健康检查规则'} checked={config.branchMonitor.autoDeploy} disabled={!config.branchMonitor.enabled || Boolean(config.deployment.requireDeployConfirm)} onChange={(autoDeploy) => updateConfig((previous) => ({ ...previous, branchMonitor: { ...previous.branchMonitor, autoDeploy } }))} /></div>
+              <div><Toggle label="有更新时无需确认，自动构建并发布" hint={!config.branchMonitor.enabled ? '先开启远端更新监听后可启用自动发布' : monitorConfirmEnvironments.length > 0 ? `${monitorConfirmEnvironments.map((item) => item.name).join('、')}要求二次确认，自动发布不可用` : '自动模式按所选目标环境串行发布；仍使用当前构建、上传和健康检查规则'} checked={config.branchMonitor.autoDeploy} disabled={!config.branchMonitor.enabled || monitorConfirmEnvironments.length > 0} onChange={(autoDeploy) => updateConfig((previous) => ({ ...previous, branchMonitor: { ...previous.branchMonitor, autoDeploy } }))} /></div>
             </div>
-            {activeEnvironment && <div className="mode-note"><span className="dot green" />监听配置的共享目标分支；自动发布仅使用默认环境。</div>}
+            {monitorEnvironmentOptions.length > 1 && <div className="monitor-environments">
+              <div className="monitor-environments-title">监听发布目标环境（可多选，按配置顺序串行发布）</div>
+              <div className="monitor-environments-list" role="group" aria-label="监听目标环境多选">
+                {monitorEnvironmentOptions.map((item) => {
+                  const checked = monitorSelectedEnvironmentIds.includes(item.id);
+                  return <label key={item.id} className={`env-picker-item monitor-env-item${item.monitorable ? '' : ' disabled'}`} title={item.monitorable ? undefined : item.reason}>
+                    <input type="checkbox" aria-label={`监听目标环境：${item.name}`} checked={checked} disabled={!item.monitorable && !checked} onChange={() => toggleMonitorEnvironment(item.id)} />
+                    <span>发布到：{item.name}{item.requiresDeployConfirm ? '（需二次确认）' : ''}{!item.monitorable ? `（不可监听：${item.reason}）` : ''}</span>
+                  </label>;
+                })}
+              </div>
+            </div>}
+            {activeEnvironment && <div className="mode-note"><span className="dot green" />监听配置的共享目标分支；发布目标环境在上方监听设置中勾选。</div>}
             <div className="monitor-history">
               <div className="monitor-history-heading"><strong>最近检查</strong><button type="button" className="button secondary" title={!config.branchMonitor.enabled ? '请先开启远端更新监听' : config.source.refType !== 'branch' || !config.source.defaultRef ? '请先选择明确的目标分支' : undefined} disabled={!config.branchMonitor.enabled || monitorChecking || config.source.refType !== 'branch' || !config.source.defaultRef} onClick={() => void checkMonitorNow()}>{monitorChecking ? '检查中…' : '检查一次'}</button></div>
               {monitorHistory.length === 0
@@ -1232,6 +1357,13 @@ export function App(): JSX.Element {
                       {[record.message, record.commitCount !== undefined ? `${record.commitCount} 条新提交` : undefined].filter(Boolean).join(' · ')}
                       {record.remoteCommit && <small>远端 {record.remoteCommit.slice(0, 7)}{record.checkpointCommit ? ` · 检查点 ${record.checkpointCommit.slice(0, 7)}` : ''}</small>}
                     </span>
+                    {record.commits && record.commits.length > 0 && <div className="monitor-history-commits" aria-label="新提交明细">
+                      {record.commits.map((commit, commitIndex) => <div className="monitor-history-commit" key={`${commit.sha}-${commitIndex}`} title={`${commit.sha} ${commit.subject}`}>
+                        <code>{commit.sha.slice(0, 7)}</code>
+                        <span>{commit.subject}</span>
+                      </div>)}
+                      {record.commitCount !== undefined && record.commitCount > record.commits.length && <div className="monitor-history-commit-more">等共 {record.commitCount} 条</div>}
+                    </div>}
                   </div>)}
                 </div>}
             </div>

@@ -68,6 +68,8 @@ export interface IpcDependencies {
   appSettings?: AppSettingsService;
   updateService?: UpdateService;
   branchMonitor?: BranchMonitorService;
+  /** 监听待处理状态变化后刷新任务栏角标/闪烁（由主进程注入）。 */
+  refreshUpdateIndicator?: () => void | Promise<void>;
   rendererEntry: string;
 }
 
@@ -83,17 +85,21 @@ export function registerIpcHandlers(dependencies: IpcDependencies): void {
   handle('config:list', noArgsSchema, () => dependencies.registry.list());
   handle('branch-monitor:status', noArgsSchema, () => dependencies.branchMonitor?.getStatus() ?? []);
   handle('branch-monitor:history', idArgsSchema, async (args) => dependencies.branchMonitor?.getHistory(args[0] as string) ?? []);
-  handle('branch-monitor:check', idArgsSchema, async (args) => dependencies.branchMonitor?.checkNow(args[0] as string));
+  handle('branch-monitor:check', idArgsSchema, async (args) => dependencies.branchMonitor?.checkNow(args[0] as string, { manual: true }));
   handle('branch-monitor:resolve', branchMonitorResolveArgsSchema, async (args) => {
     const [configId, action, releaseNotes, confirmation] = args as [string, 'publish' | 'later' | 'disable', string | undefined, string | undefined];
     if (!dependencies.branchMonitor) return;
-    if (action === 'disable') {
-      const config = await dependencies.registry.load(configId);
-      config.branchMonitor.enabled = false;
-      await dependencies.registry.save(config);
-      return dependencies.branchMonitor.resolvePending(configId, 'dismissed');
+    try {
+      if (action === 'disable') {
+        const config = await dependencies.registry.load(configId);
+        config.branchMonitor.enabled = false;
+        await dependencies.registry.save(config);
+        return await dependencies.branchMonitor.resolvePending(configId, 'dismissed');
+      }
+      return await dependencies.branchMonitor.resolvePending(configId, action === 'publish' ? 'deployed' : 'dismissed', releaseNotes, confirmation);
+    } finally {
+      await dependencies.refreshUpdateIndicator?.();
     }
-    return dependencies.branchMonitor.resolvePending(configId, action === 'publish' ? 'deployed' : 'dismissed', releaseNotes, confirmation);
   });
   handle('config:load', idArgsSchema, async (args) => dependencies.registry.toPublic(await dependencies.registry.load(args[0] as string)));
   handle('config:create', optionalDisplayNameArgsSchema, async (args) => dependencies.registry.toPublic(await dependencies.registry.create(args[0] as string | undefined)));
@@ -102,6 +108,7 @@ export function registerIpcHandlers(dependencies: IpcDependencies): void {
     const id = args[0] as string;
     await dependencies.registry.delete(id);
     await dependencies.branchMonitor?.removeConfig(id).catch(() => undefined);
+    await dependencies.refreshUpdateIndicator?.();
   });
   handle('config:import', importArgsSchema, async (args) => dependencies.registry.toPublic(await dependencies.registry.importFile(args[0] as string, args[1] as string | undefined)));
   handle('config:import-json', importJsonArgsSchema, async (args) => dependencies.registry.toPublic(await dependencies.registry.importJson(args[0] as string, args[1] as string | undefined)));
@@ -109,7 +116,9 @@ export function registerIpcHandlers(dependencies: IpcDependencies): void {
     const request = args[0] as SaveConfigRequest;
     const existing = await loadExisting(dependencies.registry, request.config.id);
     const stored = await editableToStored(request.config, existing, request.credentials, secretStorage, true, request.environmentId);
-    return dependencies.registry.toPublic(await dependencies.registry.save(stored));
+    const saved = await dependencies.registry.save(stored);
+    await dependencies.refreshUpdateIndicator?.();
+    return dependencies.registry.toPublic(saved);
   });
 
   handle('dialog:choose-directory', defaultPathArgsSchema, async (args) => {

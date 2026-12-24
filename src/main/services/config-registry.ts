@@ -8,7 +8,7 @@ import {
   parseDeployConfig,
   safeParseDeployConfig,
 } from '../../shared/config-schema';
-import { validateEnvironmentDefinitions } from '../../shared/deploy-environments';
+import { normalizeAndValidateBranchMonitor, validateEnvironmentDefinitions } from '../../shared/deploy-environments';
 import { UserFacingError } from '../../shared/errors';
 import type {
   ConfigSummary,
@@ -94,6 +94,7 @@ export class ConfigRegistry {
     }
     const validated = parseDeployConfig({ ...config, schemaVersion: CURRENT_CONFIG_SCHEMA_VERSION });
     validateEnvironmentDefinitions(validated);
+    normalizeAndValidateBranchMonitor(validated);
     await this.ensureDirectory();
     const filePath = this.resolveConfigPath(validated.id);
     await this.assertExistingVersionWritable(filePath);

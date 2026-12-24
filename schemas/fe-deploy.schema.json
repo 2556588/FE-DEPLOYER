@@ -543,6 +543,14 @@
         "autoDeploy": {
           "default": false,
           "type": "boolean"
+        },
+        "environmentIds": {
+          "maxItems": 21,
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._-]*$"
+          }
         }
       },
       "required": [

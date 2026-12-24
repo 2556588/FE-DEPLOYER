@@ -2,7 +2,9 @@ import { describe, expect, it } from 'vitest';
 import { cloneConfig, DEFAULT_CONFIG } from '../src/shared/config-schema';
 import {
   listEnvironments,
+  listMonitorEnvironmentOptions,
   matchesExcludePattern,
+  normalizeAndValidateBranchMonitor,
   resolveEnvironment,
   validateEnvironmentDefinitions,
   validateExcludeFiles,
@@ -100,5 +102,83 @@ describe('matchesExcludePattern', () => {
   it('does not match unrelated paths', () => {
     expect(matchesExcludePattern('app.json', 'settings.json')).toBe(false);
     expect(matchesExcludePattern('settings.json', '')).toBe(false);
+  });
+});
+
+describe('branch monitor environment targets', () => {
+  function monitorConfig() {
+    const config = configWithEnvironment();
+    config.source.refType = 'branch';
+    config.source.defaultRef = 'main';
+    config.deployment.requireDeployConfirm = false;
+    config.environments = [
+      {
+        id: 'env-beta',
+        name: '测试',
+        server: { ...config.server, host: '10.0.0.2', remotePath: '/srv/test' },
+        deploymentOverrides: { requireDeployConfirm: true },
+      },
+      {
+        id: 'env-prod',
+        name: '正式',
+        server: { ...config.server, host: '10.0.0.3', remotePath: '/srv/prod' },
+        sourceOverrides: { refType: 'branch', defaultRef: 'develop' },
+      },
+    ];
+    return config;
+  }
+
+  it('lists environments in config order and disables different-branch overrides', () => {
+    const options = listMonitorEnvironmentOptions(monitorConfig());
+    expect(options).toEqual([
+      { id: 'default', name: '默认环境', monitorable: true, requiresDeployConfirm: false },
+      { id: 'env-beta', name: '测试', monitorable: true, requiresDeployConfirm: true },
+      { id: 'env-prod', name: '正式', monitorable: false, requiresDeployConfirm: false, reason: expect.stringContaining('不同的目标分支') },
+    ]);
+  });
+
+  it('normalizes missing enabled selection to the default environment', () => {
+    const config = monitorConfig();
+    config.branchMonitor = { enabled: true, intervalMinutes: 5, autoDeploy: false };
+    normalizeAndValidateBranchMonitor(config);
+    expect(config.branchMonitor.environmentIds).toEqual(['default']);
+  });
+
+  it('rejects enabled monitoring with an empty or non-monitorable target list', () => {
+    const empty = monitorConfig();
+    empty.branchMonitor = { enabled: true, intervalMinutes: 5, autoDeploy: false, environmentIds: [] };
+    expect(() => normalizeAndValidateBranchMonitor(empty)).toThrow(/至少需要选择一个/);
+
+    const conflicting = monitorConfig();
+    conflicting.branchMonitor = { enabled: true, intervalMinutes: 5, autoDeploy: false, environmentIds: ['default', 'env-prod'] };
+    expect(() => normalizeAndValidateBranchMonitor(conflicting)).toThrow(/正式.*不同的目标分支/);
+
+    const unknownOnly = monitorConfig();
+    unknownOnly.branchMonitor = { enabled: true, intervalMinutes: 5, autoDeploy: false, environmentIds: ['missing'] };
+    expect(() => normalizeAndValidateBranchMonitor(unknownOnly)).toThrow(/至少需要选择一个/);
+  });
+
+  it('cleans unknown ids when monitoring is disabled but keeps valid selections', () => {
+    const config = monitorConfig();
+    config.branchMonitor = { enabled: false, intervalMinutes: 5, autoDeploy: false, environmentIds: ['missing', 'env-prod', 'env-prod'] };
+    normalizeAndValidateBranchMonitor(config);
+    expect(config.branchMonitor.environmentIds).toEqual(['env-prod']);
+
+    const allUnknown = monitorConfig();
+    allUnknown.branchMonitor = { enabled: false, intervalMinutes: 5, autoDeploy: false, environmentIds: ['missing'] };
+    normalizeAndValidateBranchMonitor(allUnknown);
+    expect(allUnknown.branchMonitor.environmentIds).toBeUndefined();
+  });
+
+  it('keeps valid selections when enabled and requires a shared branch target', () => {
+    const config = monitorConfig();
+    config.branchMonitor = { enabled: true, intervalMinutes: 5, autoDeploy: false, environmentIds: ['env-beta', 'default', 'env-beta'] };
+    normalizeAndValidateBranchMonitor(config);
+    expect(config.branchMonitor.environmentIds).toEqual(['env-beta', 'default']);
+
+    const noBranch = monitorConfig();
+    noBranch.source.defaultRef = '';
+    noBranch.branchMonitor = { enabled: true, intervalMinutes: 5, autoDeploy: false, environmentIds: ['default'] };
+    expect(() => normalizeAndValidateBranchMonitor(noBranch)).toThrow(/目标分支/);
   });
 });

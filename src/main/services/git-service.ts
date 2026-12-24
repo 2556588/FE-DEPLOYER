@@ -106,7 +106,7 @@ export class GitService {
     const result = await this.run(directory, ['rev-parse', '--verify', `${ref}^{commit}`], signal);
     const commit = result.stdout.trim();
     if (!isFullCommitHash(commit)) throw new UserFacingError('branch-monitor-invalid-ref', `远端分支 ${branch} 未解析为有效提交`);
-    return commit;
+    return commit.toLowerCase();
   }
 
   async getCommitSummaries(directory: string, fromCommit: string, toCommit: string, signal?: AbortSignal): Promise<Array<{ sha: string; subject: string }>> {
@@ -116,11 +116,12 @@ export class GitService {
     const ancestry = await this.run(directory, ['merge-base', '--is-ancestor', fromCommit, toCommit], signal, { acceptExitCodes: [1] });
     if (ancestry.code !== 0) throw new UserFacingError('branch-monitor-diverged', '远端分支已不再包含上次成功发布的提交，请检查分支是否被强制回退');
     const result = await this.run(directory, [
-      'log', '--reverse', '--no-decorate', '--pretty=format:%h%x1f%s', `${fromCommit}..${toCommit}`,
+      'log', '--reverse', '--no-decorate', '--pretty=format:%H%x1f%s', `${fromCommit}..${toCommit}`,
     ], signal);
     return result.stdout.split(/\r?\n/u).filter(Boolean).map((line) => {
       const [sha, ...subjectParts] = line.split('\x1f');
-      return { sha: sha || '', subject: subjectParts.join('\x1f') };
+      const normalized = sha?.trim().toLowerCase() || '';
+      return { sha: isFullCommitHash(normalized) ? normalized : '', subject: subjectParts.join('\x1f') };
     }).filter((item) => item.sha && item.subject);
   }
 
