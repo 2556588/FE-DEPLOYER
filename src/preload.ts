@@ -53,6 +53,7 @@ const api: FeDeployerApi = {
     preview: (config, credentials, trustUnknownHost, environmentId) => ipcRenderer.invoke('deploy:preview', config, credentials, trustUnknownHost, environmentId),
     remoteReleases: (config, credentials, trustUnknownHost, environmentId) => ipcRenderer.invoke('deploy:remote-releases', config, credentials, trustUnknownHost, environmentId),
     rollbackTo: (config, credentials, trustUnknownHost, releaseId, kind, environmentId) => ipcRenderer.invoke('deploy:remote-rollback', config, credentials, trustUnknownHost, releaseId, kind, environmentId),
+    versionDiff: (config, fromCommit, toCommit) => ipcRenderer.invoke('deploy:version-diff', config, fromCommit, toCommit),
     onProgress: (listener) => {
       const handler = (_event: Electron.IpcRendererEvent, progress: Parameters<typeof listener>[0]): void => listener(progress);
       ipcRenderer.on('deploy:progress', handler);
@@ -66,6 +67,23 @@ const api: FeDeployerApi = {
   },
   history: {
     list: () => ipcRenderer.invoke('history:list'),
+  },
+  dashboard: {
+    overview: () => ipcRenderer.invoke('dashboard:overview'),
+    refreshRemote: () => ipcRenderer.invoke('dashboard:refresh-remote'),
+    onRemoteProgress: (listener) => {
+      const handler = (_event: Electron.IpcRendererEvent, result: Parameters<typeof listener>[0]): void => listener(result);
+      ipcRenderer.on('dashboard:remote-progress', handler);
+      return () => ipcRenderer.removeListener('dashboard:remote-progress', handler);
+    },
+  },
+  taskQueue: {
+    list: () => ipcRenderer.invoke('task-queue:list'),
+    onUpdated: (listener) => {
+      const handler = (_event: Electron.IpcRendererEvent, entries: Parameters<typeof listener>[0]): void => listener(entries);
+      ipcRenderer.on('task-queue:updated', handler);
+      return () => ipcRenderer.removeListener('task-queue:updated', handler);
+    },
   },
   appSettings: {
     get: () => ipcRenderer.invoke('app-settings:get'),

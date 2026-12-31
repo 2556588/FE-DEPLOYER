@@ -26,6 +26,8 @@ import {
   RemoteDeploymentCancelledError,
   RemoteInplaceDeploymentError,
   RemoteDeploymentUncertainError,
+  compileHealthCheckPattern,
+  normalizeHealthCheckUrls,
   type RemoteDeploymentState,
 } from './remote-deploy-service';
 import { SshService, type SshConnection } from './ssh-service';
@@ -479,6 +481,7 @@ export class DeploymentOrchestrator {
           configName: options.config?.name,
           environmentId: options.environment?.id,
           environmentName: options.environment?.name,
+          strategy: remoteState?.strategy,
           artifact,
           branch,
           commit,
@@ -573,6 +576,7 @@ export class DeploymentOrchestrator {
           configName: options.config?.name,
           environmentId: options.environment?.id,
           environmentName: options.environment?.name,
+          strategy: remoteState?.strategy,
           artifact,
           metrics: metrics(),
         },
@@ -876,14 +880,9 @@ export function validateConfig(config: StoredDeployConfig): void {
     throw new UserFacingError('unsupported-auto-stash', 'autoStash 尚未开放；请先提交或手工暂存工作区变更后再发布');
   }
   if (config.deployment.healthCheck.enabled) {
-    if (!config.deployment.healthCheck.url?.trim()) throw new UserFacingError('health-check-config', '启用健康检查时必须填写 URL');
-    let healthUrl: URL;
-    try {
-      healthUrl = new URL(config.deployment.healthCheck.url);
-    } catch {
-      throw new UserFacingError('health-check-config', '健康检查 URL 无效');
-    }
-    if (healthUrl.protocol !== 'http:' && healthUrl.protocol !== 'https:') throw new UserFacingError('health-check-config', '健康检查 URL 只允许 HTTP 或 HTTPS');
+    const healthUrls = normalizeHealthCheckUrls(config.deployment.healthCheck);
+    if (!healthUrls.length) throw new UserFacingError('health-check-config', '启用健康检查时必须填写 URL');
+    compileHealthCheckPattern(config.deployment.healthCheck.pattern);
   }
 }
 

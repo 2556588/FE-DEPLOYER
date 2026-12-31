@@ -1,5 +1,5 @@
-import { app, autoUpdater, BrowserWindow, Notification, nativeImage } from 'electron';
-import type { NativeImage } from 'electron';
+import { app, autoUpdater, BrowserWindow, Menu, Notification, Tray, nativeImage } from 'electron';
+import type { MenuItemConstructorOptions, NativeImage } from 'electron';
 import started from 'electron-squirrel-startup';
 import path from 'node:path';
 import { registerIpcHandlers } from './main/ipc/handlers';
@@ -15,9 +15,13 @@ import { UpdateService } from './main/services/update-service';
 import { defaultResourceLockService } from './main/services/resource-lock';
 import { loadRendererEntry } from './main/renderer-entry';
 import { isAllowedRendererNavigation } from './main/navigation-policy';
-import { BranchMonitorService } from './main/services/branch-monitor-service';
+import { BranchMonitorService, type BranchMonitorDeployOutcome } from './main/services/branch-monitor-service';
 import { BranchMonitorNotifier } from './main/services/branch-monitor-notifier';
+import { DashboardService } from './main/services/dashboard-service';
+import { RemoteDeployService } from './main/services/remote-deploy-service';
+import { TaskQueueService } from './main/services/task-queue-service';
 import { TaskbarUpdateIndicator, UPDATE_OVERLAY_ICON_DATA_URL } from './main/services/taskbar-update-indicator';
+import { TrayService, TRAY_ALERT_ICON_DATA_URL, TRAY_ICON_DATA_URL } from './main/services/tray-service';
 import { ElectronSecretStorage } from './main/services/secret-storage';
 import { DEFAULT_ENVIRONMENT_ID, listEnvironments, resolveEnvironment } from './shared/deploy-environments';
 import { errorMessage } from './shared/errors';
@@ -40,6 +44,22 @@ if (process.platform === 'win32') app.setAppUserModelId(process.execPath);
 let handlersRegistered = false;
 let branchMonitorService: BranchMonitorService | undefined;
 let taskbarUpdateIndicator: TaskbarUpdateIndicator<NativeImage> | undefined;
+let trayService: TrayService<NativeImage> | undefined;
+// 全局任务面板：记录手动/监听发布的运行与结果；变化即向渲染层广播最新列表。
+const taskQueueService = new TaskQueueService(() => {
+  for (const window of BrowserWindow.getAllWindows()) window.webContents.send('task-queue:updated', taskQueueService.list());
+});
+// 托盘「退出」与系统关机走 before-quit；此后窗口 close 不再被拦截为隐藏。
+let quitting = false;
+
+/** 从托盘/二次启动恢复主窗口：还原最小化、取消隐藏并聚焦。 */
+function revealMainWindow(): void {
+  const window = BrowserWindow.getAllWindows()[0];
+  if (!window) return;
+  if (window.isMinimized()) window.restore();
+  window.show();
+  window.focus();
+}
 
 const MONITOR_DEPLOY_STATUS_LABEL: Record<DeploymentResult['status'], string> = {
   success: '成功',
@@ -90,11 +110,24 @@ function summarizeMonitorDeploy(
 }
 
 async function createWindow(): Promise<void> {
+  const smokeMode = isStartupSmoke(process.argv);
   const configDirectory = path.join(app.getPath('userData'), 'configs');
   const recoveryDirectory = path.join(app.getPath('userData'), 'recovery');
   const workDirectory = path.join(app.getPath('userData'), 'sessions');
   const history = new DeploymentHistoryService(path.join(app.getPath('userData'), 'history', 'deployments.json'));
   const appSettings = new AppSettingsService(path.join(app.getPath('userData'), 'app-settings.json'));
+  const settings = await appSettings.get();
+  // 关闭窗口是否驻留托盘可在应用设置中随时切换；smoke 模式保持默认行为以便正常退出。
+  let closeToTray = settings.closeToTray !== false && !smokeMode;
+  /** 开机自启只写 Windows 安装版的启动项；dev/打包目录运行不注册，避免注册 electron.exe。 */
+  const applyLaunchAtLogin = (enabled: boolean): void => {
+    try {
+      if (process.platform === 'win32' && app.isPackaged) app.setLoginItemSettings({ openAtLogin: enabled });
+    } catch {
+      // 启动项注册失败不影响应用运行
+    }
+  };
+  applyLaunchAtLogin(settings.launchAtLogin === true);
   const updateService = new UpdateService({
     settings: appSettings,
     autoUpdater,
@@ -141,6 +174,64 @@ async function createWindow(): Promise<void> {
   taskbarUpdateIndicator = taskbarIndicator;
   /** 按当前所有可见待处理更新统一刷新任务栏红色角标与闪烁，避免多配置互相清掉提示。 */
   let refreshTaskbarIndicator: (options?: { flash?: boolean }) => Promise<void> = async () => undefined;
+  /** 监听发布执行体：按所选环境准备凭据并串行发布，返回聚合结果（供监听服务与任务面板共用）。 */
+  const runMonitorDeploy = async (
+    config: StoredDeployConfig,
+    environmentIds: string[],
+    releaseNotes: string,
+    environmentNames: Map<string, string>,
+  ): Promise<BranchMonitorDeployOutcome> => {
+    const items: Array<{
+      runtime: { config: StoredDeployConfig; credentials: RuntimeCredentials | undefined };
+      releaseNotes: string;
+      environment?: { id: string; name: string };
+    }> = [];
+    const resultsById = new Map<string, DeploymentResult>();
+    for (const environmentId of environmentIds) {
+      const environmentName = environmentNames.get(environmentId) || environmentId;
+      const environment = environmentId === DEFAULT_ENVIRONMENT_ID ? undefined : { id: environmentId, name: environmentName };
+      try {
+        const resolved = resolveEnvironment(config, environmentId);
+        const credentials = await resolveStoredCredentials(resolved.server.authentication);
+        items.push({ runtime: { config: resolved, credentials }, releaseNotes, environment });
+      } catch (error) {
+        // 单个环境准备失败（如凭据解密失败）记为失败并继续其余环境。
+        resultsById.set(environmentId, {
+          sessionId: '',
+          releaseId: '',
+          status: 'failed',
+          message: errorMessage(error),
+          configId: config.id,
+          configName: config.displayName,
+          environmentId: environment?.id,
+          environmentName: environment?.name,
+        });
+      }
+    }
+    if (items.length) {
+      const batchResults = items.length > 1
+        ? await orchestrator.executeBatch(items, { configId: config.id, configName: config.displayName })
+        : [await orchestrator.execute({
+          ...items[0]!,
+          config: { id: config.id, name: config.displayName },
+        })];
+      for (const [index, result] of batchResults.entries()) {
+        const item = items[index]!;
+        resultsById.set(item.environment?.id || DEFAULT_ENVIRONMENT_ID, result);
+      }
+    }
+    const results = environmentIds.map((environmentId): DeploymentResult => resultsById.get(environmentId) || {
+      sessionId: '',
+      releaseId: '',
+      status: 'failed',
+      message: '发布未执行',
+      configId: config.id,
+      configName: config.displayName,
+      environmentId: environmentId === DEFAULT_ENVIRONMENT_ID ? undefined : environmentId,
+      environmentName: environmentId === DEFAULT_ENVIRONMENT_ID ? undefined : environmentNames.get(environmentId) || environmentId,
+    });
+    return summarizeMonitorDeploy(results, environmentNames);
+  };
   const branchMonitor = branchMonitorService ?? new BranchMonitorService({
     stateFile: path.join(app.getPath('userData'), 'branch-monitor-state.json'),
     listConfigs: async () => {
@@ -150,56 +241,23 @@ async function createWindow(): Promise<void> {
     git,
     deploy: async ({ config, environmentIds, releaseNotes }) => {
       const environmentNames = new Map(listEnvironments(config).map((item) => [item.id, item.name]));
-      const items: Array<{
-        runtime: { config: StoredDeployConfig; credentials: RuntimeCredentials | undefined };
-        releaseNotes: string;
-        environment?: { id: string; name: string };
-      }> = [];
-      const resultsById = new Map<string, DeploymentResult>();
-      for (const environmentId of environmentIds) {
-        const environmentName = environmentNames.get(environmentId) || environmentId;
-        const environment = environmentId === DEFAULT_ENVIRONMENT_ID ? undefined : { id: environmentId, name: environmentName };
-        try {
-          const resolved = resolveEnvironment(config, environmentId);
-          const credentials = await resolveStoredCredentials(resolved.server.authentication);
-          items.push({ runtime: { config: resolved, credentials }, releaseNotes, environment });
-        } catch (error) {
-          // 单个环境准备失败（如凭据解密失败）记为失败并继续其余环境。
-          resultsById.set(environmentId, {
-            sessionId: '',
-            releaseId: '',
-            status: 'failed',
-            message: errorMessage(error),
-            configId: config.id,
-            configName: config.displayName,
-            environmentId: environment?.id,
-            environmentName: environment?.name,
-          });
-        }
-      }
-      if (items.length) {
-        const batchResults = items.length > 1
-          ? await orchestrator.executeBatch(items, { configId: config.id, configName: config.displayName })
-          : [await orchestrator.execute({
-            ...items[0]!,
-            config: { id: config.id, name: config.displayName },
-          })];
-        for (const [index, result] of batchResults.entries()) {
-          const item = items[index]!;
-          resultsById.set(item.environment?.id || DEFAULT_ENVIRONMENT_ID, result);
-        }
-      }
-      const results = environmentIds.map((environmentId): DeploymentResult => resultsById.get(environmentId) || {
-        sessionId: '',
-        releaseId: '',
-        status: 'failed',
-        message: '发布未执行',
+      const queueEntry = taskQueueService.start({
+        kind: 'monitor',
         configId: config.id,
         configName: config.displayName,
-        environmentId: environmentId === DEFAULT_ENVIRONMENT_ID ? undefined : environmentId,
-        environmentName: environmentId === DEFAULT_ENVIRONMENT_ID ? undefined : environmentNames.get(environmentId) || environmentId,
+        environmentNames: environmentIds.map((id) => environmentNames.get(id) || id),
       });
-      return summarizeMonitorDeploy(results, environmentNames);
+      try {
+        const outcome = await runMonitorDeploy(config, environmentIds, releaseNotes, environmentNames);
+        taskQueueService.finish(queueEntry.id, {
+          status: outcome.status === 'success' ? 'success' : outcome.status === 'uncertain' ? 'uncertain' : outcome.status === 'cancelled' ? 'cancelled' : 'failed',
+          message: outcome.message,
+        });
+        return outcome;
+      } catch (error) {
+        taskQueueService.finish(queueEntry.id, { status: 'failed', message: errorMessage(error) });
+        throw error;
+      }
     },
     onUpdate: (update) => {
       for (const window of BrowserWindow.getAllWindows()) window.webContents.send('branch-monitor:update', update);
@@ -216,6 +274,25 @@ async function createWindow(): Promise<void> {
     isProjectBusy: (config) => defaultResourceLockService.isLocked(`project:${path.resolve(config.project.directory)}`),
   });
   branchMonitorService = branchMonitor;
+  // 发布总览：本地聚合 + 按需串行读取各环境远端 current 指针（只读，不跳过主机指纹确认）。
+  const dashboard = new DashboardService({
+    listSummaries: () => registry.list(),
+    loadConfig: (id) => registry.load(id),
+    getMonitorStatuses: () => branchMonitor.getStatus(),
+    listHistory: () => history.list(),
+    readRemoteCurrent: async (configId, environmentId) => {
+      const stored = await registry.load(configId);
+      const resolvedEnvironment = environmentId === DEFAULT_ENVIRONMENT_ID ? undefined : environmentId;
+      const resolved = resolvedEnvironment ? resolveEnvironment(stored, resolvedEnvironment) : stored;
+      const credentials = await resolveStoredCredentials(resolved.server.authentication);
+      const connection = await ssh.connect(resolved.server, credentials ?? {});
+      try {
+        return await new RemoteDeployService().readCurrentDeployment(connection, resolved.server.remotePath);
+      } finally {
+        connection.close();
+      }
+    },
+  });
   let queuedIndicatorRefresh: { flash?: boolean } | undefined;
   let indicatorRefreshRunning: Promise<void> | undefined;
   refreshTaskbarIndicator = (options = {}) => {
@@ -230,6 +307,8 @@ async function createWindow(): Promise<void> {
               const statuses = await branchMonitor.getStatus();
               if (statuses.length > 0) taskbarIndicator.show({ flash: current.flash === true });
               else taskbarIndicator.clear();
+              // 托盘红点与任务栏角标同步：有待发布更新时叠加红点。
+              trayService?.setAlert(statuses.length > 0);
             } catch {
               // 任务栏提示读取失败不影响监听检查与发布
             }
@@ -272,7 +351,11 @@ async function createWindow(): Promise<void> {
       appSettings,
       updateService,
       branchMonitor,
+      dashboard,
+      taskQueue: taskQueueService,
       refreshUpdateIndicator: () => refreshTaskbarIndicator({ flash: false }),
+      applyLaunchAtLogin,
+      onCloseToTrayChanged: (enabled) => { closeToTray = enabled && !smokeMode; },
       rendererEntry: MAIN_WINDOW_WEBPACK_ENTRY,
     });
     handlersRegistered = true;
@@ -295,6 +378,12 @@ async function createWindow(): Promise<void> {
     },
   });
   mainWindow.on('focus', () => taskbarIndicator.handleWindowFocus());
+  // 托盘常驻：关闭窗口隐藏而不是退出；真正退出（托盘菜单/系统关机）时 quitting 已置位。
+  mainWindow.on('close', (event) => {
+    if (quitting || !closeToTray) return;
+    event.preventDefault();
+    mainWindow.hide();
+  });
   mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   mainWindow.webContents.on('will-navigate', (event, url) => {
     if (!isAllowedRendererNavigation(url, MAIN_WINDOW_WEBPACK_ENTRY)) event.preventDefault();
@@ -304,6 +393,20 @@ async function createWindow(): Promise<void> {
   });
   await loadRendererEntry(mainWindow, MAIN_WINDOW_WEBPACK_ENTRY);
   branchMonitor.start();
+  // 托盘只创建一次（activate 重建窗口时复用）；smoke 模式不驻留托盘。
+  if (!trayService) {
+    trayService = new TrayService<NativeImage>({
+      createIcon: () => nativeImage.createFromDataURL(TRAY_ICON_DATA_URL),
+      createAlertIcon: () => nativeImage.createFromDataURL(TRAY_ALERT_ICON_DATA_URL),
+      createTray: (icon) => new Tray(icon),
+      createMenu: (template) => Menu.buildFromTemplate(template as MenuItemConstructorOptions[]),
+      actions: {
+        showMainWindow: revealMainWindow,
+        quit: () => { quitting = true; app.quit(); },
+      },
+    });
+  }
+  if (!smokeMode) trayService.create();
   void refreshTaskbarIndicator({ flash: true });
   if (isStartupSmoke(process.argv)) completeStartupSmoke(app, process.stdout);
 }
@@ -312,10 +415,7 @@ if (!ownsSingleInstance) {
   app.quit();
 } else {
   app.on('second-instance', () => {
-    const window = BrowserWindow.getAllWindows()[0];
-    if (!window) return;
-    if (window.isMinimized()) window.restore();
-    window.focus();
+    revealMainWindow();
   });
 
   app.whenReady().then(() => createWindow()).catch((error: unknown) => {
@@ -326,7 +426,11 @@ if (!ownsSingleInstance) {
     if (process.platform !== 'darwin') app.quit();
   });
 
-  app.on('before-quit', () => branchMonitorService?.stop());
+  app.on('before-quit', () => {
+    quitting = true;
+    branchMonitorService?.stop();
+    trayService?.destroy();
+  });
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) void createWindow();

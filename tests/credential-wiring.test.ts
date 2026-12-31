@@ -1,4 +1,3 @@
-import { describe, expect, it } from 'vitest';
 import { DEFAULT_CONFIG } from '../src/shared/config-schema';
 import type { PublicDeployConfig, ServerAuthentication, StoredDeployConfig } from '../src/shared/config-types';
 import { MemorySecretStorage } from '../src/main/services/secret-storage';

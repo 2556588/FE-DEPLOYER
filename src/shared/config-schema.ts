@@ -88,6 +88,9 @@ const healthCheckSchema = z.object({
   url: z.string().optional(),
   timeoutMs: z.number().int().positive().default(15000),
   expectedStatus: z.number().int().min(100).max(599).default(200),
+  keywords: z.array(z.string().min(1)).max(20).optional(),
+  pattern: z.string().min(1).optional(),
+  urls: z.array(z.string().min(1)).max(20).optional(),
 }).passthrough();
 
 const deploymentSchema = z.object({
@@ -109,6 +112,11 @@ const branchMonitorSchema = z.object({
   intervalMinutes: z.number().int().min(1).max(1440).default(5),
   autoDeploy: z.boolean().default(false),
   environmentIds: z.array(z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/u)).max(21).optional(),
+  publishWindow: z.object({
+    start: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/u),
+    end: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/u),
+  }).optional(),
+  subjectPrefixes: z.array(z.string().min(1).max(200)).max(20).optional(),
 }).default({ enabled: false, intervalMinutes: 5, autoDeploy: false });
 
 const sourceOverridesSchema = z.object({

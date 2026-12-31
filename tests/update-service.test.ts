@@ -17,7 +17,7 @@ class FakeUpdater implements AutoUpdaterLike {
   emit(event: string, ...args: unknown[]): void { this.handlers.get(event)?.(...args); }
 }
 
-function fakeSettings(initial: AppSettings = { autoCheckUpdates: true, updateFeedUrl: 'https://example.com/releases/latest/download' }) {
+function fakeSettings(initial: AppSettings = { autoCheckUpdates: true, updateFeedUrl: 'https://example.com/releases/latest/download', closeToTray: true, launchAtLogin: false }) {
   let current = initial;
   return {
     get: async () => current,
@@ -64,7 +64,7 @@ describe('UpdateService', () => {
       const { execPath, rootDirectory } = squirrelExecutable(root);
       await fs.mkdir(rootDirectory, { recursive: true });
       await fs.writeFile(path.join(rootDirectory, 'Update.exe'), '');
-      const settings = fakeSettings({ autoCheckUpdates: true, updateFeedUrl: undefined });
+      const settings = fakeSettings({ autoCheckUpdates: true, updateFeedUrl: undefined, closeToTray: true, launchAtLogin: false });
       const updater = new FakeUpdater();
       const service = new UpdateService({ settings, autoUpdater: updater, platform: 'win32', isPackaged: true, execPath, currentVersion: '1.0.0' });
       const statuses: string[] = [];
@@ -74,7 +74,7 @@ describe('UpdateService', () => {
       await expect(service.check()).rejects.toMatchObject({ code: 'update-no-feed' });
       expect(updater.checks).toBe(0);
 
-      settings.set({ autoCheckUpdates: true, updateFeedUrl: 'https://github.com/2556588/FE-DEPLOYER/releases/latest/download' });
+      settings.set({ autoCheckUpdates: true, updateFeedUrl: 'https://github.com/2556588/FE-DEPLOYER/releases/latest/download', closeToTray: true, launchAtLogin: false });
       const checking = service.check();
       await Promise.resolve(); // check() 先异步读设置，再置 checking
       expect(service.getStatus().checking).toBe(true);

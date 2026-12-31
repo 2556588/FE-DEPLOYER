@@ -1690,6 +1690,10 @@ textarea {
 
 .modal-card {
   width: min(440px, 100%);
+  /* 内容超过视口时整卡滚动（上限 = 视口高减 backdrop 上下各 20px 留白），避免弹窗底部被截断。 */
+  max-height: calc(100vh - 40px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
   border: 1px solid rgba(255, 255, 255, .85);
   border-radius: var(--radius-lg);
   background: rgba(255, 255, 255, .97);
@@ -2356,4 +2360,268 @@ textarea {
   margin: 4px 0 10px;
   color: var(--gray-7);
   font-size: 12.5px;
+}
+
+/* ---------- 17. 发布总览视图 ---------- */
+.view-hidden {
+  display: none;
+}
+.overview-view {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  max-width: 1180px;
+  margin: 0 auto;
+  padding: 4px 2px 32px;
+}
+.overview-header {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+.overview-header .eyebrow {
+  display: block;
+  margin-bottom: 4px;
+  color: var(--brand-600);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: .14em;
+}
+.overview-header h2 {
+  margin: 0;
+  font-size: 22px;
+  color: var(--gray-10);
+}
+.overview-subtitle {
+  margin: 6px 0 0;
+  max-width: 640px;
+  color: var(--gray-7);
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+.overview-actions {
+  display: flex;
+  gap: 10px;
+  flex: 0 0 auto;
+}
+.overview-card {
+  padding: 16px 18px;
+}
+.overview-card-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+.overview-card-title {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.overview-card-title h3 {
+  margin: 0;
+  font-size: 15px;
+  color: var(--gray-10);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.overview-pill {
+  flex: 0 0 auto;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  border: 1px solid transparent;
+}
+.overview-pill.ok {
+  color: var(--success-text);
+  background: var(--success-bg);
+  border-color: var(--success-border);
+}
+.overview-pill.warn {
+  color: var(--warning-text);
+  background: var(--warning-bg);
+  border-color: var(--warning-border);
+}
+.overview-pill.error {
+  color: var(--danger-text);
+  background: var(--danger-bg);
+  border-color: var(--danger-border);
+}
+.overview-pill.neutral {
+  color: var(--gray-7);
+  background: var(--gray-2);
+  border-color: var(--gray-3);
+}
+.overview-pill.muted {
+  color: var(--gray-6);
+  background: transparent;
+  border-color: var(--gray-3);
+  font-weight: 500;
+}
+.overview-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+}
+.overview-table th {
+  padding: 6px 10px;
+  text-align: left;
+  color: var(--gray-6);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: .04em;
+  border-bottom: 1px solid var(--surface-border);
+}
+.overview-table td {
+  padding: 9px 10px;
+  vertical-align: top;
+  color: var(--gray-8);
+  border-bottom: 1px solid var(--surface-border);
+}
+.overview-table tbody tr:last-child td {
+  border-bottom: none;
+}
+.overview-table td:first-child {
+  white-space: nowrap;
+  font-weight: 600;
+  color: var(--gray-9);
+}
+.overview-server {
+  color: var(--gray-9);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+}
+.overview-muted {
+  color: var(--gray-6);
+  font-size: 12px;
+}
+.overview-version {
+  color: var(--gray-8);
+  font-size: 12px;
+}
+.overview-error {
+  margin: 4px 0 0;
+  color: var(--danger-text);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.overview-empty {
+  margin: 8px 0 0;
+}
+
+/* 18. 任务面板 */
+.modal-hint {
+  margin: 0 0 10px;
+  color: var(--gray-6);
+  font-size: 12.5px;
+}
+.task-queue-empty {
+  margin: 12px 0;
+  color: var(--gray-6);
+  font-size: 13px;
+}
+.task-queue-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: 420px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.task-queue-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--gray-4);
+  border-radius: 8px;
+}
+.task-status {
+  flex: none;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  background: var(--gray-3);
+  color: var(--gray-7);
+}
+.task-status-running {
+  background: var(--info-bg);
+  color: var(--info-text);
+}
+.task-status-success {
+  background: var(--success-bg);
+  color: var(--success-text);
+}
+.task-status-failed,
+.task-status-uncertain {
+  background: var(--danger-bg);
+  color: var(--danger-text);
+}
+.task-info {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.task-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--gray-9);
+}
+.task-meta {
+  font-size: 12px;
+  color: var(--gray-6);
+}
+.task-message {
+  font-size: 12px;
+  color: var(--gray-7);
+  overflow-wrap: anywhere;
+}
+
+/* 19. 版本对比 */
+.rollback-diff {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--gray-4);
+  border-radius: 8px;
+  background: var(--gray-1);
+}
+.rollback-diff-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--gray-8);
+  margin-bottom: 8px;
+}
+.rollback-diff-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: 220px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.rollback-diff-list li {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 12.5px;
+}
+.rollback-diff-subject {
+  flex: 1;
+  min-width: 0;
+  color: var(--gray-8);
+  overflow-wrap: anywhere;
 }

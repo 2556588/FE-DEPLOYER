@@ -149,6 +149,14 @@ export function listMonitorEnvironmentOptions(
  * 不满足时抛 UserFacingError（由配置保存返回给界面），不静默改动用户的选择。
  */
 export function normalizeAndValidateBranchMonitor(config: StoredDeployConfig): void {
+  const publishWindow = config.branchMonitor.publishWindow;
+  if (publishWindow) {
+    const start = parsePublishWindowMinutes(publishWindow.start);
+    const end = parsePublishWindowMinutes(publishWindow.end);
+    if (start === undefined || end === undefined || start === end) {
+      throw new UserFacingError('branch-monitor-window-invalid', '自动发布窗口无效：起止时间需为 HH:mm 且不能相同（支持跨零点，例如 22:00–08:00）');
+    }
+  }
   const options = listMonitorEnvironmentOptions(config);
   const byId = new Map(options.map((option) => [option.id, option]));
   const raw = config.branchMonitor.environmentIds;
@@ -188,6 +196,27 @@ export function normalizeAndValidateBranchMonitor(config: StoredDeployConfig): v
 
 function endpointKey(server: { host: string; port: number; remotePath: string }): string {
   return `${server.host.trim().toLowerCase()}:${server.port}:${server.remotePath.trim()}`;
+}
+
+/** 解析 HH:mm 为当天分钟数；非法格式返回 undefined。 */
+export function parsePublishWindowMinutes(value: string): number | undefined {
+  const match = /^([01]\d|2[0-3]):([0-5]\d)$/u.exec(value.trim());
+  if (!match) return undefined;
+  return Number(match[1]) * 60 + Number(match[2]);
+}
+
+/**
+ * 判断当前时间是否落在自动发布窗口内（本机时间；窗口为 [start, end)，支持跨零点）。
+ * 起止相同或格式非法时视为全天可发布（保存校验已拦截非法配置，这里只做防御）。
+ */
+export function isInPublishWindow(publishWindow: { start: string; end: string }, now: Date): boolean {
+  const start = parsePublishWindowMinutes(publishWindow.start);
+  const end = parsePublishWindowMinutes(publishWindow.end);
+  if (start === undefined || end === undefined) return true;
+  if (start === end) return true;
+  const minute = now.getHours() * 60 + now.getMinutes();
+  if (start < end) return minute >= start && minute < end;
+  return minute >= start || minute < end;
 }
 
 export type { DeployEnvironment };

@@ -4,6 +4,10 @@ export interface AppSettings {
   updateFeedUrl?: string;
   /** 启动后是否自动检查更新（延迟 30 秒，静默执行）。 */
   autoCheckUpdates: boolean;
+  /** 关闭窗口时最小化到系统托盘而不退出应用（默认开启，退出请用托盘右键菜单）。 */
+  closeToTray: boolean;
+  /** 开机自启动；仅 Windows 安装版（Squirrel 安装目录）实际生效。 */
+  launchAtLogin: boolean;
 }
 
 export type AppSettingsInput = AppSettings;

@@ -78,8 +78,8 @@ describe('path validation and remote scripts', () => {
   });
 
   it('handles remote paths containing spaces in retention and release listing scripts', async () => {
-    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'fe-deployer-space-path-'));
     const shell = resolvePosixShell();
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'fe-deployer-space-path-'));
     try {
       const releaseRoot = path.join(root, 'release root');
       for (const name of ['release one', 'release two', 'release three']) {
@@ -89,7 +89,7 @@ describe('path validation and remote scripts', () => {
       for (const [index, name] of ['release one', 'release two', 'release three'].entries()) {
         await fs.utimes(path.join(releaseRoot, name), seed + index * 60, seed + index * 60);
       }
-      await execFileAsync(shell, ['-c', buildRetentionScript('site dir', 'release root', 2)], { cwd: root });
+      await execFileAsync(shell, ['-c', buildRetentionScript('site dir', 'release root', 2)], { cwd: root, env: posixShellEnv() });
       expect(existsSync(path.join(releaseRoot, 'release one'))).toBe(false);
       expect(existsSync(path.join(releaseRoot, 'release two'))).toBe(true);
       expect(existsSync(path.join(releaseRoot, 'release three'))).toBe(true);
@@ -98,7 +98,7 @@ describe('path validation and remote scripts', () => {
       await fs.mkdir(path.join(controlRoot, 'manifests'), { recursive: true });
       await fs.mkdir(path.join(controlRoot, 'packages'), { recursive: true });
       await fs.writeFile(path.join(controlRoot, 'packages', 'fe-deployer-sha256-abc-1764561601234.tar.gz'), 'x');
-      const listed = await execFileAsync(shell, ['-c', buildListReleasesScript({ targetPath: 'site dir', controlRootPath: 'control root' })], { cwd: root });
+      const listed = await execFileAsync(shell, ['-c', buildListReleasesScript({ targetPath: 'site dir', controlRootPath: 'control root' })], { cwd: root, env: posixShellEnv() });
       expect(listed.stdout).toContain('FE_DEPLOYER_MODE inplace');
       expect(listed.stdout).toContain('fe-deployer-sha256-abc-1764561601234\t');
     } finally {
@@ -318,4 +318,18 @@ function resolvePosixShell(): string {
   return process.platform === 'win32'
     ? ['D:\\git\\Git\\usr\\bin\\sh.exe', 'C:\\Program Files\\Git\\usr\\bin\\sh.exe', 'sh.exe'].find((candidate) => existsSync(candidate)) || 'sh.exe'
     : 'sh';
+}
+
+/**
+ * 本地执行远端脚本时保证 stat/sort/awk/rm 可用：
+ * Windows 的父进程 PATH 不一定包含 Git 的 usr/bin，sh.exe 也不会自动补全，
+ * 缺失时 pipeline 中段会静默失败（退出码仍为 0），所以显式把 sh.exe 同级的 usr/bin 前置。
+ */
+function posixShellEnv(): NodeJS.ProcessEnv {
+  const shell = resolvePosixShell();
+  const shellBinDirectory = path.dirname(shell);
+  const existingPath = process.env.PATH || '';
+  const include = (candidate: string): boolean => candidate.length > 0 && !existingPath.toLowerCase().includes(candidate.toLowerCase());
+  const extras = include(shellBinDirectory) ? `${shellBinDirectory};` : '';
+  return { ...process.env, PATH: `${extras}${existingPath}` };
 }

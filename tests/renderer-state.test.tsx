@@ -5,6 +5,8 @@ import { App } from '../src/renderer/App';
 import { DEFAULT_CONFIG } from '../src/shared/config-schema';
 import type { FeDeployerApi } from '../src/shared/ipc-types';
 import type { BranchMonitorCheckRecord, BranchMonitorStatus, PublicDeployConfig, RecoverySession } from '../src/shared/config-types';
+import type { DashboardOverview } from '../src/shared/dashboard-types';
+import type { TaskQueueEntry } from '../src/shared/task-queue-types';
 
 function publicConfig(id: string, directory: string): PublicDeployConfig {
   const config = structuredClone(DEFAULT_CONFIG);
@@ -78,12 +80,14 @@ function installApi(
     project: { inspect: vi.fn(async (directory) => ({ exists: true, isDirectory: true, packageJsonExists: true, isGitRepository: false, availableBuildScripts: [], detectedArtifactDirectories: [], dirty: false, warnings: [], currentBranch: undefined, currentCommit: undefined, ...{ directory } })) },
     git: { status: vi.fn(async () => ({ currentCommit: '', detached: false, dirty: false, modifiedFiles: [], untrackedFiles: [], stagedFiles: [] })), refs: vi.fn(async () => []) },
     ssh: { test: vi.fn(async () => ({ ok: false, message: 'not used', capabilities: [] })) },
-    deploy: { start: vi.fn(), cancel: vi.fn(async () => undefined), onProgress: vi.fn(() => () => undefined), preview: vi.fn(async () => ({ target: { name: 'main', commit: 'a'.repeat(40) }, commits: [], dirty: false })), remoteReleases: vi.fn(async () => ({ mode: 'versioned' as const, versioned: true, releases: [] })), rollbackTo: vi.fn(async () => ({ ok: true, message: 'ok' })) },
+    deploy: { start: vi.fn(), cancel: vi.fn(async () => undefined), onProgress: vi.fn(() => () => undefined), preview: vi.fn(async () => ({ target: { name: 'main', commit: 'a'.repeat(40) }, commits: [], dirty: false })), remoteReleases: vi.fn(async () => ({ mode: 'versioned' as const, versioned: true, releases: [] })), rollbackTo: vi.fn(async () => ({ ok: true, message: 'ok' })), versionDiff: vi.fn(async () => []) },
     recovery: { list: vi.fn(async () => recoverySessions), restore: vi.fn(async () => ({ ok: true, message: 'ok' })), discard: vi.fn(async () => ({ ok: true, message: '已清除该恢复任务，本地状态保持当前样子' })) },
     history: { list: vi.fn(async () => []) },
+    dashboard: { overview: vi.fn(async () => ({ generatedAt: new Date().toISOString(), configs: [] })), refreshRemote: vi.fn(async () => []), onRemoteProgress: vi.fn(() => () => undefined) },
+    taskQueue: { list: vi.fn(async () => []), onUpdated: vi.fn(() => () => undefined) },
     appSettings: {
-      get: vi.fn(async () => ({ updateFeedUrl: undefined, autoCheckUpdates: true })),
-      save: vi.fn(async (settings) => ({ updateFeedUrl: settings.updateFeedUrl, autoCheckUpdates: settings.autoCheckUpdates ?? true })),
+      get: vi.fn(async () => ({ updateFeedUrl: undefined, autoCheckUpdates: true, closeToTray: true, launchAtLogin: false })),
+      save: vi.fn(async (settings) => ({ updateFeedUrl: settings.updateFeedUrl, autoCheckUpdates: settings.autoCheckUpdates ?? true, closeToTray: settings.closeToTray ?? true, launchAtLogin: settings.launchAtLogin ?? false })),
     },
     update: {
       getStatus: vi.fn(async () => ({
@@ -344,6 +348,126 @@ describe('App configuration state', () => {
     expect(within(dialog).getByRole('link', { name: '保存 PNG' })).toHaveAttribute('download', 'apk-download-qr.png');
   });
 
+  it('offers one-click rollback to the preserved package after a failed inplace deploy', async () => {
+    const base = publicConfig('inplace-app', 'C:/inplace');
+    const inplace = { ...base, deployment: { ...base.deployment, strategy: 'inplace' as const, keepReleases: 3 } };
+    installApi([inplace], async () => inplace);
+    const start = window.feDeployer.deploy.start as unknown as { mockResolvedValue: (value: unknown) => unknown };
+    start.mockResolvedValue({
+      sessionId: 's',
+      releaseId: 'r',
+      status: 'partialSuccess',
+      strategy: 'inplace',
+      message: '健康检查失败；原地解压策略不会替换整个发布目录，无法自动回滚已覆盖的文件',
+    });
+    const releasesMock = window.feDeployer.deploy.remoteReleases as unknown as { mockResolvedValueOnce: (value: unknown) => unknown };
+    releasesMock.mockResolvedValueOnce({
+      mode: 'inplace',
+      versioned: false,
+      activeReleaseId: 'package-20261231',
+      releases: [{ releaseId: 'package-20261231', kind: 'package' as const, active: false, mtime: 1767129600 }],
+    });
+
+    render(<App />);
+    await screen.findByDisplayValue('C:/inplace');
+    fireEvent.click(screen.getByRole('button', { name: '开始构建并发布' }));
+
+    fireEvent.click(await screen.findByRole('button', { name: '回滚到保留的发布包' }));
+    const dialog = await screen.findByRole('dialog', { name: '回滚到历史版本' });
+    expect(await within(dialog).findByText('package-20261231')).toBeInTheDocument();
+  });
+
+  it('shows the task queue panel with live push updates', async () => {
+    const one = publicConfig('one', 'C:/one');
+    installApi([one], async () => one);
+    let updateListener: ((entries: TaskQueueEntry[]) => void) | undefined;
+    vi.mocked(window.feDeployer.taskQueue.onUpdated).mockImplementation((listener) => {
+      updateListener = listener;
+      return () => undefined;
+    });
+
+    render(<App />);
+    await screen.findByDisplayValue('C:/one');
+    fireEvent.click(screen.getByRole('button', { name: '任务面板' }));
+    const dialog = await screen.findByRole('dialog', { name: '任务面板' });
+    expect(within(dialog).getByText(/还没有发布任务记录/u)).toBeInTheDocument();
+
+    // 推送运行中任务：面板实时显示，顶栏按钮带运行计数。
+    await act(async () => {
+      updateListener?.([{
+        id: 't1',
+        kind: 'manual',
+        configId: 'one',
+        configName: 'one',
+        environmentNames: ['默认环境'],
+        status: 'running',
+        startedAt: '2026-12-31T05:00:00.000Z',
+      }]);
+    });
+    expect(within(dialog).getByText('运行中')).toBeInTheDocument();
+    expect(within(dialog).getByText('手动发布 · one')).toBeInTheDocument();
+    expect(within(dialog).getByText(/进行中/u)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '任务面板（1）' })).toBeInTheDocument();
+
+    // 推送完成结果：状态与信息更新，计数回落。
+    await act(async () => {
+      updateListener?.([{
+        id: 't1',
+        kind: 'monitor',
+        configId: 'one',
+        configName: 'one',
+        environmentNames: ['默认环境', '测试环境'],
+        status: 'failed',
+        startedAt: '2026-12-31T05:00:00.000Z',
+        finishedAt: '2026-12-31T05:10:00.000Z',
+        message: '健康检查失败：响应缺少关键字 ready',
+      }]);
+    });
+    expect(within(dialog).getByText('失败')).toBeInTheDocument();
+    expect(within(dialog).getByText('监听发布 · one')).toBeInTheDocument();
+    expect(within(dialog).getByText('健康检查失败：响应缺少关键字 ready')).toBeInTheDocument();
+    expect(within(dialog).getByText(/默认环境、测试环境/u)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '任务面板' })).toBeInTheDocument();
+
+    fireEvent.click(within(dialog).getByRole('button', { name: '关闭' }));
+    expect(screen.queryByRole('dialog', { name: '任务面板' })).not.toBeInTheDocument();
+  });
+
+  it('compares a kept version with the current version via local git log', async () => {
+    const one = publicConfig('one', 'C:/one');
+    installApi([one], async () => one);
+    const oldCommit = 'c'.repeat(40);
+    const currentCommit = 'a'.repeat(40);
+    const releasesMock = window.feDeployer.deploy.remoteReleases as unknown as { mockResolvedValueOnce: (value: unknown) => unknown };
+    releasesMock.mockResolvedValueOnce({
+      mode: 'versioned',
+      versioned: true,
+      activeReleaseId: 'rel-new',
+      current: { releaseId: 'rel-new', commit: currentCommit, branch: 'main' },
+      releases: [
+        { releaseId: 'rel-new', kind: 'release' as const, active: true, mtime: 1764648000, commit: currentCommit },
+        { releaseId: 'rel-old', kind: 'release' as const, active: false, mtime: 1764561600, commit: oldCommit, sha256: 'e'.repeat(64) },
+      ],
+    });
+    const diffMock = window.feDeployer.deploy.versionDiff as unknown as { mockResolvedValueOnce: (value: unknown) => unknown };
+    diffMock.mockResolvedValueOnce([
+      { fullHash: 'd'.repeat(40), shortHash: 'ddddddd', author: 'Dev', date: '2026-12-02T09:00:00+08:00', subject: '新增导出功能' },
+    ]);
+
+    render(<App />);
+    await screen.findByDisplayValue('C:/one');
+    fireEvent.click(screen.getByRole('button', { name: /回滚到历史版本/u }));
+    const dialog = await screen.findByRole('dialog', { name: '回滚到历史版本' });
+    expect(await within(dialog).findByText('rel-old')).toBeInTheDocument();
+    // 版本详情：SHA-256 前 8 位展示（完整值放 title）。
+    expect(within(dialog).getByText('SHA-256 eeeeeeee')).toBeInTheDocument();
+
+    fireEvent.click(within(dialog).getByRole('button', { name: '对比提交' }));
+    expect(await within(dialog).findByText('新增导出功能')).toBeInTheDocument();
+    expect(window.feDeployer.deploy.versionDiff).toHaveBeenCalledWith(one, oldCommit, currentCommit);
+    expect(within(dialog).getByText(/提交对比：rel-old → 当前版本/u)).toBeInTheDocument();
+  });
+
   it('shows the deploy preview dialog with commit list and graceful fallback', async () => {
     const one = publicConfig('one', 'C:/one');
     installApi([one], async () => one);
@@ -495,6 +619,8 @@ describe('App configuration state', () => {
     await waitFor(() => expect(window.feDeployer.appSettings.save).toHaveBeenCalledWith({
       updateFeedUrl: 'https://github.com/2556588/FE-DEPLOYER/releases/latest/download',
       autoCheckUpdates: true,
+      closeToTray: true,
+      launchAtLogin: false,
     }));
 
     fireEvent.click(within(dialog).getByRole('button', { name: '检查更新' }));
@@ -778,7 +904,7 @@ describe('App configuration state', () => {
 
     fireEvent.click(within(dialog).getByRole('button', { name: '保存设置' }));
     expect(within(dialog).queryByText('设置已保存')).not.toBeInTheDocument();
-    await act(async () => { resolveSave?.({ autoCheckUpdates: true }); });
+    await act(async () => { resolveSave?.({ autoCheckUpdates: true, closeToTray: true, launchAtLogin: false }); });
     expect(await within(dialog).findByText('设置已保存')).toBeInTheDocument();
 
     vi.mocked(window.feDeployer.appSettings.save).mockRejectedValueOnce(new Error('磁盘只读'));
@@ -844,5 +970,208 @@ describe('App configuration state', () => {
     fireEvent.click(installButton);
     await waitFor(() => expect(window.feDeployer.update.install).toHaveBeenCalled());
     expect(await screen.findByText('正在准备重启并安装新版本…')).toBeInTheDocument();
+  });
+});
+
+describe('发布总览视图', () => {
+  function overviewPayload(): DashboardOverview {
+    return {
+      generatedAt: '2026-12-31T02:00:00.000Z',
+      configs: [{
+        configId: 'one',
+        displayName: 'one',
+        valid: true,
+        validationErrors: [],
+        projectDirectory: 'C:/one',
+        defaultRef: 'main',
+        monitor: {
+          configId: 'one',
+          configName: 'one',
+          branch: 'main',
+          pendingCommit: 'a'.repeat(40),
+          commits: [
+            { sha: 'b'.repeat(40), subject: 'feat: add dashboard' },
+            { sha: 'c'.repeat(40), subject: 'fix: typo' },
+          ],
+          requireDeployConfirm: false,
+          phase: 'updateAvailable',
+        },
+        environments: [
+          {
+            environmentId: 'default',
+            environmentName: '默认环境',
+            host: 'prod.example.com',
+            port: 22,
+            remotePath: '/srv/prod',
+            hasFingerprint: true,
+            lastDeploy: { recordedAt: '2026-12-30T08:00:00.000Z', status: 'success', commit: 'd'.repeat(40), branch: 'main', releaseNotes: '修复登录' },
+          },
+          { environmentId: 'staging', environmentName: '测试环境', host: 'stage.example.com', port: 2222, remotePath: '/srv/stage', hasFingerprint: false },
+        ],
+      }],
+    };
+  }
+
+  it('renders per-config cards with monitor status, remote rows and last deploy', async () => {
+    const one = publicConfig('one', 'C:/one');
+    installApi([one], async () => one);
+    vi.mocked(window.feDeployer.dashboard.overview).mockResolvedValueOnce(overviewPayload());
+
+    render(<App />);
+    await screen.findByDisplayValue('C:/one');
+    fireEvent.click(screen.getByRole('button', { name: '发布总览' }));
+
+    expect(await screen.findByRole('main', { name: '发布总览' })).toBeInTheDocument();
+    expect(screen.getByText('待发布 2 条提交')).toBeInTheDocument();
+    expect(screen.getByText('prod.example.com:22')).toBeInTheDocument();
+    expect(screen.getByText('stage.example.com:2222')).toBeInTheDocument();
+    // 未刷新前线上版本行显示「未读取」；最近发布列展示历史摘要。
+    const defaultRow = screen.getByText('prod.example.com:22').closest('tr')!;
+    expect(within(defaultRow).getByText('未读取')).toBeInTheDocument();
+    expect(within(defaultRow).getByText(/成功/u)).toBeInTheDocument();
+    const stageRow = screen.getByText('stage.example.com:2222').closest('tr')!;
+    expect(within(stageRow).getByText('无记录')).toBeInTheDocument();
+
+    // 刷新线上版本：逐行回填远端状态（ok 回填版本，error 显示原因）。
+    vi.mocked(window.feDeployer.dashboard.refreshRemote).mockResolvedValueOnce([
+      { configId: 'one', environmentId: 'default', status: 'ok', current: { releaseId: 'r-2026', commit: 'b'.repeat(40), deployedAt: '2026-12-30T09:00:00.000Z' } },
+      { configId: 'one', environmentId: 'staging', status: 'error', error: '尚未保存主机指纹：请先在配置里连接一次并保存指纹' },
+    ]);
+    fireEvent.click(screen.getByRole('button', { name: '刷新线上版本' }));
+    expect(await within(defaultRow).findByText(/r-2026 · bbbbbbb/u)).toBeInTheDocument();
+    expect(within(stageRow).getByText(/尚未保存主机指纹/u)).toBeInTheDocument();
+
+    // 返回工作台按钮（总览头部）切回工作区视图；顶栏同名按钮同样有效，此处限定总览范围。
+    const overview = screen.getByRole('main', { name: '发布总览' });
+    fireEvent.click(within(overview).getByRole('button', { name: '返回工作台' }));
+    expect(screen.getByRole('button', { name: '保存配置' })).toBeInTheDocument();
+  });
+
+  it('opens a config from the overview and switches back to the workspace', async () => {
+    const one = publicConfig('one', 'C:/one');
+    installApi([one], async () => one);
+    vi.mocked(window.feDeployer.dashboard.overview).mockResolvedValueOnce(overviewPayload());
+
+    render(<App />);
+    await screen.findByDisplayValue('C:/one');
+    fireEvent.click(screen.getByRole('button', { name: '发布总览' }));
+    await screen.findByRole('main', { name: '发布总览' });
+
+    fireEvent.click(screen.getByRole('button', { name: '打开配置' }));
+    expect(await screen.findByRole('button', { name: '保存配置' })).toBeInTheDocument();
+    expect(screen.queryByRole('main', { name: '发布总览' })).not.toBeInTheDocument();
+  });
+
+  it('shows load errors as a notice and keeps the overview empty state', async () => {
+    const one = publicConfig('one', 'C:/one');
+    installApi([one], async () => one);
+    vi.mocked(window.feDeployer.dashboard.overview).mockRejectedValueOnce(new Error('读取失败'));
+
+    render(<App />);
+    await screen.findByDisplayValue('C:/one');
+    fireEvent.click(screen.getByRole('button', { name: '发布总览' }));
+
+    expect(await screen.findByText('读取失败')).toBeInTheDocument();
+    expect(await screen.findByText(/还没有发布配置/u)).toBeInTheDocument();
+  });
+
+  it('debounces monitor check events into a silent overview reload that keeps remote rows', async () => {
+    const one = publicConfig('one', 'C:/one');
+    one.branchMonitor = { enabled: true, intervalMinutes: 5, autoDeploy: false };
+    installApi([one], async () => one);
+    vi.mocked(window.feDeployer.dashboard.overview).mockResolvedValue(overviewPayload());
+    let checkListener: ((record: BranchMonitorCheckRecord) => void) | undefined;
+    vi.mocked(window.feDeployer.branchMonitor.onCheck).mockImplementation((listener) => {
+      checkListener = listener;
+      return () => undefined;
+    });
+
+    vi.useFakeTimers();
+    try {
+      render(<App />);
+      await act(async () => {
+        await vi.waitFor(() => expect(checkListener).toBeDefined());
+      });
+      const overviewCalls = () => vi.mocked(window.feDeployer.dashboard.overview).mock.calls.length;
+
+      fireEvent.click(screen.getByRole('button', { name: '发布总览' }));
+      await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+      expect(overviewCalls()).toBe(1); // 打开总览加载一次
+
+      // 先读取一行线上版本，后续静默重载不能把它清掉。
+      vi.mocked(window.feDeployer.dashboard.refreshRemote).mockResolvedValueOnce([
+        { configId: 'one', environmentId: 'default', status: 'ok', current: { releaseId: 'r-2026', commit: 'b'.repeat(40), deployedAt: '2026-12-30T09:00:00.000Z' } },
+      ]);
+      fireEvent.click(screen.getByRole('button', { name: '刷新线上版本' }));
+      await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+      expect(screen.getByText(/r-2026 · bbbbbbb/u)).toBeInTheDocument();
+
+      await act(async () => {
+        checkListener?.({
+          checkedAt: '2026-12-31T02:10:00.000Z',
+          configId: 'one',
+          branch: 'main',
+          remoteCommit: 'b'.repeat(40),
+          checkpointCommit: 'a'.repeat(40),
+          outcome: 'publishSuccess',
+          commitCount: 2,
+          message: '自动发布成功：默认环境',
+        });
+      });
+      // 防抖窗口内不会立即重载。
+      await act(async () => { await vi.advanceTimersByTimeAsync(500); });
+      expect(overviewCalls()).toBe(1);
+      // 2 秒防抖到期后静默重载本地聚合，已读远程行保留。
+      await act(async () => { await vi.advanceTimersByTimeAsync(1700); });
+      expect(overviewCalls()).toBe(2);
+      expect(screen.getByText(/r-2026 · bbbbbbb/u)).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('skips the debounced overview reload after leaving the overview view', async () => {
+    const one = publicConfig('one', 'C:/one');
+    one.branchMonitor = { enabled: true, intervalMinutes: 5, autoDeploy: false };
+    installApi([one], async () => one);
+    vi.mocked(window.feDeployer.dashboard.overview).mockResolvedValue(overviewPayload());
+    let checkListener: ((record: BranchMonitorCheckRecord) => void) | undefined;
+    vi.mocked(window.feDeployer.branchMonitor.onCheck).mockImplementation((listener) => {
+      checkListener = listener;
+      return () => undefined;
+    });
+
+    vi.useFakeTimers();
+    try {
+      render(<App />);
+      await act(async () => {
+        await vi.waitFor(() => expect(checkListener).toBeDefined());
+      });
+      const overviewCalls = () => vi.mocked(window.feDeployer.dashboard.overview).mock.calls.length;
+
+      fireEvent.click(screen.getByRole('button', { name: '发布总览' }));
+      await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+      expect(overviewCalls()).toBe(1);
+
+      await act(async () => {
+        checkListener?.({
+          checkedAt: '2026-12-31T02:10:00.000Z',
+          configId: 'one',
+          branch: 'main',
+          remoteCommit: 'b'.repeat(40),
+          checkpointCommit: 'a'.repeat(40),
+          outcome: 'publishSuccess',
+          commitCount: 2,
+          message: '自动发布成功：默认环境',
+        });
+      });
+      // 防抖到期前切回工作台：到期回调应直接跳过，不再请求 overview。
+      fireEvent.click(within(screen.getByRole('main', { name: '发布总览' })).getByRole('button', { name: '返回工作台' }));
+      await act(async () => { await vi.advanceTimersByTimeAsync(2500); });
+      expect(overviewCalls()).toBe(1);
+      expect(screen.getByRole('button', { name: '保存配置' })).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

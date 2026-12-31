@@ -21,6 +21,8 @@ import type {
   ProjectType,
   BranchMonitorStatus,
   BranchMonitorCheckRecord,
+  DeployCommit,
+  HealthCheckConfig,
   PublicDeployConfig,
   RecoverySession,
   RemoteReleasesResult,
@@ -29,6 +31,10 @@ import type {
 import { BranchPicker } from './components/BranchPicker';
 import { HistoryModal, type HistoryDialogState } from './components/HistoryModal';
 import { AppSettingsModal } from './components/AppSettingsModal';
+import { OverviewView, type OverviewRemoteStates } from './components/OverviewView';
+import { dashboardRemoteKeyOf } from '../shared/dashboard-types';
+import type { DashboardOverview } from '../shared/dashboard-types';
+import type { TaskQueueEntry } from '../shared/task-queue-types';
 import type { AppSettings, UpdateStatus } from '../shared/update-types';
 
 export { BranchPicker } from './components/BranchPicker';
@@ -43,6 +49,19 @@ const MONITOR_OUTCOME_LABEL: Record<BranchMonitorCheckRecord['outcome'], string>
   checkFailed: '检查失败',
   skippedBusy: '跳过检查',
   invalidTarget: '目标无效',
+  windowDeferred: '等待发布窗口',
+};
+const TASK_STATUS_LABEL: Record<TaskQueueEntry['status'], string> = {
+  running: '运行中',
+  success: '成功',
+  failed: '失败',
+  cancelled: '已取消',
+  uncertain: '结果未知',
+};
+/** 任务面板时间列：只展示本机时分秒，日期信息交给 tooltip/说明文案。 */
+const formatTaskTime = (iso: string): string => {
+  const date = new Date(iso);
+  return Number.isNaN(date.getTime()) ? iso : date.toLocaleTimeString('zh-CN', { hour12: false });
 };
 type NameDialogState = { mode: 'create' | 'duplicate'; value: string };
 type JsonImportDialogState = { value: string };
@@ -63,6 +82,8 @@ type RollbackDialogState = {
   pendingReleaseId?: string;
   error?: string;
   result?: RemoteReleasesResult;
+  /** 版本对比：某保留版本与当前线上版本之间的提交列表（本地 git log）。 */
+  versionDiff?: { releaseId: string; loading: boolean; commits?: DeployCommit[]; error?: string };
 };
 type ConfirmDialogState =
   | { mode: 'discard' }
@@ -127,6 +148,18 @@ export function App(): JSX.Element {
   const [historyDialog, setHistoryDialog] = useState<HistoryDialogState | undefined>();
   const [appSettings, setAppSettings] = useState<AppSettings | undefined>();
   const [updateStatus, setUpdateStatus] = useState<UpdateStatus | undefined>();
+  /** 视图切换：workspace = 当前配置工作台；overview = 多配置发布总览。 */
+  const [view, setView] = useState<'workspace' | 'overview'>('workspace');
+  const [dashboardOverview, setDashboardOverview] = useState<DashboardOverview | undefined>();
+  const [dashboardLoading, setDashboardLoading] = useState(false);
+  const [dashboardRefreshing, setDashboardRefreshing] = useState(false);
+  const [dashboardRemoteStates, setDashboardRemoteStates] = useState<OverviewRemoteStates>({});
+  // 全局任务面板：手动/监听发布的运行与最近结果；onUpdated 推送全量列表。
+  const [taskQueueEntries, setTaskQueueEntries] = useState<TaskQueueEntry[]>([]);
+  const [taskQueueOpen, setTaskQueueOpen] = useState(false);
+  // 总览视图实时刷新：监听/发布事件防抖后静默重载本地聚合；viewRef 供事件回调读取最新视图。
+  const viewRef = useRef<'workspace' | 'overview'>('workspace');
+  const dashboardReloadTimer = useRef<number | undefined>(undefined);
   const [branchUpdates, setBranchUpdates] = useState<BranchMonitorStatus[]>([]);
   const branchUpdatesRef = useRef<BranchMonitorStatus[]>([]);
   const branchUpdate = branchUpdates[0];
@@ -241,9 +274,43 @@ export function App(): JSX.Element {
     setLogs((previous) => [...previous, `[${next.phase}] ${next.message}`].slice(-300));
   }), []);
 
+  useEffect(() => window.feDeployer.dashboard.onRemoteProgress((result) => {
+    setDashboardRemoteStates((previous) => ({ ...previous, [dashboardRemoteKeyOf(result)]: result }));
+  }), []);
+
+  useEffect(() => {
+    void window.feDeployer.taskQueue.list().then((entries) => setTaskQueueEntries(entries)).catch(() => undefined);
+    return window.feDeployer.taskQueue.onUpdated((entries) => setTaskQueueEntries(entries));
+  }, []);
+
+  useEffect(() => {
+    viewRef.current = view;
+  }, [view]);
+
   useEffect(() => {
     branchUpdatesRef.current = branchUpdates;
   }, [branchUpdates]);
+
+  /** 总览后台静默刷新：只重载本地聚合（配置/监听/历史），保留已读取的远程版本行。 */
+  const reloadDashboardOverview = async (): Promise<void> => {
+    try {
+      setDashboardOverview(await window.feDeployer.dashboard.overview());
+    } catch { /* 后台刷新失败不打扰当前视图，用户可手动刷新重试 */ }
+  };
+
+  /** 监听/发布事件到达时防抖 2 秒刷新总览；离开总览视图后到期的定时器直接跳过。 */
+  const scheduleDashboardReload = (): void => {
+    if (dashboardReloadTimer.current !== undefined) window.clearTimeout(dashboardReloadTimer.current);
+    dashboardReloadTimer.current = window.setTimeout(() => {
+      dashboardReloadTimer.current = undefined;
+      if (viewRef.current !== 'overview') return;
+      void reloadDashboardOverview();
+    }, 2000);
+  };
+
+  useEffect(() => () => {
+    if (dashboardReloadTimer.current !== undefined) window.clearTimeout(dashboardReloadTimer.current);
+  }, []);
 
   useEffect(() => {
     let disposed = false;
@@ -252,6 +319,7 @@ export function App(): JSX.Element {
         setBranchUpdates((previous) => previous.some((item) => item.configId === status.configId)
           ? previous.map((item) => item.configId === status.configId ? status : item)
           : [...previous, status]);
+        scheduleDashboardReload();
       }
     };
     const unsubscribe = window.feDeployer.branchMonitor.onUpdate(receive);
@@ -312,6 +380,8 @@ export function App(): JSX.Element {
     setMonitorHistory([]);
     if (selectedId) void refresh();
     const unsubscribe = window.feDeployer.branchMonitor.onCheck((record) => {
+      // 检查/自动发布都会改变总览数据（监听状态、最近发布记录），防抖刷新。
+      scheduleDashboardReload();
       if (record.configId === selectedId) void refresh();
       if (record.outcome === 'publishSuccess') {
         setBranchUpdates((previous) => previous.filter((item) => item.configId !== record.configId));
@@ -340,6 +410,7 @@ export function App(): JSX.Element {
     try {
       await window.feDeployer.branchMonitor.resolve(configId, action, branchUpdateNotes, branchUpdateConfirmation);
       clearBranchUpdate(configId);
+      scheduleDashboardReload();
       if (action === 'disable' && selectedId === configId) await loadConfig(configId, true);
     } catch (error) {
       setNotice({ kind: 'error', text: getErrorMessage(error) });
@@ -376,12 +447,15 @@ export function App(): JSX.Element {
         checkFailed: '远端检查失败。',
         skippedBusy: '项目正在发布，本次检查已跳过。',
         invalidTarget: '监听目标无效，无法检查。',
+        windowDeferred: '存在待发布提交，等待发布窗口自动发布。',
       };
       const detail = result.message || defaultText[result.outcome];
       const commitCount = result.commitCount !== undefined ? `（${result.commitCount} 条新提交）` : '';
       const kind: Notice['kind'] = result.outcome === 'checkFailed' || result.outcome === 'publishFailed' || result.outcome === 'invalidTarget'
         ? 'error'
-        : result.outcome === 'skippedBusy' ? 'warning' : 'success';
+        : result.outcome === 'skippedBusy'
+          ? 'warning'
+          : result.outcome === 'windowDeferred' ? 'info' : 'success';
       setNotice({ kind, text: `${detail}${result.outcome === 'updateAvailable' ? commitCount : ''}` });
     } catch (error) {
       setNotice({ kind: 'error', text: getErrorMessage(error) });
@@ -629,6 +703,30 @@ export function App(): JSX.Element {
     }));
   };
 
+  /** 健康检查局部更新：环境覆盖开启时写入 overrides，否则写共享 deployment。 */
+  const updateHealthCheck = (patch: Partial<HealthCheckConfig>): void => {
+    if (deployOverrideActive) {
+      updateDeploymentOverrides((overrides) => ({ ...overrides, healthCheck: { ...(overrides.healthCheck ?? config!.deployment.healthCheck), ...patch } }));
+    } else {
+      updateConfig((previous) => ({ ...previous, deployment: { ...previous.deployment, healthCheck: { ...previous.deployment.healthCheck, ...patch } } }));
+    }
+  };
+
+  /** 自动发布窗口（本机时间）：任一字段为空即视为未配置窗口。 */
+  const updatePublishWindow = (field: 'start' | 'end', value: string): void => {
+    updateConfig((previous) => {
+      const next = { ...(previous.branchMonitor.publishWindow ?? { start: '', end: '' }), [field]: value };
+      const publishWindow = next.start && next.end ? { start: next.start, end: next.end } : undefined;
+      return { ...previous, branchMonitor: { ...previous.branchMonitor, publishWindow } };
+    });
+  };
+
+  /** 提交说明前缀过滤（触发门槛，可选）：逗号/中文逗号分隔，全部为空即视为未配置。 */
+  const updateSubjectPrefixes = (value: string): void => {
+    const prefixes = value.split(/[,，]/u).map((item) => item.trim()).filter(Boolean);
+    updateConfig((previous) => ({ ...previous, branchMonitor: { ...previous.branchMonitor, subjectPrefixes: prefixes.length ? prefixes : undefined } }));
+  };
+
   /** 环境覆盖分支开关：开启时以共享分支配置为起点，关闭时清空覆盖项（沿用共享配置）。 */
   const toggleSourceOverride = (checked: boolean): void => {
     if (!activeEnvironment || !config) return;
@@ -742,6 +840,51 @@ export function App(): JSX.Element {
     }
     setIsDirty(false);
     void loadConfig(nextId);
+  };
+
+  /** 打开发布总览：本地聚合（配置 + 历史 + 监听），远程版本行回到「未读取」。 */
+  const openOverview = async (): Promise<void> => {
+    setView('overview');
+    setDashboardLoading(true);
+    setDashboardRemoteStates({});
+    try {
+      setDashboardOverview(await window.feDeployer.dashboard.overview());
+    } catch (error) {
+      setNotice({ kind: 'error', text: getErrorMessage(error) });
+    } finally {
+      setDashboardLoading(false);
+    }
+  };
+
+  /** 打开任务面板并同步一次全量列表（后续由 onUpdated 推送刷新）。 */
+  const openTaskQueue = async (): Promise<void> => {
+    setTaskQueueOpen(true);
+    try {
+      setTaskQueueEntries(await window.feDeployer.taskQueue.list());
+    } catch { /* 列表读取失败时保留已推送的数据 */ }
+  };
+
+  /** 串行刷新各环境线上版本：逐行进度由 onRemoteProgress 订阅实时更新。 */
+  const refreshDashboardRemote = async (): Promise<void> => {
+    if (dashboardRefreshing) return;
+    setDashboardRefreshing(true);
+    try {
+      const results = await window.feDeployer.dashboard.refreshRemote();
+      setDashboardRemoteStates((previous) => {
+        const next = { ...previous };
+        for (const result of results) next[dashboardRemoteKeyOf(result)] = result;
+        return next;
+      });
+    } catch (error) {
+      setNotice({ kind: 'error', text: getErrorMessage(error) });
+    } finally {
+      setDashboardRefreshing(false);
+    }
+  };
+
+  const openConfigFromOverview = (configId: string): void => {
+    setView('workspace');
+    requestConfigSwitch(configId);
   };
 
   const submitConfirmDialog = async (): Promise<void> => {
@@ -1078,6 +1221,22 @@ export function App(): JSX.Element {
     }
   };
 
+  /** 版本对比：读取选中版本 → 当前线上版本之间的本地提交列表（两版本都需要完整 40 位 SHA）。 */
+  const compareReleaseVersions = async (releaseId: string, fromCommit: string, toCommit: string): Promise<void> => {
+    if (!config) return;
+    setRollbackDialog((previous) => previous ? { ...previous, versionDiff: { releaseId, loading: true } } : previous);
+    try {
+      const commits = await window.feDeployer.deploy.versionDiff(config, fromCommit, toCommit);
+      setRollbackDialog((previous) => previous && previous.versionDiff?.releaseId === releaseId
+        ? { ...previous, versionDiff: { releaseId, loading: false, commits } }
+        : previous);
+    } catch (error) {
+      setRollbackDialog((previous) => previous && previous.versionDiff?.releaseId === releaseId
+        ? { ...previous, versionDiff: { releaseId, loading: false, error: getErrorMessage(error) } }
+        : previous);
+    }
+  };
+
   const confirmRollback = async (releaseId: string, kind: 'release' | 'package'): Promise<void> => {
     if (!config || busy || deploying) return;
     setRollbackDialog((previous) => previous ? { ...previous, rollingReleaseId: releaseId } : previous);
@@ -1200,6 +1359,7 @@ export function App(): JSX.Element {
   const branchUpdateConfirmEnvironmentNames = branchUpdateEnvironments
     .filter((item) => item.requiresDeployConfirm)
     .map((item) => item.name);
+  const taskQueueRunningCount = taskQueueEntries.filter((entry) => entry.status === 'running').length;
   return (
     <div className="app-shell">
       <header className="topbar">
@@ -1225,6 +1385,12 @@ export function App(): JSX.Element {
         </div>
         <div className="top-actions">
           <div className="config-controls">
+            <button type="button" className="button secondary" onClick={() => { void openTaskQueue(); }}>
+              任务面板{taskQueueRunningCount > 0 ? `（${taskQueueRunningCount}）` : ''}
+            </button>
+            <button type="button" className="button secondary" onClick={() => { if (view === 'overview') setView('workspace'); else void openOverview(); }}>
+              {view === 'overview' ? '返回工作台' : '发布总览'}
+            </button>
             <label className="config-picker">
               <span>当前配置{isDirty && <span className="unsaved-dot" title="有未保存的修改" />}</span>
               <select aria-label="选择发布配置" value={selectedId} onChange={(event) => {
@@ -1283,7 +1449,17 @@ export function App(): JSX.Element {
         <button type="button" className="button secondary" onClick={() => setDismissedUpdate(updateStatus.latestVersion || 'update')}>稍后</button>
       </div>}
 
-      <main className="content-grid">
+      {view === 'overview' && <OverviewView
+        overview={dashboardOverview}
+        loading={dashboardLoading}
+        refreshing={dashboardRefreshing}
+        remoteStates={dashboardRemoteStates}
+        onRefresh={() => void refreshDashboardRemote()}
+        onOpenConfig={openConfigFromOverview}
+        onBack={() => setView('workspace')}
+      />}
+
+      {/* 分支更新确认弹窗挂在 app-shell 顶层：总览视图下 content-grid 隐藏时弹窗仍要可见。 */}
       {branchUpdate && <div className="modal-backdrop" role="presentation"><section className="modal-card" role="dialog" aria-modal="true" aria-label="远端分支更新">
         <h2>发现远端分支更新</h2>
         <p>{branchUpdate.configName} · {branchUpdate.branch} · {branchUpdate.commits.length} 条新提交</p>
@@ -1297,6 +1473,30 @@ export function App(): JSX.Element {
           <button className="button primary" disabled={branchUpdate.requireDeployConfirm && branchUpdateConfirmation !== branchUpdate.configName} onClick={() => void resolveBranchUpdate('publish')}>发布</button>
         </div>
       </section></div>}
+
+      {taskQueueOpen && <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setTaskQueueOpen(false); }} onKeyDown={(event) => { if (event.key === 'Escape') setTaskQueueOpen(false); trapModalTab(event); }}>
+        <section className="modal-card" role="dialog" aria-modal="true" aria-label="任务面板">
+          <div className="card-heading"><div><span className="eyebrow">TASKS</span><h2>任务面板</h2></div></div>
+          <p className="modal-hint">手动发布与监听发布的运行状态和最近结果（保留最近 50 条）。</p>
+          {taskQueueEntries.length === 0 ? <div className="task-queue-empty">还没有发布任务记录。开始一次发布或开启分支监听后，这里会显示运行状态与结果。</div> : (
+            <ul className="task-queue-list">
+              {taskQueueEntries.map((entry) => (
+                <li key={entry.id} className={`task-queue-item task-item-${entry.status}`}>
+                  <span className={`task-status task-status-${entry.status}`}>{TASK_STATUS_LABEL[entry.status]}</span>
+                  <div className="task-info">
+                    <div className="task-title">{entry.kind === 'monitor' ? '监听发布' : '手动发布'}{entry.configName ? ` · ${entry.configName}` : ''}</div>
+                    <div className="task-meta">{formatTaskTime(entry.startedAt)} → {entry.finishedAt ? formatTaskTime(entry.finishedAt) : '进行中'} · {entry.environmentNames.join('、')}</div>
+                    {entry.message && <div className="task-message">{entry.message}</div>}
+                  </div>
+                </li>
+              ))}
+            </ul>
+          )}
+          <div className="action-row"><button className="button secondary" onClick={() => setTaskQueueOpen(false)}>关闭</button></div>
+        </section>
+      </div>}
+
+      <main className={view === 'overview' ? 'content-grid view-hidden' : 'content-grid'}>
         <section className="card project-card">
           <SectionTitle number="01" title="项目与构建" subtitle="支持 Web 静态站点、Next.js standalone 与 React Native（APK）；默认切换当前项目分支后再构建。" icon="folder" />
           <Field label="项目目录" hint="可以是 React、Vue、Angular、Vite、Next.js、React Native 或静态项目">
@@ -1366,6 +1566,11 @@ export function App(): JSX.Element {
               <div>{config.branchMonitor.enabled && <Field label="检查间隔（分钟）"><input type="number" min={1} max={1440} value={config.branchMonitor.intervalMinutes} onChange={(event) => updateConfig((previous) => ({ ...previous, branchMonitor: { ...previous.branchMonitor, intervalMinutes: Math.min(1440, Math.max(1, Number(event.target.value) || 1)) } }))} /></Field>}</div>
               <div><Toggle label="有更新时无需确认，自动构建并发布" hint={!config.branchMonitor.enabled ? '先开启远端更新监听后可启用自动发布' : monitorConfirmEnvironments.length > 0 ? `${monitorConfirmEnvironments.map((item) => item.name).join('、')}要求二次确认，自动发布不可用` : '自动模式按所选目标环境串行发布；仍使用当前构建、上传和健康检查规则'} checked={config.branchMonitor.autoDeploy} disabled={!config.branchMonitor.enabled || monitorConfirmEnvironments.length > 0} onChange={(autoDeploy) => updateConfig((previous) => ({ ...previous, branchMonitor: { ...previous.branchMonitor, autoDeploy } }))} /></div>
             </div>
+            {config.branchMonitor.enabled && config.branchMonitor.autoDeploy && <div className="two-columns monitor-options">
+              <Field label="自动发布窗口开始（可选）" hint="本机时间 HH:mm；留空表示不限窗口，发现更新即发布"><input type="time" aria-label="发布窗口开始时间" value={config.branchMonitor.publishWindow?.start || ''} onChange={(event) => updatePublishWindow('start', event.target.value)} /></Field>
+              <Field label="自动发布窗口结束（可选）" hint="窗口外发现更新只提示不发布，到窗口起点自动发布；支持跨零点（如 22:00–08:00）"><input type="time" aria-label="发布窗口结束时间" value={config.branchMonitor.publishWindow?.end || ''} onChange={(event) => updatePublishWindow('end', event.target.value)} /></Field>
+            </div>}
+            {config.branchMonitor.enabled && <Field label="提交前缀过滤（可选，逗号分隔）" hint="新提交说明以任一前缀开头才触发发布，适合配合合并机器人的固定说明格式（如 [deploy]、release:）；留空表示所有提交都触发。已进入待发布状态后，后续新提交不再受此过滤限制"><input value={(config.branchMonitor.subjectPrefixes ?? []).join(', ')} placeholder="[deploy], release:" onChange={(event) => updateSubjectPrefixes(event.target.value)} /></Field>}
             {monitorEnvironmentOptions.length > 1 && <div className="monitor-environments">
               <div className="monitor-environments-title">监听发布目标环境（可多选，按配置顺序串行发布）</div>
               <div className="monitor-environments-list" role="group" aria-label="监听目标环境多选">
@@ -1473,7 +1678,17 @@ export function App(): JSX.Element {
             <input value={deployment.remoteRestartCommand || ''} placeholder="pm2 restart powercare" onChange={(event) => { const remoteRestartCommand = event.target.value || undefined; if (deployOverrideActive) updateDeploymentOverrides((overrides) => ({ ...overrides, remoteRestartCommand })); else updateConfig((previous) => ({ ...previous, deployment: { ...previous.deployment, remoteRestartCommand } })); }} />
           </Field>}
           <Toggle label="启用发布后健康检查" checked={deployment.healthCheck.enabled} onChange={(checked) => { if (deployOverrideActive) updateDeploymentOverrides((overrides) => ({ ...overrides, healthCheck: { ...(overrides.healthCheck ?? config.deployment.healthCheck), enabled: checked } })); else updateConfig((previous) => ({ ...previous, deployment: { ...previous.deployment, healthCheck: { ...previous.deployment.healthCheck, enabled: checked } } })); }} />
-          {deployment.healthCheck.enabled && <div className="two-columns"><Field label="检查 URL"><input value={deployment.healthCheck.url || ''} placeholder="https://example.com/health" onChange={(event) => { const url = event.target.value; if (deployOverrideActive) updateDeploymentOverrides((overrides) => ({ ...overrides, healthCheck: { ...(overrides.healthCheck ?? config.deployment.healthCheck), url } })); else updateConfig((previous) => ({ ...previous, deployment: { ...previous.deployment, healthCheck: { ...previous.deployment.healthCheck, url } } })); }} /></Field><Field label="预期 HTTP 状态"><input type="number" value={deployment.healthCheck.expectedStatus} onChange={(event) => { const expectedStatus = Number(event.target.value); if (deployOverrideActive) updateDeploymentOverrides((overrides) => ({ ...overrides, healthCheck: { ...(overrides.healthCheck ?? config.deployment.healthCheck), expectedStatus } })); else updateConfig((previous) => ({ ...previous, deployment: { ...previous.deployment, healthCheck: { ...previous.deployment.healthCheck, expectedStatus } } })); }} /></Field></div>}
+          {deployment.healthCheck.enabled && <>
+            <div className="two-columns">
+              <Field label="检查 URL"><input value={deployment.healthCheck.url || ''} placeholder="https://example.com/health" onChange={(event) => updateHealthCheck({ url: event.target.value })} /></Field>
+              <Field label="预期 HTTP 状态"><input type="number" value={deployment.healthCheck.expectedStatus} onChange={(event) => updateHealthCheck({ expectedStatus: Number(event.target.value) })} /></Field>
+            </div>
+            <div className="two-columns">
+              <Field label="响应关键字（可选，逗号分隔）" hint="响应体必须包含全部关键字（区分大小写）才视为健康"><input value={(deployment.healthCheck.keywords ?? []).join(', ')} placeholder="ok,version" onChange={(event) => { const keywords = event.target.value.split(/[,，]/u).map((item) => item.trim()).filter(Boolean); updateHealthCheck({ keywords: keywords.length ? keywords : undefined }); }} /></Field>
+              <Field label="响应正则（可选）" hint="响应体必须匹配该正则；保存与发布时会校验正则可编译"><input value={deployment.healthCheck.pattern || ''} placeholder={'"status"\\s*:\\s*"ok"'} onChange={(event) => updateHealthCheck({ pattern: event.target.value || undefined })} /></Field>
+            </div>
+            <Field label="额外检查 URL（可选，每行一个）" hint="多个 URL 全部通过才算健康；与上方检查 URL 合并去重后逐个串行校验，任一失败即发布失败"><textarea rows={3} aria-label="额外检查 URL" value={(deployment.healthCheck.urls ?? []).join('\n')} placeholder={'https://example.com/api/health\nhttps://api.example.com/ping'} onChange={(event) => { const urls = event.target.value.split('\n').map((item) => item.trim()).filter(Boolean); updateHealthCheck({ urls: urls.length ? urls : undefined }); }} /></Field>
+          </>}
           <Toggle label="发布前需输入配置名称确认" hint="开启后每次点击发布都要完整输入配置名称才会执行；建议正式环境开启，防止误发。可按环境独立覆盖。" checked={Boolean(deployment.requireDeployConfirm)} onChange={(checked) => { const requireDeployConfirm = checked || undefined; if (deployOverrideActive) updateDeploymentOverrides((overrides) => ({ ...overrides, requireDeployConfirm })); else updateConfig((previous) => ({ ...previous, deployment: { ...previous.deployment, requireDeployConfirm } })); }} />
           <Field label="发布说明（可选）" hint="本次更新内容，例如：更新：1. xxx 2. xxx。会随版本固化，回滚列表里可看到每个版本当时填的说明；按配置和环境自动记忆上次内容">
             {deployEnvironmentOptions.length > 1 && <div className="notes-source-row">
@@ -1492,7 +1707,7 @@ export function App(): JSX.Element {
       </main>
 
       <section className="bottom-grid">
-        <div className="card progress-card"><div className="card-heading"><div><span className="eyebrow">LIVE</span><h2>执行进度</h2></div>{lastDeploy?.status === 'success' && lastDeploy.configId === config.id && config.project.type === 'reactNative' && server.downloadUrl && <button className="button secondary" onClick={() => void openApkQr(server.downloadUrl!)}><Icon name="qr-code" size={13} />APK 下载二维码</button>}{progress && <span className="phase-label">{phaseLabel(progress.phase)}{progress.percent !== undefined ? ` · ${progress.percent}%` : ''}</span>}</div><div className="progress-track" role="progressbar" aria-label="发布进度" aria-valuemin={0} aria-valuemax={100} aria-valuenow={progress?.percent ?? 0}><div className={`progress-value${progress?.phase === 'completed' ? ' is-done' : ''}`} style={{ width: `${progress?.percent || 0}%` }} /></div><div className="log-window" ref={logWindowRef} role="log" aria-label="任务日志" onScroll={(event) => { const element = event.currentTarget; logStickBottomRef.current = element.scrollHeight - element.scrollTop - element.clientHeight < 32; }}>{logs.length ? logs.map((line, index) => {
+        <div className="card progress-card"><div className="card-heading"><div><span className="eyebrow">LIVE</span><h2>执行进度</h2></div>{lastDeploy?.status === 'success' && lastDeploy.configId === config.id && config.project.type === 'reactNative' && server.downloadUrl && <button className="button secondary" onClick={() => void openApkQr(server.downloadUrl!)}><Icon name="qr-code" size={13} />APK 下载二维码</button>}{lastDeploy?.status === 'partialSuccess' && lastDeploy.strategy === 'inplace' && lastDeploy.configId === config.id && <button className="button secondary" title="本次发布健康检查失败且原地解压无法自动回滚；打开回滚弹窗恢复保留的发布包" onClick={() => void openRollbackDialog()}><Icon name="refresh" size={13} />回滚到保留的发布包</button>}{progress && <span className="phase-label">{phaseLabel(progress.phase)}{progress.percent !== undefined ? ` · ${progress.percent}%` : ''}</span>}</div><div className="progress-track" role="progressbar" aria-label="发布进度" aria-valuemin={0} aria-valuemax={100} aria-valuenow={progress?.percent ?? 0}><div className={`progress-value${progress?.phase === 'completed' ? ' is-done' : ''}`} style={{ width: `${progress?.percent || 0}%` }} /></div><div className="log-window" ref={logWindowRef} role="log" aria-label="任务日志" onScroll={(event) => { const element = event.currentTarget; logStickBottomRef.current = element.scrollHeight - element.scrollTop - element.clientHeight < 32; }}>{logs.length ? logs.map((line, index) => {
           const info = parseLogLine(line);
           return <div className={`log-line${info.className}`} key={`${index}-${line}`}>{info.tag && <span className="log-tag">{info.tag}</span>}{info.message}</div>;
         }) : <div className="log-empty"><Icon name="terminal" size={20} /><span>任务日志会显示在这里</span></div>}</div></div>
@@ -1625,13 +1840,17 @@ export function App(): JSX.Element {
             {rollbackDialog.result.mode === 'inplace' && <p className="modal-message">远端为原地解压部署，保留的历史包如下。回滚会把选中的历史包叠加解压回发布目录（同名文件覆盖、旧文件保留，与该策略的发布语义一致）；此过程没有目录快照，若中断可能出现新旧混合状态，请回滚后核对页面。</p>}
             {rollbackDialog.result.mode === 'none' && <p className="modal-message">远端没有保留可回滚的内容（既没有版本目录，也没有历史包）。首次成功发布后这里会显示历史版本。</p>}
             {(rollbackDialog.result.mode === 'versioned' || rollbackDialog.result.mode === 'inplace') && rollbackDialog.result.releases.length > 0 && <div className="rollback-release-list">
-              {rollbackDialog.result.releases.map((release) => <div className="rollback-release" key={release.releaseId}>
+              {(() => {
+                const currentVersionCommit = rollbackDialog.result?.current?.commit?.trim().toLowerCase()
+                  || rollbackDialog.result?.releases.find((release) => release.active)?.commit?.trim().toLowerCase() || '';
+                return rollbackDialog.result.releases.map((release) => <div className="rollback-release" key={release.releaseId}>
                 <div className="rollback-release-body">
                   <div className="rollback-release-main">
                     <span className="commit-hash">{displayReleaseId(release)}</span>
                     {release.active && <span className="rollback-badge">当前版本</span>}
                     {release.commit && <span className="commit-meta">commit {release.commit.slice(0, 8)}</span>}
                     {release.branch && <span className="commit-meta">{release.branch}</span>}
+                    {release.sha256 && <span className="commit-meta" title={release.sha256}>SHA-256 {release.sha256.slice(0, 8)}</span>}
                     {release.mtime && <span className="commit-meta">{new Date(release.mtime * 1000).toLocaleString()}</span>}
                   </div>
                   {release.releaseNotes
@@ -1646,9 +1865,21 @@ export function App(): JSX.Element {
                         <button type="button" className="button danger" disabled={Boolean(rollbackDialog.rollingReleaseId)} onClick={() => void confirmRollback(release.releaseId, release.kind)}>{rollbackDialog.rollingReleaseId === release.releaseId ? '回滚中…' : '确认回滚'}</button>
                         <button type="button" className="button secondary" disabled={Boolean(rollbackDialog.rollingReleaseId)} onClick={() => setRollbackDialog((previous) => previous ? { ...previous, pendingReleaseId: undefined } : previous)}>取消</button>
                       </>
-                      : <button type="button" className="button secondary" disabled={Boolean(rollbackDialog.rollingReleaseId)} onClick={() => setRollbackDialog((previous) => previous ? { ...previous, pendingReleaseId: release.releaseId } : previous)}>切换到此版本</button>}
+                      : <>
+                        {release.commit && currentVersionCommit && release.commit.toLowerCase() !== currentVersionCommit && <button type="button" className="button secondary" disabled={Boolean(rollbackDialog.rollingReleaseId)} title="查看该版本与当前线上版本之间的提交列表（需要本地仓库仍保留这些提交）" onClick={() => void compareReleaseVersions(release.releaseId, release.commit!.toLowerCase(), currentVersionCommit)}>对比提交</button>}
+                        <button type="button" className="button secondary" disabled={Boolean(rollbackDialog.rollingReleaseId)} onClick={() => setRollbackDialog((previous) => previous ? { ...previous, pendingReleaseId: release.releaseId } : previous)}>切换到此版本</button>
+                      </>}
                 </div>
-              </div>)}
+              </div>);
+              })()}
+            </div>}
+            {rollbackDialog.versionDiff && <div className="rollback-diff">
+              <div className="rollback-diff-title">提交对比：{rollbackDialog.versionDiff.releaseId} → 当前版本</div>
+              {rollbackDialog.versionDiff.loading && <div className="loading preview-loading"><span className="loading-spinner" aria-hidden="true" /><span>正在读取提交列表…</span></div>}
+              {rollbackDialog.versionDiff.error && <p className="modal-message preview-error">{rollbackDialog.versionDiff.error}</p>}
+              {rollbackDialog.versionDiff.commits && (rollbackDialog.versionDiff.commits.length
+                ? <ul className="rollback-diff-list">{rollbackDialog.versionDiff.commits.map((commit) => <li key={commit.fullHash}><span className="commit-hash">{commit.shortHash}</span><span className="rollback-diff-subject">{commit.subject}</span><span className="commit-meta">{commit.author}</span></li>)}</ul>
+                : <p className="modal-message">两个版本之间没有提交差异（同一提交重复发布）。</p>)}
             </div>}
             {(rollbackDialog.result.mode === 'versioned' || rollbackDialog.result.mode === 'inplace') && rollbackDialog.result.releases.length === 0 && <p className="modal-message">远端还没有保留任何版本，发布成功后这里会显示历史版本。</p>}
             <div className="action-row modal-actions">

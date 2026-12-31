@@ -1,4 +1,3 @@
-import { describe, expect, it } from 'vitest';
 import type { DeploymentResult } from '../src/shared/config-types';
 import { buildDeployNotificationContent, shouldNotifyDeployResult } from '../src/main/services/deploy-notify-content';
 

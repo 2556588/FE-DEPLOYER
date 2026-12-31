@@ -6,6 +6,8 @@ import type { AppSettings, AppSettingsInput } from '../../shared/update-types';
 export const DEFAULT_APP_SETTINGS: AppSettings = {
   updateFeedUrl: undefined,
   autoCheckUpdates: true,
+  closeToTray: true,
+  launchAtLogin: false,
 };
 
 /** 应用自身设置：独立 JSON，原子写，坏文件回退默认值而不影响启动。 */
@@ -55,5 +57,7 @@ function normalize(value: unknown): AppSettings {
   return {
     updateFeedUrl: rawFeed || undefined,
     autoCheckUpdates: typeof input.autoCheckUpdates === 'boolean' ? input.autoCheckUpdates : DEFAULT_APP_SETTINGS.autoCheckUpdates,
+    closeToTray: typeof input.closeToTray === 'boolean' ? input.closeToTray : DEFAULT_APP_SETTINGS.closeToTray,
+    launchAtLogin: typeof input.launchAtLogin === 'boolean' ? input.launchAtLogin : DEFAULT_APP_SETTINGS.launchAtLogin,
   };
 }

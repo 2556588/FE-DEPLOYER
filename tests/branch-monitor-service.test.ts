@@ -135,6 +135,110 @@ describe('BranchMonitorService', () => {
     }
   });
 
+  it('defers auto publish outside the publish window and publishes once inside it', async () => {
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'fe-deployer-monitor-window-'));
+    const config: StoredDeployConfig = structuredClone(DEFAULT_CONFIG);
+    config.id = 'windowed';
+    config.project.directory = directory;
+    config.source.defaultRef = 'main';
+    config.branchMonitor = { enabled: true, intervalMinutes: 5, autoDeploy: true };
+    const stateFile = path.join(directory, 'monitor-state.json');
+    await fs.writeFile(stateFile, JSON.stringify([{ configId: 'windowed', identity: 'origin\u0000main', checkpointCommit: 'a'.repeat(40) }]));
+    const deployMock = vi.fn(async () => ({ status: 'success' as const }));
+    const notifications: BranchMonitorNotificationEvent[] = [];
+    const service = new BranchMonitorService({
+      stateFile,
+      listConfigs: async () => [config],
+      git: { getRemoteBranchCommit: async () => 'b'.repeat(40), getCommitSummaries: async () => [{ sha: 'bbbbbbb', subject: 'new' }] } as never,
+      deploy: deployMock,
+      onUpdate: () => undefined,
+      onNotify: (event) => notifications.push(event),
+    });
+    // 构造必然不含当前时刻的窗口（现在 +3 小时起，持续 1 小时）与必然覆盖当前时刻的窗口（前后各 1 小时）。
+    const now = new Date();
+    const shiftedHour = (delta: number) => String((now.getHours() + delta + 24) % 24).padStart(2, '0');
+    config.branchMonitor.publishWindow = { start: `${shiftedHour(3)}:05`, end: `${shiftedHour(4)}:05` };
+    try {
+      await service.checkNow('windowed');
+      expect(deployMock).not.toHaveBeenCalled();
+      expect(await service.getHistory('windowed')).toMatchObject([{ outcome: 'windowDeferred' }]);
+      expect((await service.getHistory('windowed'))[0]?.message).toContain('发布窗口');
+      expect(await service.getStatus()).toMatchObject([{ configId: 'windowed', pendingCommit: 'b'.repeat(40) }]);
+      expect(notifications).toHaveLength(1);
+      // 同一待发布提交的第二轮窗口外检查不再重复通知，也不发布。
+      await service.checkNow('windowed');
+      expect(notifications).toHaveLength(1);
+      expect(deployMock).not.toHaveBeenCalled();
+
+      // 窗口覆盖当前时刻后，下一轮检查自动发布并前移检查点。
+      config.branchMonitor.publishWindow = { start: `${shiftedHour(-1)}:05`, end: `${shiftedHour(1)}:05` };
+      await service.checkNow('windowed');
+      expect(deployMock).toHaveBeenCalledTimes(1);
+      const history = await service.getHistory('windowed');
+      expect(history[0]).toMatchObject({ outcome: 'publishSuccess' });
+      expect(await service.getStatus()).toEqual([]);
+    } finally {
+      service.stop();
+      await fs.rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it('filters new commits by subject prefixes and merges later commits while a pending update exists', async () => {
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'fe-deployer-monitor-prefix-'));
+    const config: StoredDeployConfig = structuredClone(DEFAULT_CONFIG);
+    config.id = 'prefixed';
+    config.project.directory = directory;
+    config.source.defaultRef = 'main';
+    config.branchMonitor = { enabled: true, intervalMinutes: 5, autoDeploy: false, subjectPrefixes: ['[deploy]', 'release:'] };
+    let remoteCommit = 'a'.repeat(40);
+    const summaries = new Map<string, { sha: string; subject: string }[]>();
+    const updates: unknown[] = [];
+    const service = new BranchMonitorService({
+      stateFile: path.join(directory, 'monitor-state.json'),
+      listConfigs: async () => [config],
+      git: {
+        getRemoteBranchCommit: async () => remoteCommit,
+        getCommitSummaries: async (_directory: string, _from: string, to: string) => summaries.get(to) ?? [],
+      } as never,
+      deploy: async () => ({ status: 'success' }),
+      onUpdate: (update) => updates.push(update),
+    });
+    try {
+      await service.checkNow('prefixed');
+      expect(updates).toHaveLength(0);
+      // 全部新提交都不匹配前缀：检查点直接前移，不进入待发布流程。
+      remoteCommit = 'b'.repeat(40);
+      summaries.set('b'.repeat(40), [{ sha: 'ccccccc', subject: 'docs: update readme' }]);
+      await service.checkNow('prefixed');
+      let history = await service.getHistory('prefixed');
+      expect(history[0]).toMatchObject({ outcome: 'unchanged', commitCount: 1 });
+      expect(history[0]?.message).toContain('[deploy]');
+      expect(await service.getStatus()).toEqual([]);
+      expect(updates).toHaveLength(0);
+
+      // 命中前缀的新提交进入待发布流程。
+      remoteCommit = 'd'.repeat(40);
+      summaries.set('d'.repeat(40), [{ sha: 'eeeeeee', subject: '[deploy] ship it' }]);
+      await service.checkNow('prefixed');
+      history = await service.getHistory('prefixed');
+      expect(history[0]).toMatchObject({ outcome: 'updateAvailable', commitCount: 1 });
+      expect(updates).toHaveLength(1);
+      expect(await service.getStatus()).toMatchObject([{ configId: 'prefixed', pendingCommit: 'd'.repeat(40), commits: [{ sha: 'eeeeeee', subject: '[deploy] ship it' }] }]);
+
+      // 已有待发布时，不匹配前缀的新提交并入待发布，不被过滤拦截。
+      remoteCommit = 'f'.repeat(40);
+      summaries.set('f'.repeat(40), [{ sha: 'ggggggg', subject: 'docs: typo' }]);
+      await service.checkNow('prefixed');
+      history = await service.getHistory('prefixed');
+      expect(history[0]).toMatchObject({ outcome: 'updateAvailable', commitCount: 1 });
+      expect(updates).toHaveLength(2);
+      expect(await service.getStatus()).toMatchObject([{ configId: 'prefixed', pendingCommit: 'f'.repeat(40), commits: [{ sha: 'ggggggg', subject: 'docs: typo' }] }]);
+    } finally {
+      service.stop();
+      await fs.rm(directory, { recursive: true, force: true });
+    }
+  });
+
   it('records skipped busy checks and removes history with a deleted config', async () => {
     const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'fe-deployer-monitor-busy-'));
     const config: StoredDeployConfig = structuredClone(DEFAULT_CONFIG);

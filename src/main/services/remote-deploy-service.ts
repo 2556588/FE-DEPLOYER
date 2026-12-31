@@ -1,7 +1,7 @@
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import type { ArtifactInfo, DeploymentConfig, HealthCheckConfig, RemoteCurrentDeployment, RemoteReleaseInfo, RemoteReleasesResult, ServerConfig } from '../../shared/config-types';
-import { UserFacingError } from '../../shared/errors';
+import { UserFacingError, errorMessage } from '../../shared/errors';
 import { assertSafeRelativePath, assertSafeRemotePath } from '../../shared/path-utils';
 import type { SshConnection } from './ssh-service';
 import {
@@ -71,6 +71,54 @@ interface CurrentDeploymentPointer {
 }
 
 const CURRENT_POINTER_VERSION = 1;
+
+/** 合并去重健康检查 URL（url + urls，按顺序去重、去空白）；URL 必须是合法 http/https。 */
+export function normalizeHealthCheckUrls(config: HealthCheckConfig): string[] {
+  const candidates = [config.url ?? '', ...(config.urls ?? [])].map((item) => item.trim()).filter(Boolean);
+  const seen = new Set<string>();
+  const urls: string[] = [];
+  for (const candidate of candidates) {
+    let parsed: URL;
+    try {
+      parsed = new URL(candidate);
+    } catch {
+      throw new UserFacingError('health-check-config', `健康检查 URL 无效：${candidate}`);
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      throw new UserFacingError('health-check-config', `健康检查 URL 只允许 HTTP 或 HTTPS：${candidate}`);
+    }
+    if (!seen.has(candidate)) {
+      seen.add(candidate);
+      urls.push(candidate);
+    }
+  }
+  return urls;
+}
+
+/** 编译健康检查响应正则（忽略首尾空白）；空值返回 undefined，非法正则抛 health-check-config。 */
+export function compileHealthCheckPattern(pattern: string | undefined): RegExp | undefined {
+  const source = pattern?.trim();
+  if (!source) return undefined;
+  try {
+    return new RegExp(source, 'u');
+  } catch {
+    throw new UserFacingError('health-check-config', `健康检查响应正则无效：${source}`);
+  }
+}
+
+/** 校验响应体关键字与正则；通过返回 undefined，失败返回描述原因的错误（含重试语义）。 */
+async function checkHealthResponseBody(
+  response: { text(): Promise<string> },
+  config: HealthCheckConfig,
+  regex: RegExp | undefined,
+): Promise<Error | undefined> {
+  if (!config.keywords?.length && !regex) return undefined;
+  const body = await response.text();
+  const missing = (config.keywords ?? []).filter((keyword) => !body.includes(keyword));
+  if (missing.length) return new Error(`响应缺少关键字：${missing.join('、')}`);
+  if (regex && !regex.test(body)) return new Error(`响应未匹配正则：${config.pattern}`);
+  return undefined;
+}
 
 /** 由发布目录推导控制目录：发布与预览必须使用同一约定。 */
 export function resolveControlRootPath(targetPath: string): string {
@@ -430,16 +478,22 @@ export class RemoteDeployService {
   async healthCheck(config: HealthCheckConfig, signal?: AbortSignal): Promise<void> {
     throwIfCancelled(signal);
     if (!config.enabled) return;
-    if (!config.url?.trim()) throw new UserFacingError('health-check-config', '启用健康检查时必须填写 URL');
-    let parsedUrl: URL;
-    try {
-      parsedUrl = new URL(config.url);
-    } catch {
-      throw new UserFacingError('health-check-config', '健康检查 URL 无效');
+    const urls = normalizeHealthCheckUrls(config);
+    if (!urls.length) throw new UserFacingError('health-check-config', '启用健康检查时必须填写 URL');
+    const regex = compileHealthCheckPattern(config.pattern);
+    for (const [index, url] of urls.entries()) {
+      try {
+        await this.checkHealthUrl(url, config, regex, signal);
+      } catch (error) {
+        const detail = errorMessage(error);
+        throw new UserFacingError('health-check-failed', urls.length > 1 ? `健康检查失败（第 ${index + 1} 个 URL：${url}）：${detail}` : detail);
+      }
     }
-    if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
-      throw new UserFacingError('health-check-config', '健康检查 URL 只允许 HTTP 或 HTTPS');
-    }
+  }
+
+  /** 单个 URL 的健康检查：在超时预算内重试，直到状态码、关键字与正则全部通过。 */
+  private async checkHealthUrl(url: string, config: HealthCheckConfig, regex: RegExp | undefined, signal?: AbortSignal): Promise<void> {
+    const parsedUrl = new URL(url);
     const timeoutMs = Math.max(1, config.timeoutMs);
     const deadline = Date.now() + timeoutMs;
     let lastFailure: Error | undefined;
@@ -453,8 +507,13 @@ export class RemoteDeployService {
       try {
         const response = await fetch(parsedUrl, { signal: controller.signal, redirect: 'manual' });
         throwIfCancelled(signal);
-        if (response.status === config.expectedStatus) return;
-        lastFailure = new Error(`健康检查返回 HTTP ${response.status}，预期 ${config.expectedStatus}`);
+        if (response.status === config.expectedStatus) {
+          const bodyFailure = await checkHealthResponseBody(response, config, regex);
+          if (!bodyFailure) return;
+          lastFailure = bodyFailure;
+        } else {
+          lastFailure = new Error(`健康检查返回 HTTP ${response.status}，预期 ${config.expectedStatus}`);
+        }
       } catch (error) {
         if (signal?.aborted) throwIfCancelled(signal);
         if (error instanceof Error && error.name === 'AbortError') {

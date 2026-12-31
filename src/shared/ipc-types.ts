@@ -1,6 +1,7 @@
 import type {
   ConfigSummary,
   DeployPreview,
+  DeployCommit,
   GitRef,
   GitStatus,
   ProjectInspection,
@@ -12,6 +13,8 @@ import type {
   BranchMonitorStatus,
   BranchMonitorCheckRecord,
 } from './config-types';
+import type { DashboardOverview, DashboardRemoteRefreshResult } from './dashboard-types';
+import type { TaskQueueEntry } from './task-queue-types';
 import type {
   AppSettings,
   AppSettingsInput,
@@ -106,6 +109,8 @@ export interface FeDeployerApi {
     remoteReleases(config: PublicDeployConfig, credentials?: RuntimeCredentials, trustUnknownHost?: boolean, environmentId?: string): Promise<RemoteReleasesResult>;
     /** 一键回滚：版本目录原子切换（kind=release）或原地历史包叠加解压（kind=package）。 */
     rollbackTo(config: PublicDeployConfig, credentials: RuntimeCredentials | undefined, trustUnknownHost: boolean | undefined, releaseId: string, kind: 'release' | 'package', environmentId?: string): Promise<{ ok: boolean; message: string }>;
+    /** 版本对比：两个保留版本（完整 40 位 SHA）之间的本地提交列表，纯只读 git log。 */
+    versionDiff(config: PublicDeployConfig, fromCommit: string, toCommit: string): Promise<DeployCommit[]>;
   };
   recovery: {
     list(): Promise<RecoverySession[]>;
@@ -115,6 +120,18 @@ export interface FeDeployerApi {
   };
   history: {
     list(): Promise<DeploymentHistoryRecord[]>;
+  };
+  dashboard: {
+    /** 多配置总览：本地聚合（配置 + 最近发布历史 + 监听状态），不发起网络请求。 */
+    overview(): Promise<DashboardOverview>;
+    /** 串行刷新各环境线上版本（只读 SSH）；逐环境经 onRemoteProgress 回报。 */
+    refreshRemote(): Promise<DashboardRemoteRefreshResult[]>;
+    onRemoteProgress(listener: (result: DashboardRemoteRefreshResult) => void): () => void;
+  };
+  taskQueue: {
+    /** 全局任务面板：手动/监听发布的运行与最近结果（内存态，最新优先）。 */
+    list(): Promise<TaskQueueEntry[]>;
+    onUpdated(listener: (entries: TaskQueueEntry[]) => void): () => void;
   };
   appSettings: {
     get(): Promise<AppSettings>;

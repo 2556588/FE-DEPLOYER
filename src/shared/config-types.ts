@@ -106,6 +106,12 @@ export interface HealthCheckConfig {
   url?: string;
   timeoutMs: number;
   expectedStatus: number;
+  /** 响应体必须包含的全部关键字（区分大小写的子串匹配）。 */
+  keywords?: string[];
+  /** 响应体必须匹配的正则表达式（保存/发布时校验可编译）。 */
+  pattern?: string;
+  /** 额外检查的 URL（与 url 合并去重；全部通过才算健康）。 */
+  urls?: string[];
 }
 
 export interface DeploymentConfig {
@@ -126,6 +132,10 @@ export interface BranchMonitorConfig {
   autoDeploy: boolean;
   /** 发现更新后要发布的目标环境 id 列表（含 'default'）；缺省/为空时回退为 ['default']。 */
   environmentIds?: string[];
+  /** 自动发布窗口（本机时间 HH:mm，支持跨零点）；autoDeploy 在窗口外命中更新时延迟到窗口起点发布。 */
+  publishWindow?: { start: string; end: string };
+  /** 触发门槛（可选）：新提交说明以这些前缀之一开头才进入待发布流程；缺省时所有新提交都触发。 */
+  subjectPrefixes?: string[];
 }
 
 export interface BranchMonitorTargetEnvironment {
@@ -154,7 +164,7 @@ export interface BranchMonitorCheckRecord {
   branch: string;
   remoteCommit?: string;
   checkpointCommit?: string;
-  outcome: 'baseline' | 'unchanged' | 'updateAvailable' | 'publishSuccess' | 'publishFailed' | 'checkFailed' | 'skippedBusy' | 'invalidTarget';
+  outcome: 'baseline' | 'unchanged' | 'updateAvailable' | 'publishSuccess' | 'publishFailed' | 'checkFailed' | 'skippedBusy' | 'invalidTarget' | 'windowDeferred';
   commitCount?: number;
   /** 当次检查发现的新提交（最多保存 20 条；旧记录可能没有该字段）。 */
   commits?: Array<{ sha: string; subject: string }>;
@@ -347,6 +357,8 @@ export interface DeploymentResult {
   /** 本次发布使用的环境（单配置多环境）；默认环境为空。 */
   environmentId?: string;
   environmentName?: string;
+  /** 本次发布实际使用的远端策略（用于 inplace 失败后提示手工回滚保留包）。 */
+  strategy?: DeploymentStrategy;
   artifact?: ArtifactInfo;
   branch?: string;
   commit?: string;

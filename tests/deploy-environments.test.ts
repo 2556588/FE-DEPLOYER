@@ -1,10 +1,11 @@
-import { describe, expect, it } from 'vitest';
 import { cloneConfig, DEFAULT_CONFIG } from '../src/shared/config-schema';
 import {
+  isInPublishWindow,
   listEnvironments,
   listMonitorEnvironmentOptions,
   matchesExcludePattern,
   normalizeAndValidateBranchMonitor,
+  parsePublishWindowMinutes,
   resolveEnvironment,
   validateEnvironmentDefinitions,
   validateExcludeFiles,
@@ -180,5 +181,47 @@ describe('branch monitor environment targets', () => {
     noBranch.source.defaultRef = '';
     noBranch.branchMonitor = { enabled: true, intervalMinutes: 5, autoDeploy: false, environmentIds: ['default'] };
     expect(() => normalizeAndValidateBranchMonitor(noBranch)).toThrow(/目标分支/);
+  });
+
+  it('rejects an invalid publish window even when monitoring is disabled', () => {
+    const config = monitorConfig();
+    config.branchMonitor = { enabled: false, intervalMinutes: 5, autoDeploy: false, publishWindow: { start: '22:00', end: '22:00' } };
+    expect(() => normalizeAndValidateBranchMonitor(config)).toThrow(/发布窗口/);
+
+    const malformed = monitorConfig();
+    malformed.branchMonitor = { enabled: true, intervalMinutes: 5, autoDeploy: true, publishWindow: { start: '8:00', end: '22:00' } };
+    expect(() => normalizeAndValidateBranchMonitor(malformed)).toThrow(/发布窗口/);
+
+    const valid = monitorConfig();
+    valid.branchMonitor = { enabled: true, intervalMinutes: 5, autoDeploy: true, publishWindow: { start: '22:00', end: '08:00' } };
+    valid.branchMonitor.environmentIds = ['default'];
+    expect(() => normalizeAndValidateBranchMonitor(valid)).not.toThrow();
+  });
+});
+
+describe('发布窗口判定', () => {
+  const at = (hours: number, minutes: number) => new Date(2026, 11, 31, hours, minutes);
+
+  it('parses HH:mm into minutes of the day', () => {
+    expect(parsePublishWindowMinutes('08:30')).toBe(510);
+    expect(parsePublishWindowMinutes(' 22:00 ')).toBe(1320);
+    expect(parsePublishWindowMinutes('24:00')).toBeUndefined();
+    expect(parsePublishWindowMinutes('7:30')).toBeUndefined();
+    expect(parsePublishWindowMinutes('ab:cd')).toBeUndefined();
+  });
+
+  it('treats malformed or identical bounds as an all-day window', () => {
+    expect(isInPublishWindow({ start: 'bad', end: '08:00' }, at(10, 0))).toBe(true);
+    expect(isInPublishWindow({ start: '08:00', end: '08:00' }, at(23, 0))).toBe(true);
+  });
+
+  it('supports normal and overnight windows with an exclusive end', () => {
+    expect(isInPublishWindow({ start: '09:00', end: '18:00' }, at(9, 0))).toBe(true);
+    expect(isInPublishWindow({ start: '09:00', end: '18:00' }, at(17, 59))).toBe(true);
+    expect(isInPublishWindow({ start: '09:00', end: '18:00' }, at(18, 0))).toBe(false);
+    expect(isInPublishWindow({ start: '09:00', end: '18:00' }, at(8, 59))).toBe(false);
+    expect(isInPublishWindow({ start: '22:00', end: '08:00' }, at(23, 30))).toBe(true);
+    expect(isInPublishWindow({ start: '22:00', end: '08:00' }, at(3, 0))).toBe(true);
+    expect(isInPublishWindow({ start: '22:00', end: '08:00' }, at(12, 0))).toBe(false);
   });
 });

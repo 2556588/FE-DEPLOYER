@@ -22,15 +22,17 @@ describe('AppSettingsService', () => {
     try {
       const file = path.join(root, 'nested', 'app-settings.json');
       const service = new AppSettingsService(file);
-      const saved = await service.save({ updateFeedUrl: ' https://example.com/releases/latest/download ', autoCheckUpdates: false });
-      expect(saved).toEqual({ updateFeedUrl: 'https://example.com/releases/latest/download', autoCheckUpdates: false });
+      const saved = await service.save({ updateFeedUrl: ' https://example.com/releases/latest/download ', autoCheckUpdates: false, closeToTray: false, launchAtLogin: true });
+      expect(saved).toEqual({ updateFeedUrl: 'https://example.com/releases/latest/download', autoCheckUpdates: false, closeToTray: false, launchAtLogin: true });
       expect(await service.get()).toEqual(saved);
       const entries = await fs.readdir(path.dirname(file));
       expect(entries.filter((item) => item.endsWith('.tmp'))).toHaveLength(0);
 
-      // 空字符串清空 feed（关闭更新），autoCheckUpdates 缺省时回退默认。
-      expect(await service.save({ updateFeedUrl: '', autoCheckUpdates: undefined as unknown as boolean }))
-        .toEqual({ updateFeedUrl: undefined, autoCheckUpdates: true });
+      // 空字符串清空 feed（关闭更新）；布尔开关缺省/非法时回退默认（托盘驻留默认开，自启默认关）。
+      expect(await service.save({ updateFeedUrl: '', autoCheckUpdates: undefined as unknown as boolean, closeToTray: undefined as unknown as boolean, launchAtLogin: undefined as unknown as boolean }))
+        .toEqual({ updateFeedUrl: undefined, autoCheckUpdates: true, closeToTray: true, launchAtLogin: false });
+      expect(await service.save({ updateFeedUrl: '', autoCheckUpdates: true, closeToTray: undefined as unknown as boolean, launchAtLogin: 'yes' as unknown as boolean }))
+        .toEqual({ updateFeedUrl: undefined, autoCheckUpdates: true, closeToTray: true, launchAtLogin: false });
     } finally {
       await fs.rm(root, { recursive: true, force: true });
     }
@@ -40,9 +42,9 @@ describe('AppSettingsService', () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'fe-deployer-app-settings-'));
     try {
       const service = new AppSettingsService(path.join(root, 'app-settings.json'));
-      await expect(service.save({ updateFeedUrl: 'file:///C:/releases', autoCheckUpdates: true }))
+      await expect(service.save({ updateFeedUrl: 'file:///C:/releases', autoCheckUpdates: true, closeToTray: true, launchAtLogin: false }))
         .rejects.toMatchObject({ code: 'update-feed-invalid' });
-      await expect(service.save({ updateFeedUrl: 'not-a-url', autoCheckUpdates: true }))
+      await expect(service.save({ updateFeedUrl: 'not-a-url', autoCheckUpdates: true, closeToTray: true, launchAtLogin: false }))
         .rejects.toBeInstanceOf(UserFacingError);
     } finally {
       await fs.rm(root, { recursive: true, force: true });

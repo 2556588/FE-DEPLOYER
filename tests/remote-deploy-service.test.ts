@@ -683,6 +683,120 @@ describe('RemoteDeployService health checks', () => {
   });
 });
 
+describe('RemoteDeployService enhanced health checks', () => {
+  const baseConfig = { enabled: true, url: 'https://a.invalid/health', timeoutMs: 800, expectedStatus: 200 };
+
+  function jsonResponse(body: string, status = 200) {
+    return { status, text: async () => body };
+  }
+
+  it('passes when the body contains all keywords and matches the pattern', async () => {
+    const fetched: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: URL) => {
+      fetched.push(String(input));
+      return jsonResponse('{"status":"ok","version":"9.9"}');
+    }));
+    try {
+      await expect(new RemoteDeployService().healthCheck({
+        ...baseConfig,
+        keywords: ['ok', '9.9'],
+        pattern: '"status"\\s*:\\s*"ok"',
+      })).resolves.toBeUndefined();
+      expect(fetched).toEqual(['https://a.invalid/health']);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('retries and finally reports the missing keyword', async () => {
+    let attempts = 0;
+    vi.stubGlobal('fetch', vi.fn(async () => {
+      attempts += 1;
+      return jsonResponse('{"status":"starting"}');
+    }));
+    try {
+      await expect(new RemoteDeployService().healthCheck({
+        ...baseConfig,
+        keywords: ['ready'],
+      })).rejects.toThrow('响应缺少关键字：ready');
+      expect(attempts).toBeGreaterThan(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('reports a pattern mismatch with the configured source', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => jsonResponse('{"status":"bad"}')));
+    try {
+      await expect(new RemoteDeployService().healthCheck({
+        ...baseConfig,
+        pattern: '"status"\\s*:\\s*"ok"',
+        timeoutMs: 20,
+      })).rejects.toThrow('响应未匹配正则');
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('checks every merged URL in order and identifies the failing one', async () => {
+    const fetched: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: URL) => {
+      fetched.push(String(input));
+      return String(input).includes('b.invalid') ? jsonResponse('boom', 500) : jsonResponse('fine');
+    }));
+    try {
+      await expect(new RemoteDeployService().healthCheck({
+        ...baseConfig,
+        urls: ['https://b.invalid/health', 'https://a.invalid/health'],
+      })).rejects.toThrow(/b\.invalid/);
+      // 首个 URL 立即通过；失败 URL 在预算内重试，全部落在第二个 URL 上。
+      expect(fetched[0]).toBe('https://a.invalid/health');
+      expect(fetched.length).toBeGreaterThan(1);
+      expect(fetched.slice(1).every((item) => item === 'https://b.invalid/health')).toBe(true);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('deduplicates repeated URLs before requesting them', async () => {
+    const fetched: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: URL) => {
+      fetched.push(String(input));
+      return jsonResponse('ok');
+    }));
+    try {
+      await new RemoteDeployService().healthCheck({
+        ...baseConfig,
+        url: ' https://a.invalid/health ',
+        urls: ['https://a.invalid/health', 'https://b.invalid/ping'],
+      });
+      expect(fetched).toEqual(['https://a.invalid/health', 'https://b.invalid/ping']);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('rejects invalid extra URLs and uncompilable patterns before any request', async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      await expect(new RemoteDeployService().healthCheck({
+        ...baseConfig,
+        urls: ['notaurl'],
+        timeoutMs: 20,
+      })).rejects.toMatchObject({ code: 'health-check-config' });
+      await expect(new RemoteDeployService().healthCheck({
+        ...baseConfig,
+        pattern: '([unbalanced',
+        timeoutMs: 20,
+      })).rejects.toMatchObject({ code: 'health-check-config' });
+      expect(fetchMock).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
+
 describe('RemoteDeployService current deployment pointer', () => {
   const fakeConnection = (respond: (command: string) => { code: number; stdout: string; stderr: string }, onWriteFile?: (path: string, content: string) => void): SshConnection => ({
     fingerprint: 'SHA256:test',

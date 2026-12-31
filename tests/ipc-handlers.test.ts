@@ -269,8 +269,8 @@ describe('IPC 发布/保存通道', () => {
 describe('IPC 通道注册与参数校验', () => {
   it('注册全部预期通道且不重复注册', () => {
     register({});
-    expect(harness.registered).toHaveLength(32);
-    expect([...new Set(harness.registered)]).toHaveLength(32);
+    expect(harness.registered).toHaveLength(36);
+    expect([...new Set(harness.registered)]).toHaveLength(36);
     expect([...harness.handlers.keys()].sort()).toEqual([
       'app-settings:get',
       'app-settings:save',
@@ -286,11 +286,14 @@ describe('IPC 通道注册与参数校验', () => {
       'config:list',
       'config:load',
       'config:save',
+      'dashboard:overview',
+      'dashboard:refresh-remote',
       'deploy:cancel',
       'deploy:preview',
       'deploy:remote-releases',
       'deploy:remote-rollback',
       'deploy:start',
+      'deploy:version-diff',
       'dialog:choose-directory',
       'dialog:choose-file',
       'git:refs',
@@ -301,10 +304,16 @@ describe('IPC 通道注册与参数校验', () => {
       'recovery:list',
       'recovery:restore',
       'ssh:test',
+      'task-queue:list',
       'update:check',
       'update:get-status',
       'update:install',
     ]);
+  });
+
+  it('task-queue:list 在未注入服务时返回空数组', async () => {
+    register({});
+    await expect(invoke('task-queue:list')).resolves.toEqual([]);
   });
 
   it('无参数通道拒绝多余参数，且不会调用依赖', async () => {
@@ -365,9 +374,42 @@ describe('IPC 通道注册与参数校验', () => {
     const recovery = { listActive: vi.fn(async () => []) };
     register({ recovery: recovery as unknown as IpcDependencies['recovery'] });
     await expect(invoke('update:get-status')).rejects.toMatchObject({ code: 'update-unavailable' });
-    await expect(invoke('app-settings:get')).resolves.toMatchObject({ autoCheckUpdates: true });
+    await expect(invoke('app-settings:get')).resolves.toMatchObject({ autoCheckUpdates: true, closeToTray: true, launchAtLogin: false });
     await expect(invoke('history:list')).resolves.toEqual([]);
     await expect(invoke('branch-monitor:status')).resolves.toEqual([]);
     await expect(invoke('recovery:list')).resolves.toEqual([]);
+    await expect(invoke('dashboard:overview')).resolves.toBeUndefined();
+    await expect(invoke('dashboard:refresh-remote')).resolves.toEqual([]);
+  });
+
+  it('dashboard:refresh-remote 逐环境回报进度事件并聚合返回结果', async () => {
+    const results = [
+      { configId: 'demo', environmentId: 'default', status: 'checking' },
+      { configId: 'demo', environmentId: 'default', status: 'ok', current: { releaseId: 'r1', commit: 'a'.repeat(40) } },
+      { configId: 'demo', environmentId: 'staging', status: 'checking' },
+      { configId: 'demo', environmentId: 'staging', status: 'error', error: '尚未保存主机指纹' },
+    ];
+    const dashboard = { refreshRemote: vi.fn(async (onProgress: (item: unknown) => void) => {
+      for (const item of results) onProgress(item);
+      return results.filter((item) => item.status !== 'checking');
+    }) };
+    register({ dashboard: dashboard as unknown as IpcDependencies['dashboard'] });
+    await expect(invoke('dashboard:refresh-remote')).resolves.toEqual(results.filter((item) => item.status !== 'checking'));
+    const sent = harness.windows[0]!.webContents.send.mock.calls.map(([channel, payload]) => [channel, payload]);
+    expect(sent.filter(([channel]) => channel === 'dashboard:remote-progress')).toEqual([
+      ['dashboard:remote-progress', results[0]],
+      ['dashboard:remote-progress', results[1]],
+      ['dashboard:remote-progress', results[2]],
+      ['dashboard:remote-progress', results[3]],
+    ]);
+  });
+
+  it('app-settings:save 保存后同步托盘驻留与开机自启开关', async () => {
+    const onCloseToTrayChanged = vi.fn();
+    const applyLaunchAtLogin = vi.fn();
+    register({ onCloseToTrayChanged, applyLaunchAtLogin });
+    await invoke('app-settings:save', { autoCheckUpdates: false, closeToTray: false, launchAtLogin: true });
+    expect(onCloseToTrayChanged).toHaveBeenCalledWith(false);
+    expect(applyLaunchAtLogin).toHaveBeenCalledWith(true);
   });
 });

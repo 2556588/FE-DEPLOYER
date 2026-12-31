@@ -153,6 +153,12 @@ export const rollbackArgsSchema = z.tuple([
   z.enum(['release', 'package']),
   environmentIdSchema.optional(),
 ]);
+/** 版本对比：config + 两个完整 40 位提交 SHA（from=旧版本，to=新版本），纯本地 git log。 */
+export const versionDiffArgsSchema = z.tuple([
+  publicDeployConfigSchema,
+  z.string().regex(/^[0-9a-fA-F]{40}$/u),
+  z.string().regex(/^[0-9a-fA-F]{40}$/u),
+]);
 export const deployStartArgsSchema = z.tuple([
   z.object({
     config: publicDeployConfigSchema,
@@ -169,10 +175,12 @@ export const deployStartArgsSchema = z.tuple([
 ]);
 export const defaultPathArgsSchema = z.tuple([pathSchema.optional()]);
 
-/** 应用自身设置：更新源与自动检查开关（字段可选，未传的沿用默认值）。 */
+/** 应用自身设置：更新源、自动检查、托盘与开机自启开关（字段可选，未传的沿用默认值）。 */
 export const appSettingsInputSchema = z.object({
   updateFeedUrl: z.string().max(4096).optional(),
   autoCheckUpdates: z.boolean().optional(),
+  closeToTray: z.boolean().optional(),
+  launchAtLogin: z.boolean().optional(),
 }).strict();
 export const appSettingsSaveArgsSchema = z.tuple([appSettingsInputSchema]);
 

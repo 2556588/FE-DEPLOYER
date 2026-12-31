@@ -12,6 +12,8 @@ export function AppSettingsModal({ settings, status, onSave, onCheck, onInstall,
 }): JSX.Element {
   const [feedUrl, setFeedUrl] = useState(settings.updateFeedUrl || '');
   const [autoCheckUpdates, setAutoCheckUpdates] = useState(settings.autoCheckUpdates);
+  const [closeToTray, setCloseToTray] = useState(settings.closeToTray !== false);
+  const [launchAtLogin, setLaunchAtLogin] = useState(settings.launchAtLogin === true);
   const [message, setMessage] = useState('');
 
   return <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }} onKeyDown={(event) => { if (event.key === 'Escape') onClose(); }}>
@@ -33,10 +35,18 @@ export function AppSettingsModal({ settings, status, onSave, onCheck, onInstall,
         <input type="checkbox" checked={autoCheckUpdates} onChange={(event) => setAutoCheckUpdates(event.target.checked)} />
         <span>启动后自动检查更新（延迟 30 秒，静默执行）</span>
       </label>
+      <label className="checkbox-row settings-checkbox">
+        <input type="checkbox" checked={closeToTray} onChange={(event) => setCloseToTray(event.target.checked)} />
+        <span>关闭窗口时最小化到系统托盘（分支监听、系统通知继续运行）</span>
+      </label>
+      <label className="checkbox-row settings-checkbox">
+        <input type="checkbox" checked={launchAtLogin} onChange={(event) => setLaunchAtLogin(event.target.checked)} />
+        <span>开机自启动（仅对安装版生效）</span>
+      </label>
       <div className="action-row modal-actions">
         <button type="button" className="button secondary" onClick={() => {
           setMessage('');
-          void Promise.resolve(onSave({ updateFeedUrl: feedUrl.trim() || undefined, autoCheckUpdates }))
+          void Promise.resolve(onSave({ updateFeedUrl: feedUrl.trim() || undefined, autoCheckUpdates, closeToTray, launchAtLogin }))
             .then(() => setMessage('设置已保存'))
             .catch((error: unknown) => setMessage(error instanceof Error ? error.message : String(error)));
         }}>

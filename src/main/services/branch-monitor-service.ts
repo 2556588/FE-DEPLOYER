@@ -7,7 +7,7 @@ import type {
   BranchMonitorTargetEnvironment,
   StoredDeployConfig,
 } from '../../shared/config-types';
-import { DEFAULT_ENVIRONMENT_ID, listMonitorEnvironmentOptions } from '../../shared/deploy-environments';
+import { DEFAULT_ENVIRONMENT_ID, isInPublishWindow, listMonitorEnvironmentOptions } from '../../shared/deploy-environments';
 import { GitCommandError, UserFacingError } from '../../shared/errors';
 
 export interface BranchMonitorUpdate {
@@ -237,7 +237,11 @@ export class BranchMonitorService {
       } else if (state.checkpointCommit !== remoteCommit) {
         const commits = await this.options.git.getCommitSummaries(config.project.directory, state.checkpointCommit, remoteCommit);
         commitCount = commits.length;
-        if (commits.length) {
+        // 提交说明前缀过滤（触发门槛）：新提交命中任一前缀、或已有待发布提交时才进入发布流程；
+        // 全部不匹配且无待发布时直接前移检查点，避免每轮重复提示同一批不相关提交。
+        const prefixes = (config.branchMonitor.subjectPrefixes ?? []).map((item) => item.trim()).filter(Boolean);
+        const hasMatchingCommit = !prefixes.length || commits.some((commit) => prefixes.some((prefix) => commit.subject.startsWith(prefix)));
+        if (commits.length && (hasMatchingCommit || state.pendingCommit)) {
           checkCommits = capHistoryCommits(commits);
           const isNewPendingCommit = state.pendingCommit !== remoteCommit;
           const wasIgnoredCommit = state.ignoredPromptCommit === remoteCommit;
@@ -249,7 +253,28 @@ export class BranchMonitorService {
           this.checkpoints.set(configId, state);
           await this.saveState();
           const requireDeployConfirm = targets.some((target) => target.requiresDeployConfirm);
-          if (config.branchMonitor.autoDeploy && !requireDeployConfirm) {
+          const autoDeployable = config.branchMonitor.autoDeploy && !requireDeployConfirm;
+          const publishWindow = config.branchMonitor.publishWindow;
+          if (autoDeployable && publishWindow && !isInPublishWindow(publishWindow, new Date())) {
+            // 窗口外自动发布：保留待发布状态，窗口起点后的下一轮检查（60 秒轮询）自动接续。
+            checkOutcome = 'windowDeferred';
+            recordMessage = `存在待发布提交，当前不在自动发布窗口（${publishWindow.start}–${publishWindow.end}），窗口起点自动发布`;
+            if (isNewPendingCommit) {
+              try {
+                this.options.onNotify?.({
+                  kind: 'updateAvailable',
+                  trigger: 'auto',
+                  configId: config.id,
+                  configName: config.displayName,
+                  branch: config.source.defaultRef,
+                  pendingCommit: remoteCommit,
+                  commits: checkCommits,
+                  commitCount: commitCount ?? commits.length,
+                  environments: targets,
+                });
+              } catch { /* 系统通知失败不应影响监听检查 */ }
+            }
+          } else if (autoDeployable) {
             publishAttempted = true;
             pendingCommitForNotify = remoteCommit;
             try {
@@ -294,6 +319,13 @@ export class BranchMonitorService {
             checkOutcome = 'updateAvailable';
             recordMessage = '存在待发布提交';
           }
+        } else if (commits.length) {
+          // 全部新提交都不匹配前缀且没有待发布：前移检查点，不进入发布流程。
+          state.checkpointCommit = remoteCommit;
+          state.pendingCommit = undefined;
+          state.commits = undefined;
+          checkOutcome = 'unchanged';
+          recordMessage = `发现 ${commits.length} 条新提交，但都不匹配监听前缀过滤（${prefixes.join('、')}），不触发发布`;
         } else {
           state.checkpointCommit = remoteCommit;
           state.pendingCommit = undefined;

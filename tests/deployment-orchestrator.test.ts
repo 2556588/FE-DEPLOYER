@@ -43,6 +43,27 @@ describe('DeploymentOrchestrator', () => {
     })).toThrow('autoStash');
   });
 
+  it('validates enhanced health check configuration before deployment', () => {
+    const config: StoredDeployConfig = {
+      ...structuredClone(DEFAULT_CONFIG),
+      project: { ...structuredClone(DEFAULT_CONFIG.project), directory: 'C:/projects/demo' },
+      server: { ...structuredClone(DEFAULT_CONFIG.server), host: 'host', username: 'deploy', remotePath: '/srv/app' },
+      deployment: {
+        ...structuredClone(DEFAULT_CONFIG.deployment),
+        healthCheck: { enabled: true, url: 'https://a.invalid/health', timeoutMs: 1000, expectedStatus: 200, pattern: '([unbalanced' },
+      },
+    };
+    expect(() => validateConfig(config)).toThrow('正则无效');
+    expect(() => validateConfig({
+      ...config,
+      deployment: { ...config.deployment, healthCheck: { ...config.deployment.healthCheck, pattern: '"ok"', urls: ['notaurl'] } },
+    })).toThrow('URL 无效');
+    expect(() => validateConfig({
+      ...config,
+      deployment: { ...config.deployment, healthCheck: { ...config.deployment.healthCheck, pattern: '"ok"', urls: ['https://b.invalid/ping'] } },
+    })).not.toThrow();
+  });
+
   it('prepares the remote release while local restoration is still running', async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'fe-deployer-orchestrator-parallel-'));
     const projectDirectory = path.join(root, 'project');

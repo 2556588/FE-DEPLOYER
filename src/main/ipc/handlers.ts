@@ -30,6 +30,11 @@ import { DeploymentHistoryService } from '../services/deployment-history';
 import { AppSettingsService, DEFAULT_APP_SETTINGS } from '../services/app-settings';
 import { UpdateService } from '../services/update-service';
 import { BranchMonitorService } from '../services/branch-monitor-service';
+import { DashboardService } from '../services/dashboard-service';
+import { TaskQueueService } from '../services/task-queue-service';
+
+import type { DashboardRemoteRefreshResult } from '../../shared/dashboard-types';
+import type { TaskQueueEntry } from '../../shared/task-queue-types';
 import { buildDeployNotificationContent, shouldNotifyDeployResult } from '../services/deploy-notify-content';
 import { defaultResourceLockService, type ResourceLockService } from '../services/resource-lock';
 import { isAllowedRendererNavigation } from '../navigation-policy';
@@ -52,6 +57,7 @@ import {
   saveArgsSchema,
   sshPreviewArgsSchema,
   sshTestArgsSchema,
+  versionDiffArgsSchema,
 } from './schemas';
 
 export interface IpcDependencies {
@@ -68,8 +74,16 @@ export interface IpcDependencies {
   appSettings?: AppSettingsService;
   updateService?: UpdateService;
   branchMonitor?: BranchMonitorService;
+  /** 发布总览聚合服务（可选，测试环境可缺省）。 */
+  dashboard?: DashboardService;
+  /** 全局任务面板（可选，测试环境可缺省）：记录每次手动发布的运行与结果。 */
+  taskQueue?: TaskQueueService;
   /** 监听待处理状态变化后刷新任务栏角标/闪烁（由主进程注入）。 */
   refreshUpdateIndicator?: () => void | Promise<void>;
+  /** 保存应用设置后注册/注销开机自启（由主进程注入；仅 Windows 安装版实际生效）。 */
+  applyLaunchAtLogin?: (enabled: boolean) => void;
+  /** 托盘驻留开关变化后同步窗口关闭行为（由主进程注入）。 */
+  onCloseToTrayChanged?: (enabled: boolean) => void;
   rendererEntry: string;
 }
 
@@ -81,7 +95,16 @@ export function registerIpcHandlers(dependencies: IpcDependencies): void {
     schema: Parameters<typeof parseIpcArgs>[0],
     handler: (args: unknown[]) => unknown,
   ): void => guardedHandle(channel, schema, handler, dependencies.rendererEntry);
+  /** 把 DeploymentResult 的状态映射为任务面板状态并结束对应条目。 */
+  const finishTaskQueue = (entry: TaskQueueEntry | undefined, status: DeploymentResult['status'], message: string | undefined): void => {
+    if (!entry || !dependencies.taskQueue) return;
+    const queueStatus: TaskQueueEntry['status'] = status === 'success'
+      ? 'success'
+      : status === 'uncertain' ? 'uncertain' : status === 'cancelled' ? 'cancelled' : 'failed';
+    dependencies.taskQueue.finish(entry.id, { status: queueStatus, message });
+  };
 
+  handle('task-queue:list', noArgsSchema, () => dependencies.taskQueue?.list() ?? []);
   handle('config:list', noArgsSchema, () => dependencies.registry.list());
   handle('branch-monitor:status', noArgsSchema, () => dependencies.branchMonitor?.getStatus() ?? []);
   handle('branch-monitor:history', idArgsSchema, async (args) => dependencies.branchMonitor?.getHistory(args[0] as string) ?? []);
@@ -160,6 +183,7 @@ export function registerIpcHandlers(dependencies: IpcDependencies): void {
     if (activeController) throw new UserFacingError('deploy-active', '已有发布任务正在执行');
     const controller = new AbortController();
     activeController = controller;
+    let queueEntry: TaskQueueEntry | undefined;
     try {
       const environmentIds = request.environmentIds?.length
         ? [...new Set(request.environmentIds)]
@@ -167,6 +191,12 @@ export function registerIpcHandlers(dependencies: IpcDependencies): void {
       // 多环境串行发布：同一项目的资源锁不支持并发，失败后继续剩余环境，最后聚合结果。
       const multiEnvironment = environmentIds.length > 1;
       const environmentNames = await loadEnvironmentNames(dependencies, request.config);
+      queueEntry = dependencies.taskQueue?.start({
+        kind: 'manual',
+        configId: request.config.id,
+        configName: request.config.displayName,
+        environmentNames: environmentIds.map((id) => environmentNames.get(id) || id),
+      });
       const existing = await loadExisting(dependencies.registry, request.config.id);
       const credentialOwner = request.environmentId || 'default';
       const results: DeploymentResult[] = [];
@@ -237,14 +267,22 @@ export function registerIpcHandlers(dependencies: IpcDependencies): void {
       if (!multiEnvironment) {
         const single = results[0];
         if (!single) throw new UserFacingError('deploy-cancelled', '发布任务未执行');
+        finishTaskQueue(queueEntry, single.status, single.message);
         await syncBranchMonitorAfterManualDeploy(dependencies, request.config.id, [single]);
         notifyDeployOutcome(single);
         return single;
       }
       const aggregate = aggregateDeployResults(results, environmentIds, environmentNames, request, controller.signal.aborted);
+      finishTaskQueue(queueEntry, aggregate.status, aggregate.message);
       await syncBranchMonitorAfterManualDeploy(dependencies, request.config.id, aggregate.environmentResults ?? results);
       notifyDeployOutcome(aggregate);
       return aggregate;
+    } catch (error) {
+      if (queueEntry && dependencies.taskQueue) {
+        const cancelled = error instanceof UserFacingError && (error.code === 'deploy-cancelled' || error.code === 'cancelled');
+        dependencies.taskQueue.finish(queueEntry.id, { status: cancelled ? 'cancelled' : 'failed', message: errorMessage(error) });
+      }
+      throw error;
     } finally {
       if (activeController === controller) activeController = undefined;
     }
@@ -264,6 +302,12 @@ export function registerIpcHandlers(dependencies: IpcDependencies): void {
     const resolved = resolveRuntimeEnvironment(stored, environmentId);
     const resolvedCredentials = await resolveCredentials(resolved.runtime, credentials, secretStorage);
     return previewDeployment(dependencies, resolved.runtime, resolvedCredentials, { trustUnknownHost });
+  });
+
+  // 版本对比：两个远端保留版本之间的本地提交列表（纯 git log，只读）。SHA 格式由 schema 校验。
+  handle('deploy:version-diff', versionDiffArgsSchema, async (args) => {
+    const [config, fromCommit, toCommit] = args as [PublicDeployConfig, string, string];
+    return dependencies.git.listCommits(config.project.directory, fromCommit.toLowerCase(), toCommit.toLowerCase());
   });
 
   // 一键回滚数据源：列出远端保留的历史版本（只读），并用本地发布历史按 SHA 回填提交/说明。
@@ -318,6 +362,16 @@ export function registerIpcHandlers(dependencies: IpcDependencies): void {
   handle('recovery:discard', idArgsSchema, async (args) => discardSession(args[0] as string, dependencies));
   handle('history:list', noArgsSchema, () => dependencies.history?.list() || Promise.resolve([]));
 
+  // 发布总览：本地聚合（配置 + 历史 + 监听状态）；线上版本需显式刷新（只读 SSH，逐环境回报）。
+  handle('dashboard:overview', noArgsSchema, async () => dependencies.dashboard?.getOverview());
+  handle('dashboard:refresh-remote', noArgsSchema, async () => {
+    if (!dependencies.dashboard) return [] as DashboardRemoteRefreshResult[];
+    const sendProgress = (result: DashboardRemoteRefreshResult): void => {
+      for (const window of BrowserWindow.getAllWindows()) window.webContents.send('dashboard:remote-progress', result);
+    };
+    return dependencies.dashboard.refreshRemote(sendProgress);
+  });
+
   // 发布任务状态供更新服务判断：更新重启不能打断正在执行的构建/上传。
   dependencies.updateService?.setDeployActiveGetter(() => Boolean(activeController));
   dependencies.updateService?.subscribe((status) => {
@@ -332,7 +386,14 @@ export function registerIpcHandlers(dependencies: IpcDependencies): void {
     const input = args[0] as AppSettingsInput;
     const settings = dependencies.appSettings
       ? await dependencies.appSettings.save(input)
-      : { updateFeedUrl: input.updateFeedUrl?.trim() || undefined, autoCheckUpdates: input.autoCheckUpdates ?? true };
+      : {
+        updateFeedUrl: input.updateFeedUrl?.trim() || undefined,
+        autoCheckUpdates: input.autoCheckUpdates ?? true,
+        closeToTray: input.closeToTray ?? true,
+        launchAtLogin: input.launchAtLogin ?? false,
+      };
+    dependencies.onCloseToTrayChanged?.(settings.closeToTray);
+    dependencies.applyLaunchAtLogin?.(settings.launchAtLogin);
     await dependencies.updateService?.refreshSettings();
     return settings;
   });
