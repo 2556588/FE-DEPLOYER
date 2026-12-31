@@ -69,7 +69,7 @@ function installApi(
   const api: FeDeployerApi = {
     branchMonitor: { getStatus: vi.fn(async () => []), getHistory: vi.fn(async () => []), checkNow: vi.fn(async () => undefined), resolve: vi.fn(async () => undefined), onUpdate: vi.fn(() => () => undefined), onCheck: vi.fn(() => () => undefined), onNavigate: vi.fn(() => () => undefined) },
     config: {
-      list: vi.fn(async () => configs.map((config) => ({ id: config.id, displayName: config.displayName, filePath: `${config.id}.json`, projectDirectory: config.project.directory, defaultRef: '', host: '', remotePath: '', valid: true, validationErrors: [], warnings: warnings[config.id] ?? [] }))),
+      list: vi.fn(async () => configs.map((config) => ({ id: config.id, displayName: config.displayName, filePath: `${config.id}.json`, projectDirectory: config.project.directory, defaultRef: '', host: config.server.host, remotePath: config.server.remotePath, valid: true, validationErrors: [], warnings: warnings[config.id] ?? [], incompleteFields: [!config.project.directory && 'project.directory', !config.server.host && 'server.host', !config.server.username && 'server.username', !config.server.remotePath && 'server.remotePath'].filter((field): field is string => Boolean(field)), pendingCredential: config.server.authentication.hasSavedCredential !== true }))),
       load: vi.fn(load),
       create: vi.fn(async () => configs[0]!),
       duplicate: vi.fn(async () => configs[0]!),
@@ -1220,5 +1220,49 @@ describe('发布总览视图', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe('工作台壳层（侧边栏 / 空态 / 健康徽章 / 冲突弹窗）', () => {
+  it('0 配置时展示引导空态与侧边栏壳层，而不是永久加载占位', async () => {
+    installApi([], async () => { throw new Error('0 配置下不应加载配置'); });
+    render(<App />);
+    expect(await screen.findByText('还没有发布配置')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '新建配置' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '导入脱敏包' })).toBeInTheDocument();
+    const sidebar = screen.getByRole('complementary', { name: '工作台导航' });
+    expect(within(sidebar).getByRole('button', { name: /发布中心/ })).toBeEnabled();
+    expect(within(sidebar).getByRole('button', { name: /项目中心/ })).toBeDisabled();
+    // 挂载不再自动创建第一个配置
+    expect(window.feDeployer.config.create).not.toHaveBeenCalled();
+  });
+
+  it('待补全配置显示缺失字段徽章提示', async () => {
+    const one = publicConfig('one', 'C:/one');
+    installApi([one], async () => one);
+    render(<App />);
+    expect(await screen.findByText(/缺少必填字段/)).toBeInTheDocument();
+    expect(screen.getByText(/尚未保存 SSH 凭据/)).toBeInTheDocument();
+  });
+
+  it('deploy:start 返回冲突时弹出确认弹窗，按「先停止再发布」携带参数重发', async () => {
+    const one = publicConfig('one', 'C:/one');
+    one.server = { ...one.server, host: 'host.example.com', username: 'deploy', remotePath: '/srv/one' };
+    one.server.authentication = { ...one.server.authentication, hasSavedCredential: true };
+    installApi([one], async () => one);
+    const conflicts = [{ id: 'dev1', label: 'dev server', status: 'running' as const, directory: 'C:/one', program: 'npm.cmd', args: ['run', 'dev'], startedAt: new Date().toISOString() }];
+    vi.mocked(window.feDeployer.deploy.start)
+      .mockResolvedValueOnce({ status: 'conflict', conflicts })
+      .mockResolvedValueOnce({ sessionId: 'session-1', releaseId: 'release-1', status: 'success', message: '发布完成', configId: 'one', configName: 'one' });
+
+    render(<App />);
+    fireEvent.click(await screen.findByRole('button', { name: /开始构建并发布/ }));
+    const dialog = await screen.findByRole('dialog', { name: '发布冲突确认' });
+    expect(within(dialog).getByText('dev server')).toBeInTheDocument();
+    expect(within(dialog).getByRole('button', { name: '强制继续' })).toBeInTheDocument();
+    fireEvent.click(within(dialog).getByRole('button', { name: '先停止再发布（推荐）' }));
+    await waitFor(() => expect(window.feDeployer.deploy.start).toHaveBeenCalledTimes(2));
+    expect(vi.mocked(window.feDeployer.deploy.start).mock.calls[1]?.[0]).toMatchObject({ stopConflictingDevServers: true });
+    expect(await screen.findByText('发布完成')).toBeInTheDocument();
   });
 });

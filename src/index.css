@@ -2625,3 +2625,400 @@ textarea {
   color: var(--gray-8);
   overflow-wrap: anywhere;
 }
+
+/* ============================================================
+   17. 工作台壳层（v1）：左侧窄导航 + 命令面板 + 空态
+   ============================================================ */
+
+.app-shell.with-sidebar {
+  display: grid;
+  grid-template-columns: 208px minmax(0, 1fr);
+  min-height: 100vh;
+}
+
+.workbench-sidebar {
+  position: sticky;
+  top: 0;
+  align-self: start;
+  height: 100vh;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 14px 10px 12px;
+  background: linear-gradient(180deg, #1d1b4b, #171532 68%, #141229);
+  color: #d7d9f2;
+  border-right: 1px solid rgba(129, 140, 248, .18);
+}
+
+.workbench-brand {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 4px 8px 12px;
+}
+
+.workbench-brand-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: #f1f2ff;
+  letter-spacing: .2px;
+}
+
+.workbench-brand-sub {
+  font-size: 10px;
+  color: rgba(199, 210, 254, .62);
+}
+
+.workbench-nav-group {
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: .14em;
+  text-transform: uppercase;
+  color: rgba(165, 180, 252, .55);
+  padding: 8px 8px 2px;
+}
+
+.workbench-nav-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  border: 0;
+  border-radius: var(--radius-md);
+  padding: 8px 10px;
+  font: inherit;
+  font-size: 12.5px;
+  color: rgba(216, 219, 242, .88);
+  background: transparent;
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+  text-align: left;
+}
+
+.workbench-nav-item:hover:not(:disabled) {
+  background: rgba(129, 140, 248, .14);
+  color: #eef0ff;
+}
+
+.workbench-nav-item.active {
+  background: var(--brand-grad);
+  color: #fff;
+  box-shadow: var(--glow-brand);
+}
+
+.workbench-nav-item:disabled {
+  opacity: .45;
+  cursor: default;
+}
+
+.workbench-nav-soon {
+  margin-left: auto;
+  font-size: 9.5px;
+  padding: 1px 6px;
+  border-radius: var(--radius-pill);
+  background: rgba(148, 163, 184, .16);
+  color: rgba(203, 213, 225, .8);
+}
+
+.workbench-footer {
+  margin-top: auto;
+  padding: 10px 8px 0;
+  font-size: 10.5px;
+  color: rgba(165, 180, 252, .5);
+  border-top: 1px solid rgba(129, 140, 248, .14);
+}
+
+.workbench-content {
+  min-width: 0;
+  padding: 0;
+}
+
+/* ---------- 命令面板 ---------- */
+
+.command-palette {
+  width: min(560px, calc(100vw - 48px));
+  padding: 12px;
+  gap: 8px;
+}
+
+.command-palette-input {
+  width: 100%;
+  height: 40px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--surface-border);
+  background: var(--field-bg);
+  padding: 0 12px;
+  font: inherit;
+  font-size: 13.5px;
+  color: var(--gray-10);
+}
+
+.command-palette-input:focus {
+  outline: none;
+  border-color: var(--brand-400);
+  box-shadow: 0 0 0 3px var(--brand-ring);
+}
+
+.command-palette-list {
+  list-style: none;
+  margin: 4px 0 0;
+  padding: 0;
+  max-height: 320px;
+  overflow: auto;
+}
+
+.command-palette-item {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  width: 100%;
+  border: 0;
+  background: transparent;
+  border-radius: var(--radius-sm);
+  padding: 9px 10px;
+  font: inherit;
+  font-size: 12.5px;
+  color: var(--gray-8);
+  cursor: pointer;
+  text-align: left;
+}
+
+.command-palette-item.active {
+  background: var(--brand-50);
+  color: var(--brand-800);
+}
+
+.command-palette-title {
+  font-weight: 600;
+}
+
+.command-palette-hint {
+  font-size: 11px;
+  color: var(--gray-6);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.command-palette-empty {
+  padding: 18px 10px;
+  text-align: center;
+  color: var(--gray-6);
+  font-size: 12px;
+}
+
+.command-palette-footer {
+  display: flex;
+  gap: 14px;
+  padding: 8px 6px 0;
+  border-top: 1px solid var(--surface-border);
+  font-size: 10.5px;
+  color: var(--gray-6);
+}
+
+/* ---------- 发布冲突弹窗 / 导出弹窗 / 空态 ---------- */
+
+.conflict-list {
+  list-style: none;
+  margin: 0 0 8px;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.conflict-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 9px 11px;
+  border-radius: var(--radius-md);
+  background: var(--warning-bg);
+  border: 1px solid var(--warning-border);
+}
+
+.conflict-label {
+  font-weight: 700;
+  font-size: 12.5px;
+  color: var(--warning-text);
+}
+
+.conflict-meta {
+  font-size: 11px;
+  color: var(--gray-7);
+  overflow-wrap: anywhere;
+}
+
+.bundle-tabs {
+  display: flex;
+  gap: 6px;
+  margin-bottom: 12px;
+}
+
+.bundle-tabs button {
+  border: 1px solid var(--surface-border);
+  background: var(--field-bg);
+  border-radius: var(--radius-pill);
+  padding: 6px 14px;
+  font: inherit;
+  font-size: 12.5px;
+  color: var(--gray-8);
+  cursor: pointer;
+}
+
+.bundle-tabs button.active {
+  background: var(--brand-grad);
+  border-color: transparent;
+  color: #fff;
+  font-weight: 600;
+}
+
+.bundle-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.bundle-project-list {
+  list-style: none;
+  margin: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--surface-border);
+  border-radius: var(--radius-md);
+  background: var(--field-bg);
+  max-height: 180px;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.bundle-file-path {
+  font-size: 11.5px;
+  color: var(--gray-7);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 320px;
+}
+
+.workbench-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  margin: 8vh auto 0;
+  max-width: 520px;
+  text-align: center;
+  padding: 36px 30px;
+  border-radius: var(--radius-xl);
+  background: var(--surface-glass);
+  border: 1px solid var(--surface-border);
+  box-shadow: var(--shadow-md);
+}
+
+.workbench-empty h2 {
+  margin: 0;
+  font-size: 17px;
+}
+
+.workbench-empty p {
+  margin: 0;
+  color: var(--gray-7);
+  font-size: 12.5px;
+  line-height: 1.7;
+}
+
+.workbench-empty-actions {
+  display: flex;
+  gap: 10px;
+  margin-top: 6px;
+  flex-wrap: wrap;
+  justify-content: center;
+}
+
+.config-health-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.config-health-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 10.5px;
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  background: var(--warning-bg);
+  border: 1px solid var(--warning-border);
+  color: var(--warning-text);
+  white-space: nowrap;
+}
+
+.config-health-badge.credential {
+  background: var(--info-bg);
+  border-color: var(--info-border);
+  color: var(--info-text);
+}
+
+/* ============================================================
+   18. 暗色主题（[data-theme="dark"]）——覆写灰阶/表面/阴影 Token
+   ============================================================ */
+
+[data-theme='dark'] {
+  color-scheme: dark;
+
+  --gray-0: #101322;
+  --gray-1: #141830;
+  --gray-2: #1a1f3a;
+  --gray-3: #232848;
+  --gray-4: #2e3459;
+  --gray-5: #3c426e;
+  --gray-6: #8b90ad;
+  --gray-7: #a6abc7;
+  --gray-8: #c6c9de;
+  --gray-9: #e2e4f2;
+  --gray-10: #f4f5fc;
+
+  --bg-page: #0c0e1c;
+  --surface-glass: rgba(20, 24, 48, .82);
+  --surface-border: rgba(129, 140, 248, .16);
+  --field-bg: rgba(26, 31, 58, .78);
+  --field-bg-hover: rgba(35, 40, 72, .9);
+
+  --success-text: #4ade80;
+  --success-bg: rgba(16, 185, 129, .14);
+  --success-border: rgba(16, 185, 129, .3);
+  --warning-text: #fbbf24;
+  --warning-bg: rgba(245, 158, 11, .13);
+  --warning-border: rgba(245, 158, 11, .3);
+  --danger-text: #f87171;
+  --danger-bg: rgba(239, 68, 68, .13);
+  --danger-border: rgba(239, 68, 68, .32);
+  --info-text: #60a5fa;
+  --info-bg: rgba(59, 130, 246, .14);
+  --info-border: rgba(59, 130, 246, .3);
+
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, .4);
+  --shadow-md: 0 1px 2px rgba(0, 0, 0, .35), 0 12px 40px rgba(0, 0, 0, .45);
+  --shadow-lg: 0 24px 70px rgba(0, 0, 0, .6);
+  --brand-ring: rgba(129, 140, 248, .28);
+}
+
+[data-theme='dark'] body {
+  background:
+    radial-gradient(900px 520px at 8% -10%, rgba(99, 102, 241, .16), transparent 62%),
+    radial-gradient(820px 540px at 100% -6%, rgba(139, 92, 246, .13), transparent 62%),
+    radial-gradient(1100px 620px at 50% 118%, rgba(56, 189, 248, .1), transparent 62%),
+    var(--bg-page);
+  background-attachment: fixed;
+}
+
+[data-theme='dark'] .modal-backdrop {
+  background: rgba(5, 6, 14, .62);
+}
+
+[data-theme='dark'] .log-window {
+  background: rgba(8, 10, 22, .6);
+}

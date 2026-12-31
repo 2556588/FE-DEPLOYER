@@ -31,6 +31,14 @@ import type {
 import { BranchPicker } from './components/BranchPicker';
 import { HistoryModal, type HistoryDialogState } from './components/HistoryModal';
 import { AppSettingsModal } from './components/AppSettingsModal';
+import { CommandPalette, type CommandItem } from './components/CommandPalette';
+import { BundleModal, type BundleModalTab } from './components/BundleModal';
+import { DeployConflictModal } from './components/DeployConflictModal';
+import { visibleModules } from './module-registry';
+import { useTheme } from './hooks/useTheme';
+import type { ThemePreference } from '../shared/module-types';
+import type { DevServerInstance } from '../shared/dev-server-types';
+import type { PublicProjectRecord } from '../shared/project-types';
 import { OverviewView, type OverviewRemoteStates } from './components/OverviewView';
 import { dashboardRemoteKeyOf } from '../shared/dashboard-types';
 import type { DashboardOverview } from '../shared/dashboard-types';
@@ -168,6 +176,11 @@ export function App(): JSX.Element {
   const [monitorHistory, setMonitorHistory] = useState<BranchMonitorCheckRecord[]>([]);
   const [monitorChecking, setMonitorChecking] = useState(false);
   const [appSettingsOpen, setAppSettingsOpen] = useState(false);
+  // 工作台壳层：命令面板 / 脱敏导出导入弹窗 / 发布冲突弹窗 / 项目中心数据
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [bundleModal, setBundleModal] = useState<{ open: boolean; tab: BundleModalTab }>({ open: false, tab: 'export' });
+  const [deployConflicts, setDeployConflicts] = useState<DevServerInstance[] | undefined>();
+  const [workbenchProjects, setWorkbenchProjects] = useState<PublicProjectRecord[]>([]);
   const [dismissedUpdate, setDismissedUpdate] = useState('');
   const [releaseNotes, setReleaseNotes] = useState('');
   const [skipBuild, setSkipBuild] = useState(false);
@@ -248,15 +261,9 @@ export function App(): JSX.Element {
     let disposed = false;
     void (async () => {
       try {
-        let result = await refreshSummaries();
-        if (!result.length) {
-          const created = await window.feDeployer.config.create();
-          result = await refreshSummaries();
-          if (!disposed) {
-            setConfig(created);
-            setSelectedId(created.id);
-          }
-        } else if (!disposed) {
+        // 0 配置是合法状态（工作台空态引导新建/导入），不再自动创建第一个配置。
+        const result = await refreshSummaries();
+        if (result.length && !disposed) {
           const first = result[0];
           if (first) await loadConfig(first.id, true);
         }
@@ -483,6 +490,28 @@ export function App(): JSX.Element {
     })();
     const unsubscribe = window.feDeployer.update.onStatus((status) => setUpdateStatus(status));
     return () => { disposed = true; unsubscribe(); };
+  }, []);
+
+  // 工作台壳层：主题 Token 写入 documentElement；Ctrl+K 与全局快捷键唤起命令面板。
+  useTheme(appSettings?.theme);
+  useEffect(() => {
+    let disposed = false;
+    void window.feDeployer.projects.list().then((records) => { if (!disposed) setWorkbenchProjects(records); }).catch(() => undefined);
+    return () => { disposed = true; };
+  }, []);
+  useEffect(() => {
+    const onKeyDown = (event: globalThis.KeyboardEvent): void => {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
+        event.preventDefault();
+        setPaletteOpen((open) => !open);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    const unsubscribe = window.feDeployer.workbench.onOpenPalette(() => setPaletteOpen(true));
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      unsubscribe();
+    };
   }, []);
 
   useEffect(() => {
@@ -1130,7 +1159,7 @@ export function App(): JSX.Element {
     void runDeploy();
   };
 
-  const runDeploy = async (): Promise<void> => {
+  const runDeploy = async (overrides?: { stopConflictingDevServers?: boolean; forceIgnoreDevServer?: boolean }): Promise<void> => {
     if (!config) return;
     const multiEnvironment = deployTargetIds.length > 1;
     setBusy(true);
@@ -1164,13 +1193,11 @@ export function App(): JSX.Element {
             : Object.fromEntries(deployTargetIds.map((id) => [id, releaseNotesFor(id)]).filter(([, notes]) => Boolean(notes)))
           : undefined,
         skipBuild: skipBuild && usesCurrentWorkspace ? true : undefined,
+        ...overrides,
       });
-      // 工作台冲突门禁：项目目录存在运行中的托管服务时不进入发布，等待用户选择处理方式。
+      // 工作台冲突门禁：项目目录存在运行中的托管服务时弹窗等待用户选择处理方式。
       if (outcome.status === 'conflict') {
-        setNotice({
-          kind: 'warning',
-          text: `项目目录有 ${outcome.conflicts.length} 个托管服务正在运行（${outcome.conflicts.map((item) => item.label).join('、')}）：可先在项目中心停止服务，再重新发布。`,
-        });
+        setDeployConflicts(outcome.conflicts);
         return;
       }
       const result = outcome;
@@ -1279,6 +1306,11 @@ export function App(): JSX.Element {
     setNotice({ kind: 'success', text: '应用设置已保存' });
   };
 
+  const setThemePreference = async (theme: ThemePreference): Promise<void> => {
+    if (!appSettings) return;
+    await saveAppSettings({ ...appSettings, theme });
+  };
+
   const checkUpdate = async (): Promise<void> => {
     try {
       const status = await window.feDeployer.update.check();
@@ -1327,7 +1359,70 @@ export function App(): JSX.Element {
     });
   };
 
-  if (!config) return <div className="loading"><span className="loading-spinner" aria-hidden="true" />正在读取发布配置…</div>;
+  const paletteCommands: CommandItem[] = useMemo(() => [
+    { id: 'theme-dark', title: '主题：切换到深色', keywords: ['theme', 'dark', '主题', '深色'], run: () => { void setThemePreference('dark'); } },
+    { id: 'theme-light', title: '主题：切换到浅色', keywords: ['theme', 'light', '主题', '浅色'], run: () => { void setThemePreference('light'); } },
+    { id: 'theme-system', title: '主题：跟随系统', keywords: ['theme', 'system', '主题', '跟随系统'], run: () => { void setThemePreference('system'); } },
+    { id: 'open-settings', title: '打开应用设置', keywords: ['settings', '设置', '更新'], run: () => setAppSettingsOpen(true) },
+    { id: 'export-bundle', title: '导出脱敏包', keywords: ['export', 'bundle', '导出', '分享'], run: () => setBundleModal({ open: true, tab: 'export' }) },
+    { id: 'import-bundle', title: '导入脱敏包', keywords: ['import', 'bundle', '导入'], run: () => setBundleModal({ open: true, tab: 'import' }) },
+    { id: 'create-config', title: '新建发布配置', keywords: ['config', 'new', '新建', '配置'], run: () => openCreateConfigDialog() },
+    { id: 'overview', title: view === 'overview' ? '返回工作台' : '打开发布总览', keywords: ['overview', '总览'], run: () => { if (view === 'overview') setView('workspace'); else void openOverview(); } },
+    { id: 'task-queue', title: '打开任务面板', keywords: ['tasks', '任务面板'], run: () => { void openTaskQueue(); } },
+  ], [view, appSettings]);
+  const activeSummary = summaries.find((item) => item.id === selectedId);
+
+  const renderSidebar = (): JSX.Element => (
+    <aside className="workbench-sidebar" aria-label="工作台导航">
+      <div className="workbench-brand">
+        <span className="brand-mark" aria-hidden="true">
+          <svg width="30" height="30" viewBox="0 0 40 40" fill="none">
+            <rect x="1" y="1" width="38" height="38" rx="12" fill="url(#fd-brand-mark)" />
+            <path d="M20 25.5v-11m0 0-5 5m5-5 5 5" stroke="#fff" strokeWidth="2.6" strokeLinecap="round" strokeLinejoin="round" />
+          </svg>
+        </span>
+        <div>
+          <div className="workbench-brand-title">FE Deployer</div>
+          <div className="workbench-brand-sub">前端开发工作台</div>
+        </div>
+      </div>
+      <div className="workbench-nav-group">工作空间</div>
+      {visibleModules(appSettings?.enabledModules).map((module) => (
+        <button key={module.id} type="button" className={`workbench-nav-item${module.id === 'deploy' ? ' active' : ''}`} disabled={!module.available} title={module.available ? module.description : `${module.description}（即将提供）`} onClick={() => { if (view === 'overview') setView('workspace'); }}>
+          <Icon name={module.id === 'deploy' ? 'send' : module.id === 'projects' ? 'folder' : 'shield'} size={14} />
+          <span>{module.title}</span>
+          {!module.available && <span className="workbench-nav-soon">即将提供</span>}
+        </button>
+      ))}
+      <div className="workbench-footer">FE Deployer{updateStatus?.currentVersion ? ` · v${updateStatus.currentVersion}` : ''}</div>
+    </aside>
+  );
+
+  if (!config) {
+    // 0 配置空态：引导新建 / 导入脱敏包（工作台允许 0 配置运行）。
+    if (summaries.length === 0) {
+      return (
+        <div className="app-shell with-sidebar">
+          {renderSidebar()}
+          <div className="workbench-content">
+            <main className="content-grid">
+              <div className="workbench-empty" role="status">
+                <h2>还没有发布配置</h2>
+                <p>新建一个发布配置即可开始构建与发布；也可以从另一台机器导入脱敏导出包（凭据与本机路径会按「待补全」状态重新填写）。</p>
+                <div className="workbench-empty-actions">
+                  <button type="button" className="button primary" onClick={() => openCreateConfigDialog()}>新建配置</button>
+                  <button type="button" className="button secondary" onClick={() => setBundleModal({ open: true, tab: 'import' })}>导入脱敏包</button>
+                </div>
+              </div>
+            </main>
+          </div>
+          <CommandPalette open={paletteOpen} onClose={() => setPaletteOpen(false)} commands={paletteCommands} />
+          <BundleModal open={bundleModal.open} initialTab={bundleModal.tab} projects={workbenchProjects} onClose={() => setBundleModal((current) => ({ ...current, open: false }))} onNotice={(kind, text) => setNotice({ kind, text })} onImported={() => { void window.feDeployer.projects.list().then((records) => setWorkbenchProjects(records)).catch(() => undefined); }} />
+        </div>
+      );
+    }
+    return <div className="loading"><span className="loading-spinner" aria-hidden="true" />正在读取发布配置…</div>;
+  }
   const source = effectiveSource || config.source;
   const deployment = effectiveDeployment || config.deployment;
   const server = effectiveServer || config.server;
@@ -1369,8 +1464,11 @@ export function App(): JSX.Element {
     .filter((item) => item.requiresDeployConfirm)
     .map((item) => item.name);
   const taskQueueRunningCount = taskQueueEntries.filter((entry) => entry.status === 'running').length;
+
   return (
-    <div className="app-shell">
+    <div className="app-shell with-sidebar">
+      {renderSidebar()}
+      <div className="workbench-content">
       <header className="topbar">
         <div className="brand">
           <span className="brand-mark" aria-hidden="true">
@@ -1394,6 +1492,12 @@ export function App(): JSX.Element {
         </div>
         <div className="top-actions">
           <div className="config-controls">
+            <button type="button" className="button secondary" title="切换主题（跟随系统 → 浅色 → 深色）" onClick={() => { const order: ThemePreference[] = ['system', 'light', 'dark']; const current = appSettings?.theme ?? 'system'; const next = order[(order.indexOf(current) + 1) % order.length]!; void setThemePreference(next); }}>
+              主题：{appSettings?.theme === 'dark' ? '深色' : appSettings?.theme === 'light' ? '浅色' : '跟随系统'}
+            </button>
+            <button type="button" className="button secondary" title="打开命令面板（Ctrl+K）" onClick={() => setPaletteOpen(true)}>
+              <Icon name="terminal" size={13} />命令面板<span className="kbd-hint">Ctrl K</span>
+            </button>
             <button type="button" className="button secondary" onClick={() => { void openTaskQueue(); }}>
               任务面板{taskQueueRunningCount > 0 ? `（${taskQueueRunningCount}）` : ''}
             </button>
@@ -1426,6 +1530,15 @@ export function App(): JSX.Element {
           </div>
         </div>
       </header>
+
+      {activeSummary?.incompleteFields?.length ? <div className="notice warning" role="status">
+        <Icon name="alert-circle" size={15} className="notice-icon" />
+        <span className="notice-text">当前配置缺少必填字段（{activeSummary.incompleteFields.join('、')}），发布会被拦截；请补全后再发布。</span>
+      </div> : null}
+      {activeSummary?.pendingCredential && <div className="notice info" role="status">
+        <Icon name="info" size={15} className="notice-icon" />
+        <span className="notice-text">当前配置尚未保存 SSH 凭据；发布时需要输入密码或私钥。</span>
+      </div>}
 
       {recoverySessions.length > 0 && <section className="recovery-banner">
         <span className="recovery-icon" aria-hidden="true"><Icon name="alert-circle" size={18} /></span>
@@ -1965,6 +2078,16 @@ export function App(): JSX.Element {
           </div>
         </div>
       </div>}
+
+      {deployConflicts && <DeployConflictModal
+        conflicts={deployConflicts}
+        onCancel={() => setDeployConflicts(undefined)}
+        onStopThenPublish={() => { setDeployConflicts(undefined); void runDeploy({ stopConflictingDevServers: true }); }}
+        onForceIgnore={() => { setDeployConflicts(undefined); void runDeploy({ forceIgnoreDevServer: true }); }}
+      />}
+      <CommandPalette open={paletteOpen} onClose={() => setPaletteOpen(false)} commands={paletteCommands} />
+      <BundleModal open={bundleModal.open} initialTab={bundleModal.tab} projects={workbenchProjects} onClose={() => setBundleModal((current) => ({ ...current, open: false }))} onNotice={(kind, text) => setNotice({ kind, text })} onImported={() => { void window.feDeployer.projects.list().then((records) => setWorkbenchProjects(records)).catch(() => undefined); }} />
+      </div>
     </div>
   );
 }
