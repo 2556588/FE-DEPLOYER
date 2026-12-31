@@ -83,6 +83,8 @@ export interface BranchMonitorServiceOptions {
   onCheck?: (record: BranchMonitorCheckRecord) => void;
   onNotify?: (event: BranchMonitorNotificationEvent) => void;
   isProjectBusy?: (config: StoredDeployConfig) => boolean;
+  /** 返回 false 时仍 fetch 并提示新提交，仅暂缓 autoDeploy（不记 skippedBusy）；缺省视为可自动发布。 */
+  canAutoDeploy?: (config: StoredDeployConfig) => boolean;
   setInterval?: typeof globalThis.setInterval;
   clearInterval?: typeof globalThis.clearInterval;
 }
@@ -253,7 +255,8 @@ export class BranchMonitorService {
           this.checkpoints.set(configId, state);
           await this.saveState();
           const requireDeployConfirm = targets.some((target) => target.requiresDeployConfirm);
-          const autoDeployable = config.branchMonitor.autoDeploy && !requireDeployConfirm;
+          // Dev Server 托管中（canAutoDeploy=false）与发布窗口外同构：保留待发布与通知，仅暂缓自动发布。
+          const autoDeployable = config.branchMonitor.autoDeploy && !requireDeployConfirm && this.options.canAutoDeploy?.(config) !== false;
           const publishWindow = config.branchMonitor.publishWindow;
           if (autoDeployable && publishWindow && !isInPublishWindow(publishWindow, new Date())) {
             // 窗口外自动发布：保留待发布状态，窗口起点后的下一轮检查（60 秒轮询）自动接续。

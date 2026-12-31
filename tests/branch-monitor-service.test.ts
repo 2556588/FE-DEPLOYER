@@ -135,8 +135,48 @@ describe('BranchMonitorService', () => {
     }
   });
 
-  it('defers auto publish outside the publish window and publishes once inside it', async () => {
-    const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'fe-deployer-monitor-window-'));
+  it('defers auto-deploy when canAutoDeploy returns false while still emitting update available', async () => {
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'fe-deployer-monitor-cangate-'));
+    const config: StoredDeployConfig = structuredClone(DEFAULT_CONFIG);
+    config.id = 'cangate';
+    config.project.directory = directory;
+    config.source.defaultRef = 'main';
+    config.branchMonitor = { enabled: true, intervalMinutes: 5, autoDeploy: true };
+    const stateFile = path.join(directory, 'monitor-state.json');
+    await fs.writeFile(stateFile, JSON.stringify([{ configId: 'cangate', identity: 'origin\u0000main', checkpointCommit: 'a'.repeat(40) }]));
+    const deployMock = vi.fn(async () => ({ status: 'success' as const }));
+    const updates: unknown[] = [];
+    const notifications: BranchMonitorNotificationEvent[] = [];
+    const service = new BranchMonitorService({
+      stateFile,
+      listConfigs: async () => [config],
+      git: { getRemoteBranchCommit: async () => 'b'.repeat(40), getCommitSummaries: async () => [{ sha: 'bbbbbbb', subject: 'new' }] } as never,
+      deploy: deployMock,
+      onUpdate: (update) => updates.push(update),
+      onNotify: (event) => notifications.push(event),
+      isProjectBusy: () => false,
+      // Dev Server 托管中：仍 fetch 并提示新提交，仅暂缓自动发布（不记 skippedBusy）。
+      canAutoDeploy: () => false,
+    });
+    try {
+      await service.checkNow('cangate');
+      expect(deployMock).not.toHaveBeenCalled();
+      expect(updates).toHaveLength(1);
+      expect(notifications).toHaveLength(1);
+      expect((await service.getHistory('cangate'))[0]).toMatchObject({ outcome: 'updateAvailable' });
+      expect(await service.getStatus()).toMatchObject([{ configId: 'cangate', pendingCommit: 'b'.repeat(40) }]);
+
+      // 同一待发布提交的下一轮不重复通知，也不自动发布。
+      await service.checkNow('cangate');
+      expect(notifications).toHaveLength(1);
+      expect(deployMock).not.toHaveBeenCalled();
+    } finally {
+      service.stop();
+      await fs.rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it('defers auto publish outside the publish window and publishes once inside it', async () => {    const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'fe-deployer-monitor-window-'));
     const config: StoredDeployConfig = structuredClone(DEFAULT_CONFIG);
     config.id = 'windowed';
     config.project.directory = directory;
