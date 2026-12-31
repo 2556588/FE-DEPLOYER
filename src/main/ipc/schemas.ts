@@ -175,12 +175,19 @@ export const deployStartArgsSchema = z.tuple([
 ]);
 export const defaultPathArgsSchema = z.tuple([pathSchema.optional()]);
 
-/** 应用自身设置：更新源、自动检查、托盘与开机自启开关（字段可选，未传的沿用默认值）。 */
+/** 应用自身设置：更新源、托盘/自启开关与工作台扩展字段（字段可选，未传的沿用默认值）。 */
 export const appSettingsInputSchema = z.object({
   updateFeedUrl: z.string().max(4096).optional(),
   autoCheckUpdates: z.boolean().optional(),
   closeToTray: z.boolean().optional(),
   launchAtLogin: z.boolean().optional(),
+  theme: z.enum(['system', 'light', 'dark']).optional(),
+  globalHotkey: z.string().max(128).optional(),
+  clipboardClearSeconds: z.number().int().min(0).max(86_400).optional(),
+  scanRoots: z.array(z.string().min(1).max(1024)).max(64).optional(),
+  preferredTerminal: z.enum(['windowsTerminal', 'powershell']).optional(),
+  customLauncherPaths: z.record(z.string().max(64), z.string().min(1).max(2048)).optional(),
+  enabledModules: z.record(z.string().max(64), z.boolean()).optional(),
 }).strict();
 export const appSettingsSaveArgsSchema = z.tuple([appSettingsInputSchema]);
 

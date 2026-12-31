@@ -160,7 +160,7 @@ interface TerminationAttempt {
   failure?: CommandResult['terminationFailure'];
 }
 
-async function terminateProcessTree(child: ChildProcessWithoutNullStreams, diagnostics: string[]): Promise<TerminationAttempt> {
+export async function terminateProcessTree(child: ChildProcessWithoutNullStreams, diagnostics: string[]): Promise<TerminationAttempt> {
   if (platform() === 'win32' && child.pid) {
     let taskkillFailure: CommandResult['terminationFailure'];
     try {
@@ -309,8 +309,10 @@ interface SpawnInvocation {
  * (Node 26 reports `spawn EINVAL`). Run the shim through the real cmd.exe
  * while keeping shell:false for the outer process. Arguments are escaped
  * before they are assembled into the /c command line.
+ *
+ * Exported for DevServerManager to reuse the exact same spawn semantics.
  */
-function resolveSpawnInvocation(spec: CommandSpec): SpawnInvocation {
+export function resolveSpawnInvocation(spec: CommandSpec): SpawnInvocation {
   const executable = resolveExecutable(spec.program);
   if (platform() !== 'win32' || !/\.(?:cmd|bat)$/iu.test(executable)) {
     return { executable, args: spec.args };

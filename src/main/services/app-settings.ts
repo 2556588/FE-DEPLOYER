@@ -1,6 +1,7 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { UserFacingError } from '../../shared/errors';
+import type { LauncherId } from '../../shared/module-types';
 import type { AppSettings, AppSettingsInput } from '../../shared/update-types';
 
 export const DEFAULT_APP_SETTINGS: AppSettings = {
@@ -8,6 +9,13 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   autoCheckUpdates: true,
   closeToTray: true,
   launchAtLogin: false,
+  theme: 'system',
+  globalHotkey: undefined,
+  clipboardClearSeconds: 30,
+  scanRoots: [],
+  preferredTerminal: 'windowsTerminal',
+  customLauncherPaths: {},
+  enabledModules: {},
 };
 
 /** 应用自身设置：独立 JSON，原子写，坏文件回退默认值而不影响启动。 */
@@ -54,10 +62,44 @@ function normalize(value: unknown): AppSettings {
       throw new UserFacingError('update-feed-invalid', '更新源地址过长（最多 4096 字符）');
     }
   }
+  const rawTheme: AppSettings['theme'] = input.theme === 'light' || input.theme === 'dark' ? input.theme : 'system';
+  const rawHotkey = typeof input.globalHotkey === 'string' ? input.globalHotkey.trim().slice(0, 128) : '';
+  const rawClipboardClearSeconds = typeof input.clipboardClearSeconds === 'number' && Number.isFinite(input.clipboardClearSeconds)
+    ? Math.floor(input.clipboardClearSeconds)
+    : DEFAULT_APP_SETTINGS.clipboardClearSeconds;
+  if (rawClipboardClearSeconds < 0) {
+    throw new UserFacingError('clipboard-clear-invalid', '剪贴板自动清空秒数不能为负数');
+  }
+  const rawScanRoots = Array.isArray(input.scanRoots)
+    ? input.scanRoots
+      .filter((entry): entry is string => typeof entry === 'string' && entry.trim().length > 0)
+      .map((entry) => entry.trim())
+    : [];
+  const rawPreferredTerminal: AppSettings['preferredTerminal'] = input.preferredTerminal === 'powershell' ? 'powershell' : 'windowsTerminal';
+  const rawCustomLauncherPaths = input.customLauncherPaths && typeof input.customLauncherPaths === 'object'
+    ? Object.fromEntries(
+      Object.entries(input.customLauncherPaths as Record<string, unknown>)
+        .filter((entry): entry is [string, string] => typeof entry[1] === 'string' && entry[1].trim().length > 0)
+        .map(([launcher, value]) => [launcher, value.trim()] as [LauncherId, string]),
+    )
+    : {};
+  const rawEnabledModules = input.enabledModules && typeof input.enabledModules === 'object'
+    ? Object.fromEntries(
+      Object.entries(input.enabledModules as Record<string, unknown>)
+        .filter((entry): entry is [string, boolean] => typeof entry[1] === 'boolean'),
+    )
+    : {};
   return {
     updateFeedUrl: rawFeed || undefined,
     autoCheckUpdates: typeof input.autoCheckUpdates === 'boolean' ? input.autoCheckUpdates : DEFAULT_APP_SETTINGS.autoCheckUpdates,
     closeToTray: typeof input.closeToTray === 'boolean' ? input.closeToTray : DEFAULT_APP_SETTINGS.closeToTray,
     launchAtLogin: typeof input.launchAtLogin === 'boolean' ? input.launchAtLogin : DEFAULT_APP_SETTINGS.launchAtLogin,
+    theme: rawTheme,
+    globalHotkey: rawHotkey || undefined,
+    clipboardClearSeconds: rawClipboardClearSeconds,
+    scanRoots: rawScanRoots,
+    preferredTerminal: rawPreferredTerminal,
+    customLauncherPaths: rawCustomLauncherPaths,
+    enabledModules: rawEnabledModules,
   };
 }

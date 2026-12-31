@@ -46,7 +46,7 @@ export function AppSettingsModal({ settings, status, onSave, onCheck, onInstall,
       <div className="action-row modal-actions">
         <button type="button" className="button secondary" onClick={() => {
           setMessage('');
-          void Promise.resolve(onSave({ updateFeedUrl: feedUrl.trim() || undefined, autoCheckUpdates, closeToTray, launchAtLogin }))
+          void Promise.resolve(onSave({ ...settings, updateFeedUrl: feedUrl.trim() || undefined, autoCheckUpdates, closeToTray, launchAtLogin }))
             .then(() => setMessage('设置已保存'))
             .catch((error: unknown) => setMessage(error instanceof Error ? error.message : String(error)));
         }}>

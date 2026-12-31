@@ -2,7 +2,9 @@
 import '@testing-library/jest-dom/vitest';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { App } from '../src/renderer/App';
+import { DEFAULT_APP_SETTINGS } from '../src/main/services/app-settings';
 import { DEFAULT_CONFIG } from '../src/shared/config-schema';
+import type { AppSettings } from '../src/shared/update-types';
 import type { FeDeployerApi } from '../src/shared/ipc-types';
 import type { BranchMonitorCheckRecord, BranchMonitorStatus, PublicDeployConfig, RecoverySession } from '../src/shared/config-types';
 import type { DashboardOverview } from '../src/shared/dashboard-types';
@@ -86,8 +88,8 @@ function installApi(
     dashboard: { overview: vi.fn(async () => ({ generatedAt: new Date().toISOString(), configs: [] })), refreshRemote: vi.fn(async () => []), onRemoteProgress: vi.fn(() => () => undefined) },
     taskQueue: { list: vi.fn(async () => []), onUpdated: vi.fn(() => () => undefined) },
     appSettings: {
-      get: vi.fn(async () => ({ updateFeedUrl: undefined, autoCheckUpdates: true, closeToTray: true, launchAtLogin: false })),
-      save: vi.fn(async (settings) => ({ updateFeedUrl: settings.updateFeedUrl, autoCheckUpdates: settings.autoCheckUpdates ?? true, closeToTray: settings.closeToTray ?? true, launchAtLogin: settings.launchAtLogin ?? false })),
+      get: vi.fn(async () => ({ ...DEFAULT_APP_SETTINGS, updateFeedUrl: undefined, autoCheckUpdates: true, closeToTray: true, launchAtLogin: false })),
+      save: vi.fn(async (settings: AppSettings) => settings),
     },
     update: {
       getStatus: vi.fn(async () => ({
@@ -616,7 +618,9 @@ describe('App configuration state', () => {
     fireEvent.click(within(dialog).getByRole('button', { name: /填入本项目 GitHub Releases 地址/u }));
     expect(within(dialog).getByLabelText('更新源地址')).toHaveValue('https://github.com/2556588/FE-DEPLOYER/releases/latest/download');
     fireEvent.click(within(dialog).getByRole('button', { name: '保存设置' }));
+    // 模态保存时展开保留未编辑字段（theme/enabledModules 等不被重置），仅覆盖表单内字段
     await waitFor(() => expect(window.feDeployer.appSettings.save).toHaveBeenCalledWith({
+      ...DEFAULT_APP_SETTINGS,
       updateFeedUrl: 'https://github.com/2556588/FE-DEPLOYER/releases/latest/download',
       autoCheckUpdates: true,
       closeToTray: true,
@@ -904,7 +908,7 @@ describe('App configuration state', () => {
 
     fireEvent.click(within(dialog).getByRole('button', { name: '保存设置' }));
     expect(within(dialog).queryByText('设置已保存')).not.toBeInTheDocument();
-    await act(async () => { resolveSave?.({ autoCheckUpdates: true, closeToTray: true, launchAtLogin: false }); });
+    await act(async () => { resolveSave?.({ ...DEFAULT_APP_SETTINGS, autoCheckUpdates: true, closeToTray: true, launchAtLogin: false }); });
     expect(await within(dialog).findByText('设置已保存')).toBeInTheDocument();
 
     vi.mocked(window.feDeployer.appSettings.save).mockRejectedValueOnce(new Error('磁盘只读'));

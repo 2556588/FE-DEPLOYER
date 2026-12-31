@@ -2,6 +2,7 @@ import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { UpdateService, isSquirrelInstall, type AutoUpdaterLike } from '../src/main/services/update-service';
+import { DEFAULT_APP_SETTINGS } from '../src/main/services/app-settings';
 import type { AppSettings } from '../src/shared/update-types';
 
 class FakeUpdater implements AutoUpdaterLike {
@@ -17,7 +18,7 @@ class FakeUpdater implements AutoUpdaterLike {
   emit(event: string, ...args: unknown[]): void { this.handlers.get(event)?.(...args); }
 }
 
-function fakeSettings(initial: AppSettings = { autoCheckUpdates: true, updateFeedUrl: 'https://example.com/releases/latest/download', closeToTray: true, launchAtLogin: false }) {
+function fakeSettings(initial: AppSettings = { ...DEFAULT_APP_SETTINGS, updateFeedUrl: 'https://example.com/releases/latest/download' }) {
   let current = initial;
   return {
     get: async () => current,
@@ -64,7 +65,7 @@ describe('UpdateService', () => {
       const { execPath, rootDirectory } = squirrelExecutable(root);
       await fs.mkdir(rootDirectory, { recursive: true });
       await fs.writeFile(path.join(rootDirectory, 'Update.exe'), '');
-      const settings = fakeSettings({ autoCheckUpdates: true, updateFeedUrl: undefined, closeToTray: true, launchAtLogin: false });
+      const settings = fakeSettings({ ...DEFAULT_APP_SETTINGS, updateFeedUrl: undefined });
       const updater = new FakeUpdater();
       const service = new UpdateService({ settings, autoUpdater: updater, platform: 'win32', isPackaged: true, execPath, currentVersion: '1.0.0' });
       const statuses: string[] = [];
@@ -74,7 +75,7 @@ describe('UpdateService', () => {
       await expect(service.check()).rejects.toMatchObject({ code: 'update-no-feed' });
       expect(updater.checks).toBe(0);
 
-      settings.set({ autoCheckUpdates: true, updateFeedUrl: 'https://github.com/2556588/FE-DEPLOYER/releases/latest/download', closeToTray: true, launchAtLogin: false });
+      settings.set({ ...DEFAULT_APP_SETTINGS, updateFeedUrl: 'https://github.com/2556588/FE-DEPLOYER/releases/latest/download' });
       const checking = service.check();
       await Promise.resolve(); // check() 先异步读设置，再置 checking
       expect(service.getStatus().checking).toBe(true);

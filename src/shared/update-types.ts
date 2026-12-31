@@ -1,3 +1,7 @@
+import type { LauncherId, ThemePreference } from './module-types';
+
+export type { LauncherId, ThemePreference };
+
 /** 应用自身设置（与每个项目的发布配置 config-registry 分开存储）。 */
 export interface AppSettings {
   /** Squirrel RELEASES feed 地址；留空表示关闭自动更新。 */
@@ -8,6 +12,20 @@ export interface AppSettings {
   closeToTray: boolean;
   /** 开机自启动；仅 Windows 安装版（Squirrel 安装目录）实际生效。 */
   launchAtLogin: boolean;
+  /** 界面主题：跟随系统 / 浅色 / 深色（默认跟随系统）。 */
+  theme: ThemePreference;
+  /** 可选系统级全局快捷键（唤起主窗口并打开命令面板）；缺省表示未启用。 */
+  globalHotkey?: string;
+  /** 复制敏感值后自动清空剪贴板的秒数（默认 30）；0 表示关闭。 */
+  clipboardClearSeconds: number;
+  /** 项目中心自动发现的扫描根目录（默认空）。 */
+  scanRoots: string[];
+  /** 打开命令片段时优先使用的外部终端（默认 Windows Terminal，缺失时回退 PowerShell）。 */
+  preferredTerminal: 'windowsTerminal' | 'powershell';
+  /** 外部启动器自定义可执行路径（覆盖自动探测结果）。 */
+  customLauncherPaths: Partial<Record<LauncherId, string>>;
+  /** 工作台模块开关；缺省键视为开启。 */
+  enabledModules: Record<string, boolean>;
 }
 
 export type AppSettingsInput = AppSettings;
