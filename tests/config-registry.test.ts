@@ -36,12 +36,30 @@ describe('ConfigRegistry', () => {
     expect(duplicate.id).not.toBe(original.id);
   });
 
-  it('deletes a config and protects the last remaining file', async () => {
+  it('deletes configs and allows removing every config down to zero', async () => {
     const first = await registry.create('First');
     const second = await registry.create('Second');
     await registry.delete(first.id);
     expect((await registry.list()).map((item) => item.id)).toEqual([second.id]);
-    await expect(registry.delete(second.id)).rejects.toThrow('至少保留一个配置文件');
+    // 工作台允许 0 配置状态（空态引导新建/导入）
+    await registry.delete(second.id);
+    expect(await registry.list()).toEqual([]);
+  });
+
+  it('reports incompleteFields and pendingCredential in summaries', async () => {
+    const created = await registry.create('Incomplete');
+    let [summary] = await registry.list();
+    expect(summary?.incompleteFields).toEqual(['project.directory', 'server.host', 'server.username', 'server.remotePath']);
+    expect(summary?.pendingCredential).toBe(true);
+
+    const filled = await registry.load(created.id);
+    filled.project.directory = 'D:/projects/mes-web';
+    filled.server = { ...filled.server, host: '10.0.0.5', username: 'deploy', remotePath: '/srv/app' };
+    await registry.save(filled);
+    [summary] = await registry.list();
+    expect(summary?.incompleteFields).toEqual([]);
+    // 仍未保存凭据 → pendingCredential 保持 true
+    expect(summary?.pendingCredential).toBe(true);
   });
 
   it('backs up and atomically migrates a v1 file on load', async () => {

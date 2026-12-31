@@ -136,8 +136,7 @@ export class ConfigRegistry {
   }
 
   async delete(id: string): Promise<void> {
-    const summaries = await this.list();
-    if (summaries.length <= 1) throw new Error('至少保留一个配置文件，无法删除最后一个配置');
+    // 工作台允许 0 配置状态（空态引导新建/导入），不再强制保留最后一个配置。
     await fs.unlink(this.resolveConfigPath(id));
   }
 
@@ -221,6 +220,13 @@ export class ConfigRegistry {
     validationErrors: string[],
     warnings: string[],
   ): ConfigSummary {
+    const incompleteFields: string[] = [];
+    if (!config.project.directory.trim()) incompleteFields.push('project.directory');
+    if (!config.server.host.trim()) incompleteFields.push('server.host');
+    if (!config.server.username.trim()) incompleteFields.push('server.username');
+    if (!config.server.remotePath.trim()) incompleteFields.push('server.remotePath');
+    const auth = config.server.authentication;
+    const pendingCredential = auth.type === 'password' ? !auth.encryptedPassword : !auth.encryptedPrivateKey;
     return {
       id: config.id,
       displayName: config.displayName,
@@ -232,6 +238,8 @@ export class ConfigRegistry {
       valid,
       validationErrors,
       warnings,
+      incompleteFields,
+      pendingCredential,
     };
   }
 

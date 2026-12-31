@@ -244,6 +244,10 @@ export interface ConfigSummary {
   valid: boolean;
   validationErrors: string[];
   warnings: string[];
+  /** 缺失的必填字段（project.directory / server.host / server.username / server.remotePath）；触发发布前拦截。 */
+  incompleteFields?: string[];
+  /** 顶层服务器尚未保存 SSH 凭据（密码或私钥密文任一缺失）。 */
+  pendingCredential?: boolean;
 }
 
 export interface ProjectInspection {
