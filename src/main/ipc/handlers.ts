@@ -15,7 +15,7 @@ import type {
 import type { DeployRequest, DeployStartResult, SaveConfigRequest } from '../../shared/ipc-types';
 import type { AppSettingsInput } from '../../shared/update-types';
 import { listEnvironments, resolveEnvironment } from '../../shared/deploy-environments';
-import { errorMessage, UserFacingError } from '../../shared/errors';
+import { CONFIG_CORRUPT_ERROR_PREFIX, errorMessage, UserFacingError } from '../../shared/errors';
 import { ConfigRegistry } from '../services/config-registry';
 import { removeTree } from '../services/build-service';
 import { DeploymentOrchestrator, type BatchDeployItem } from '../services/deployment-orchestrator';
@@ -114,7 +114,7 @@ export function registerIpcHandlers(dependencies: IpcDependencies): void {
   handle('config:import-json', importJsonArgsSchema, async (args) => dependencies.registry.toPublic(await dependencies.registry.importJson(args[0] as string, args[1] as string | undefined)));
   handle('config:save', saveArgsSchema, async (args) => {
     const request = args[0] as SaveConfigRequest;
-    const existing = await loadExisting(dependencies.registry, request.config.id);
+    const existing = await loadExisting(dependencies.registry, request.config.id, { overwriteCorrupt: request.overwriteCorrupt === true });
     const stored = await editableToStored(request.config, existing, request.credentials, secretStorage, true, request.environmentId);
     const saved = await dependencies.registry.save(stored);
     await dependencies.refreshUpdateIndicator?.();
@@ -237,10 +237,12 @@ export function registerIpcHandlers(dependencies: IpcDependencies): void {
       if (!multiEnvironment) {
         const single = results[0];
         if (!single) throw new UserFacingError('deploy-cancelled', '发布任务未执行');
+        await syncBranchMonitorAfterManualDeploy(dependencies, request.config.id, [single]);
         notifyDeployOutcome(single);
         return single;
       }
       const aggregate = aggregateDeployResults(results, environmentIds, environmentNames, request, controller.signal.aborted);
+      await syncBranchMonitorAfterManualDeploy(dependencies, request.config.id, aggregate.environmentResults ?? results);
       notifyDeployOutcome(aggregate);
       return aggregate;
     } finally {
@@ -270,9 +272,10 @@ export function registerIpcHandlers(dependencies: IpcDependencies): void {
     const credentials = args[1] as RuntimeCredentials | undefined;
     const trustUnknownHost = args[2] as boolean | undefined;
     const environmentId = args[3] as string | undefined;
-    const stored = await loadExisting(dependencies.registry, config.id);
-    const editableStored = stored ?? await editableToStored(config, undefined, credentials, secretStorage, false, environmentId);
-    const resolved = resolveRuntimeEnvironment(editableStored, environmentId);
+    // 与 ssh:test / deploy:preview 一致：按界面当前编辑态（含未保存的 host/remotePath/指纹）建连。
+    const existing = await loadExisting(dependencies.registry, config.id);
+    const stored = await editableToStored(config, existing, credentials, secretStorage, false, environmentId);
+    const resolved = resolveRuntimeEnvironment(stored, environmentId);
     const resolvedCredentials = await resolveCredentials(resolved.runtime, credentials, secretStorage);
     const connection = await dependencies.ssh.connect(resolved.runtime.server, resolvedCredentials, { trustUnknownHost });
     let snapshot;
@@ -293,9 +296,9 @@ export function registerIpcHandlers(dependencies: IpcDependencies): void {
     const releaseId = args[3] as string;
     const kind = args[4] as 'release' | 'package';
     const environmentId = args[5] as string | undefined;
-    const stored = await loadExisting(dependencies.registry, config.id);
-    const editableStored = stored ?? await editableToStored(config, undefined, credentials, secretStorage, false, environmentId);
-    const resolved = resolveRuntimeEnvironment(editableStored, environmentId);
+    const existing = await loadExisting(dependencies.registry, config.id);
+    const stored = await editableToStored(config, existing, credentials, secretStorage, false, environmentId);
+    const resolved = resolveRuntimeEnvironment(stored, environmentId);
     const resolvedCredentials = await resolveCredentials(resolved.runtime, credentials, secretStorage);
     const connection = await dependencies.ssh.connect(resolved.runtime.server, resolvedCredentials, { trustUnknownHost });
     try {
@@ -391,6 +394,30 @@ export function assertTrustedIpcSender(event: IpcMainInvokeEvent, rendererEntry:
   }
 }
 
+/**
+ * 手动发布成功后把各环境实际部署提交同步给分支监听，避免监听仍按旧检查点重复提示旧提交。
+ * 仅监听目标环境全部成功且提交一致时才会前移检查点；同步失败不影响发布结果返回。
+ */
+async function syncBranchMonitorAfterManualDeploy(
+  dependencies: IpcDependencies,
+  configId: string,
+  results: DeploymentResult[],
+): Promise<void> {
+  if (!dependencies.branchMonitor || !results.length) return;
+  try {
+    await dependencies.branchMonitor.recordManualDeployment(
+      configId,
+      results.map((result) => ({
+        environmentId: result.environmentId,
+        status: result.status,
+        commit: result.commit,
+      })),
+    );
+  } catch {
+    // 监听状态同步失败只影响提示刷新，不应改变本次发布结果。
+  }
+}
+
 function resolveRuntimeEnvironment(config: StoredDeployConfig, environmentId?: string): { runtime: StoredDeployConfig; environment?: { id: string; name: string } } {
   if (!environmentId || environmentId === 'default') return { runtime: config };
   const environment = listEnvironments(config).find((item) => item.id === environmentId);
@@ -466,12 +493,22 @@ function aggregateDeployResults(
   };
 }
 
-async function resolveCredentials(config: StoredDeployConfig, runtime: RuntimeCredentials | undefined, secretStorage: SecretStorageAdapter): Promise<RuntimeCredentials> {
-  if (runtime && (runtime.password || runtime.privateKey)) return runtime;
+/**
+ * 按配置的认证方式解析本次任务凭据：只采用与 auth.type 匹配的运行时输入，
+ * 忽略切换认证方式后残留的另一种凭据；运行时未输入时才回退到已保存的加密凭据。
+ */
+export async function resolveCredentials(config: StoredDeployConfig, runtime: RuntimeCredentials | undefined, secretStorage: SecretStorageAdapter): Promise<RuntimeCredentials> {
   const authentication = config.server.authentication;
-  if (authentication.type === 'password' && authentication.encryptedPassword) return { password: await secretStorage.decrypt(authentication.encryptedPassword) };
-  if (authentication.type === 'privateKey' && authentication.encryptedPrivateKey) return { privateKey: await secretStorage.decrypt(authentication.encryptedPrivateKey), passphrase: runtime?.passphrase };
-  return runtime || {};
+  if (authentication.type === 'password') {
+    if (runtime?.password) return { password: runtime.password };
+    if (authentication.encryptedPassword) return { password: await secretStorage.decrypt(authentication.encryptedPassword) };
+    return {};
+  }
+  if (runtime?.privateKey) return { privateKey: runtime.privateKey, passphrase: runtime.passphrase };
+  if (authentication.encryptedPrivateKey) {
+    return { privateKey: await secretStorage.decrypt(authentication.encryptedPrivateKey), passphrase: runtime?.passphrase };
+  }
+  return {};
 }
 
 /**
@@ -545,15 +582,39 @@ async function previewDeployment(
   return { current, target: { name: targetName, commit: targetCommit }, commits, dirty };
 }
 
-async function loadExisting(registry: ConfigRegistry, id: string): Promise<StoredDeployConfig | undefined> {  try {
+async function loadExisting(
+  registry: ConfigRegistry,
+  id: string,
+  options: { overwriteCorrupt?: boolean } = {},
+): Promise<StoredDeployConfig | undefined> {
+  try {
     return await registry.load(id);
   } catch (error) {
     // A future-version file is deliberately read-only. Do not let a crafted
     // v2 IPC payload overwrite it simply because the current runtime cannot
     // parse the newer schema.
     if (error instanceof UserFacingError && error.code === 'config-future-version') throw error;
-    return undefined;
+    // 只有文件不存在才算“尚无已保存配置”；已存在的损坏配置绝不静默当作空配置覆盖。
+    if (isMissingFileError(error)) return undefined;
+    if (!isCorruptConfigError(error)) throw error;
+    if (options.overwriteCorrupt === true) {
+      await registry.backupCorruptFile(id);
+      return undefined;
+    }
+    throw new UserFacingError(
+      'config-corrupt',
+      `${CONFIG_CORRUPT_ERROR_PREFIX}已保存的配置文件「${id}」损坏或无法解析（${errorMessage(error)}）；为保护原文件，已拒绝直接覆盖。确认用当前界面内容覆盖时会先把原文件备份为 .corrupt-<时间戳>.bak。`,
+    );
   }
+}
+
+function isMissingFileError(error: unknown): boolean {
+  return Boolean(error && typeof error === 'object' && 'code' in error && (error as { code?: unknown }).code === 'ENOENT');
+}
+
+function isCorruptConfigError(error: unknown): boolean {
+  if (error instanceof UserFacingError) return error.code === 'config-json' || error.code === 'config-version';
+  return error instanceof Error && (error.name === 'ZodError' || Array.isArray((error as { issues?: unknown }).issues));
 }
 
 async function recoverSession(sessionId: string, dependencies: IpcDependencies): Promise<{ ok: boolean; message: string }> {

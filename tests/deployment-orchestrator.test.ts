@@ -2,6 +2,7 @@ import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DEFAULT_CONFIG } from '../src/shared/config-schema';
+import { UserFacingError } from '../src/shared/errors';
 import { DeploymentOrchestrator, matchesAllowedRef, nodeVersionMatchesRuntime, validateConfig } from '../src/main/services/deployment-orchestrator';
 import { RecoveryService } from '../src/main/services/recovery-service';
 import { RemoteDeployService, type RemoteDeploymentState } from '../src/main/services/remote-deploy-service';
@@ -49,6 +50,7 @@ describe('DeploymentOrchestrator', () => {
     const progressPhases: Array<{ phase: string; message: string }> = [];
     await fs.mkdir(path.join(projectDirectory, 'build'), { recursive: true });
     await fs.writeFile(path.join(projectDirectory, 'build', 'index.html'), '<h1>parallel</h1>');
+    await fs.writeFile(path.join(projectDirectory, 'package.json'), '{}');
     const connection: SshConnection = {
       fingerprint: 'SHA256:test',
       exec: async () => ({ code: 0, stdout: 'ok', stderr: '' }),
@@ -291,6 +293,125 @@ describe('DeploymentOrchestrator', () => {
       expect(result.status).toBe('success');
       expect(await fs.readFile(path.join(projectDirectory, 'build', 'index.html'), 'utf8')).toContain('static');
       expect(result.artifact?.archivePath).toMatch(/\.tar\.gz$/u);
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('does not clear or stage a package-less static output when artifactPolicy is clean', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'fe-deployer-orchestrator-static-clean-'));
+    const projectDirectory = path.join(root, 'project');
+    await fs.mkdir(path.join(projectDirectory, 'build'), { recursive: true });
+    await fs.writeFile(path.join(projectDirectory, 'build', 'index.html'), '<h1>static clean</h1>');
+    const connection: SshConnection = {
+      fingerprint: 'SHA256:test',
+      exec: async () => ({ code: 0, stdout: 'ok', stderr: '' }),
+      upload: async () => undefined,
+      writeFile: async () => undefined,
+      close: () => undefined,
+    };
+    const config: StoredDeployConfig = {
+      ...structuredClone(DEFAULT_CONFIG),
+      id: 'static-clean',
+      displayName: 'Static clean',
+      project: { ...structuredClone(DEFAULT_CONFIG.project), directory: projectDirectory },
+      server: { ...structuredClone(DEFAULT_CONFIG.server), host: 'test', username: 'deploy', remotePath: '/srv/site' },
+      source: { ...structuredClone(DEFAULT_CONFIG.source), defaultRef: '', refType: 'branch', artifactPolicy: 'clean' },
+    };
+    try {
+      const result = await new DeploymentOrchestrator({
+        workDirectory: path.join(root, 'sessions'),
+        recovery: new RecoveryService(path.join(root, 'recovery')),
+        ssh: { connect: async () => connection } as unknown as SshService,
+        remote: new RemoteDeployService(),
+      }).execute({ runtime: { config, credentials: { password: 'not-used-by-fake' } } });
+      expect(result.status).toBe('success');
+      expect(await fs.readFile(path.join(projectDirectory, 'build', 'index.html'), 'utf8')).toContain('static clean');
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('cleans up prepared remote artifacts without rolling back when activation fails before switching', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'fe-deployer-orchestrator-activate-fail-'));
+    const projectDirectory = path.join(root, 'project');
+    await fs.mkdir(path.join(projectDirectory, 'build'), { recursive: true });
+    await fs.writeFile(path.join(projectDirectory, 'build', 'index.html'), '<h1>activate-fail</h1>');
+    await fs.writeFile(path.join(projectDirectory, 'package.json'), '{}');
+    const connection: SshConnection = {
+      fingerprint: 'SHA256:test',
+      exec: async () => ({ code: 0, stdout: 'ok', stderr: '' }),
+      upload: async () => undefined,
+      writeFile: async () => undefined,
+      close: () => undefined,
+    };
+    const remoteState: RemoteDeploymentState = {
+      targetPath: '/srv/site',
+      packagePath: '/srv/.incoming/release.tar.gz',
+      checksumPath: '/srv/.incoming/release.tar.gz.sha256',
+      stagePath: '/srv/.site-stage-release',
+      backupPath: '/srv/.site-backup-release',
+      releaseId: 'release',
+    };
+    const cleanup = vi.fn(async () => undefined);
+    const rollback = vi.fn(async () => undefined);
+    const fakeBuild = {
+      prepareArtifact: async () => ({
+        outputDirectory: path.join(projectDirectory, 'build'),
+        hadOutput: false,
+        nodeModulesDirectory: path.join(projectDirectory, 'node_modules'),
+        hadNodeModules: false,
+        dependenciesReused: false,
+      }),
+      installAndBuild: async () => undefined,
+      validateArtifact: async () => ({ outputDirectory: path.join(projectDirectory, 'build'), sizeBytes: 1 }),
+      restoreArtifact: async () => undefined,
+      cleanupDependencies: async () => undefined,
+    } as unknown as BuildService;
+    const fakeArchive = {
+      create: async () => ({
+        archivePath: path.join(root, 'release.tar.gz'),
+        archiveName: 'release.tar.gz',
+        sha256: 'checksum',
+        sizeBytes: 1,
+        outputDirectory: path.join(projectDirectory, 'build'),
+        releaseId: 'release',
+      }),
+    } as unknown as ArchiveService;
+    const fakeGit = {
+      isRepository: async () => false,
+      getStatus: async () => ({ currentCommit: '', detached: false, dirty: false, modifiedFiles: [], untrackedFiles: [], stagedFiles: [] }),
+    } as unknown as GitService;
+    const fakeRemote = {
+      prepare: async () => remoteState,
+      activate: async () => { throw new UserFacingError('remote-command-failed', '远程目录切换失败：REMOTE_BACKUP_EXISTS'); },
+      cleanup,
+      rollback,
+    } as unknown as RemoteDeployService;
+    const config: StoredDeployConfig = {
+      ...structuredClone(DEFAULT_CONFIG),
+      id: 'activate-fail',
+      displayName: 'Activate fail',
+      project: { ...structuredClone(DEFAULT_CONFIG.project), directory: projectDirectory },
+      server: { ...structuredClone(DEFAULT_CONFIG.server), host: 'test', username: 'deploy', remotePath: '/srv/site' },
+      source: { ...structuredClone(DEFAULT_CONFIG.source), defaultRef: '', refType: 'branch' },
+    };
+    try {
+      const result = await new DeploymentOrchestrator({
+        workDirectory: path.join(root, 'sessions'),
+        recovery: new RecoveryService(path.join(root, 'recovery')),
+        git: fakeGit,
+        build: fakeBuild,
+        archive: fakeArchive,
+        ssh: { connect: async () => connection } as unknown as SshService,
+        remote: fakeRemote,
+      }).execute({ runtime: { config, credentials: { password: 'not-used-by-fake' } } });
+
+      expect(result.status).toBe('failed');
+      expect(result.message).toContain('REMOTE_BACKUP_EXISTS');
+      expect(cleanup).toHaveBeenCalledTimes(1);
+      expect(cleanup).toHaveBeenCalledWith(connection, remoteState);
+      expect(rollback).not.toHaveBeenCalled();
     } finally {
       await fs.rm(root, { recursive: true, force: true });
     }

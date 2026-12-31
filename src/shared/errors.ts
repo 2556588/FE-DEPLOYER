@@ -1,3 +1,6 @@
+/** 损坏配置在覆盖前必须由用户显式确认；IPC 只传 message 字符串，用固定前缀让渲染层识别该错误。 */
+export const CONFIG_CORRUPT_ERROR_PREFIX = '[config-corrupt] ';
+
 export class UserFacingError extends Error {
   readonly code: string;
   readonly details?: Record<string, unknown>;

@@ -633,6 +633,234 @@ describe('BranchMonitorService', () => {
       await fs.rm(directory, { recursive: true, force: true });
     }
   });
+
+  it('drops malformed monitor state entries without crashing or losing valid history', async () => {
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'fe-deployer-monitor-malformed-'));
+    const config: StoredDeployConfig = structuredClone(DEFAULT_CONFIG);
+    config.id = 'malformed';
+    config.project.directory = directory;
+    config.source.defaultRef = 'main';
+    config.branchMonitor.enabled = true;
+    const stateFile = path.join(directory, 'monitor-state.json');
+    const record = {
+      checkedAt: '2026-01-01T00:00:00.000Z',
+      configId: 'malformed',
+      branch: 'main',
+      remoteCommit: 'a'.repeat(40),
+      checkpointCommit: 'a'.repeat(40),
+      outcome: 'unchanged',
+      message: 'ok',
+    };
+    await fs.writeFile(stateFile, JSON.stringify([
+      null,
+      'not-an-object',
+      { configId: 42 },
+      { configId: 'malformed', history: [null, { outcome: 7 }, record], checkpointCommit: 'short-hash' },
+    ]), 'utf8');
+    const service = new BranchMonitorService({
+      stateFile,
+      listConfigs: async () => [config],
+      git: { getRemoteBranchCommit: async () => 'a'.repeat(40), getCommitSummaries: async () => [] } as never,
+      deploy: async () => ({ status: 'success' }),
+      onUpdate: () => undefined,
+    });
+    try {
+      expect(await service.getHistory('malformed')).toEqual([record]);
+      expect((await fs.readdir(directory)).some((name) => name.includes('.corrupt-'))).toBe(false);
+    } finally {
+      service.stop();
+      await fs.rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it('backs up a corrupt monitor state file and resumes saving a fresh state', async () => {
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'fe-deployer-monitor-corrupt-'));
+    const config: StoredDeployConfig = structuredClone(DEFAULT_CONFIG);
+    config.id = 'corrupt';
+    config.project.directory = directory;
+    config.source.defaultRef = 'main';
+    config.branchMonitor.enabled = true;
+    const stateFile = path.join(directory, 'monitor-state.json');
+    await fs.writeFile(stateFile, '{broken state', 'utf8');
+    const service = new BranchMonitorService({
+      stateFile,
+      listConfigs: async () => [config],
+      git: { getRemoteBranchCommit: async () => 'a'.repeat(40), getCommitSummaries: async () => [] } as never,
+      deploy: async () => ({ status: 'success' }),
+      onUpdate: () => undefined,
+    });
+    try {
+      expect(await service.getStatus()).toEqual([]);
+      const backupName = (await fs.readdir(directory)).find((name) => name.startsWith('monitor-state.json.corrupt-') && name.endsWith('.bak'));
+      expect(backupName).toBeDefined();
+      expect(await fs.readFile(path.join(directory, backupName!), 'utf8')).toBe('{broken state');
+
+      await service.checkNow('corrupt');
+      expect(await service.getHistory('corrupt')).toHaveLength(1);
+      expect(JSON.parse(await fs.readFile(stateFile, 'utf8'))).toHaveLength(1);
+    } finally {
+      service.stop();
+      await fs.rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it('syncs the monitor checkpoint after a successful manual deployment of all monitored environments', async () => {
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'fe-deployer-monitor-manual-sync-'));
+    const config = multiEnvironmentConfig(directory);
+    config.branchMonitor.environmentIds = ['default', 'env-test'];
+    const stateFile = path.join(directory, 'monitor-state.json');
+    const oldCheckpoint = 'a'.repeat(40);
+    const deployed = 'b'.repeat(40);
+    await fs.writeFile(stateFile, JSON.stringify([{
+      configId: config.id,
+      identity: 'origin\0main',
+      checkpointCommit: oldCheckpoint,
+      pendingCommit: deployed,
+      ignoredPromptCommit: deployed,
+      commits: [{ sha: deployed, subject: 'fix: pending' }],
+      lastError: '旧错误',
+    }]));
+    const onCheck = vi.fn();
+    const service = new BranchMonitorService({
+      stateFile,
+      listConfigs: async () => [config],
+      git: { getRemoteBranchCommit: async () => deployed, getCommitSummaries: async () => [] } as never,
+      deploy: async () => ({ status: 'success' }),
+      onUpdate: () => undefined,
+      onCheck,
+    });
+    const results = [
+      { environmentId: undefined, status: 'success', commit: deployed },
+      { environmentId: 'env-test', status: 'success', commit: deployed },
+    ];
+    try {
+      await service.recordManualDeployment(config.id, results);
+      expect(await service.getStatus()).toEqual([]);
+      expect(onCheck).toHaveBeenCalledWith(expect.objectContaining({
+        outcome: 'publishSuccess',
+        remoteCommit: deployed,
+        checkpointCommit: oldCheckpoint,
+        commitCount: 1,
+        commits: [{ sha: deployed, subject: 'fix: pending' }],
+        message: expect.stringContaining('手动发布成功'),
+      }));
+      expect((await service.getHistory(config.id))[0]).toMatchObject({
+        outcome: 'publishSuccess',
+        remoteCommit: deployed,
+        checkpointCommit: oldCheckpoint,
+        commitCount: 1,
+        commits: [{ sha: deployed, subject: 'fix: pending' }],
+      });
+      const saved = JSON.parse(await fs.readFile(stateFile, 'utf8')) as Array<Record<string, unknown>>;
+      expect(saved[0]).toMatchObject({ checkpointCommit: deployed });
+      expect(saved[0]).not.toHaveProperty('pendingCommit');
+      expect(saved[0]).not.toHaveProperty('ignoredPromptCommit');
+      expect(saved[0]).not.toHaveProperty('commits');
+      expect(saved[0]).not.toHaveProperty('lastError');
+
+      // 下一轮监听检查应与远端一致，不再重复提示。
+      await service.checkNow(config.id);
+      expect(await service.getStatus()).toEqual([]);
+      expect((await service.getHistory(config.id))[0]).toMatchObject({ outcome: 'unchanged' });
+
+      // 同一提交再次手动发布不追加重复记录。
+      const historyLength = (await service.getHistory(config.id)).length;
+      await service.recordManualDeployment(config.id, results);
+      expect(await service.getHistory(config.id)).toHaveLength(historyLength);
+    } finally {
+      service.stop();
+      await fs.rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it('does not advance the checkpoint for failed, rolled-back, partial, mismatched or incomplete manual deployments', async () => {
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'fe-deployer-monitor-manual-unsafe-'));
+    const config = multiEnvironmentConfig(directory);
+    config.branchMonitor.environmentIds = ['default', 'env-test'];
+    const stateFile = path.join(directory, 'monitor-state.json');
+    const checkpoint = 'a'.repeat(40);
+    const pending = 'b'.repeat(40);
+    const otherCommit = 'c'.repeat(40);
+    await fs.writeFile(stateFile, JSON.stringify([{
+      configId: config.id,
+      identity: 'origin\0main',
+      checkpointCommit: checkpoint,
+      pendingCommit: pending,
+      commits: [{ sha: pending, subject: 'fix: pending' }],
+    }]));
+    const onCheck = vi.fn();
+    const service = new BranchMonitorService({
+      stateFile,
+      listConfigs: async () => [config],
+      git: { getRemoteBranchCommit: async () => pending, getCommitSummaries: async () => [] } as never,
+      deploy: async () => ({ status: 'success' }),
+      onUpdate: () => undefined,
+      onCheck,
+    });
+    const cases: Array<Array<{ environmentId?: string; status: string; commit?: string }>> = [
+      // 只传了默认环境，缺少监听目标 env-test。
+      [{ environmentId: undefined, status: 'success', commit: pending }],
+      // 监听目标中有失败 / 自动回滚 / 结果未知。
+      [{ environmentId: undefined, status: 'success', commit: pending }, { environmentId: 'env-test', status: 'failed', commit: pending }],
+      [{ environmentId: undefined, status: 'success', commit: pending }, { environmentId: 'env-test', status: 'rolledBack', commit: pending }],
+      [{ environmentId: undefined, status: 'success', commit: pending }, { environmentId: 'env-test', status: 'uncertain', commit: pending }],
+      // 各环境实际部署提交不一致或不是完整 40 位 SHA。
+      [{ environmentId: undefined, status: 'success', commit: pending }, { environmentId: 'env-test', status: 'success', commit: otherCommit }],
+      [{ environmentId: undefined, status: 'success', commit: 'bbbbbbb' }, { environmentId: 'env-test', status: 'success', commit: 'bbbbbbb' }],
+    ];
+    try {
+      for (const results of cases) {
+        await service.recordManualDeployment(config.id, results);
+        expect(await service.getStatus()).toMatchObject([{ configId: config.id, pendingCommit: pending }]);
+        expect(await service.getHistory(config.id)).toEqual([]);
+      }
+      expect(onCheck).not.toHaveBeenCalled();
+      const saved = JSON.parse(await fs.readFile(stateFile, 'utf8')) as Array<Record<string, unknown>>;
+      expect(saved[0]).toMatchObject({ checkpointCommit: checkpoint, pendingCommit: pending });
+      expect(saved[0]?.commits).toEqual([{ sha: pending, subject: 'fix: pending' }]);
+    } finally {
+      service.stop();
+      await fs.rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it('syncs when only the monitored environment succeeds even if an unmonitored environment fails', async () => {
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'fe-deployer-monitor-manual-partial-'));
+    const config = multiEnvironmentConfig(directory);
+    config.branchMonitor.environmentIds = ['default'];
+    const stateFile = path.join(directory, 'monitor-state.json');
+    const checkpoint = 'a'.repeat(40);
+    const deployed = 'b'.repeat(40);
+    await fs.writeFile(stateFile, JSON.stringify([{
+      configId: config.id,
+      identity: 'origin\0main',
+      checkpointCommit: checkpoint,
+      pendingCommit: deployed,
+      commits: [{ sha: deployed, subject: 'feat: new' }],
+    }]));
+    const service = new BranchMonitorService({
+      stateFile,
+      listConfigs: async () => [config],
+      git: { getRemoteBranchCommit: async () => deployed, getCommitSummaries: async () => [] } as never,
+      deploy: async () => ({ status: 'success' }),
+      onUpdate: () => undefined,
+    });
+    try {
+      await service.recordManualDeployment(config.id, [
+        { environmentId: undefined, status: 'success', commit: deployed },
+        { environmentId: 'env-test', status: 'failed', commit: undefined },
+      ]);
+      expect(await service.getStatus()).toEqual([]);
+      expect((await service.getHistory(config.id))[0]).toMatchObject({
+        outcome: 'publishSuccess',
+        message: expect.stringContaining('默认环境'),
+      });
+      expect((await service.getHistory(config.id))[0]?.message).not.toContain('测试');
+    } finally {
+      service.stop();
+      await fs.rm(directory, { recursive: true, force: true });
+    }
+  });
 });
 
 function multiEnvironmentConfig(directory: string): StoredDeployConfig {

@@ -304,7 +304,6 @@ export class DeploymentOrchestrator {
     let artifactRestored = false;
     let dependenciesRestored = false;
     let remoteDeployed = false;
-    let remoteActivationStarted = false;
     let remoteOutcomeUncertain = false;
     let remotePreparePromise: Promise<RemoteDeploymentState> | undefined;
     let resultStatus: DeploymentResult['status'] = 'failed';
@@ -414,9 +413,10 @@ export class DeploymentOrchestrator {
         if (remotePrepared.status === 'rejected') throw remotePrepared.reason;
         const prepared = remotePrepared.value;
         throwIfCancelled(options.signal);
-        remoteActivationStarted = true;
-        remoteDeployed = true;
         remoteState = await this.remote.activate(connection, prepared, options.signal, (message) => progress('deploying', message, 90));
+        // 仅激活成功后才标记远端已切换：激活脚本在改动前失败（如 REMOTE_BACKUP_EXISTS）
+        // 不应触发回滚，否则会把「切目录失败」误报成 partialSuccess 并尝试恢复未动过的目录。
+        remoteDeployed = true;
       } else {
         await restoreLocal();
         remoteDeployed = true;
@@ -489,7 +489,9 @@ export class DeploymentOrchestrator {
     } catch (error) {
       if (error instanceof RemoteDeploymentCancelledError || error instanceof RemoteInplaceDeploymentError || error instanceof RemoteDeploymentUncertainError) {
         remoteState = error.remoteState;
-        remoteDeployed = remoteActivationStarted || Boolean(error.remoteState.activated) || Boolean(error.remoteState.targetMutationStarted);
+        // 取消/原地解压部分完成/结果未知都按远端状态标记判断是否需要回滚或清理；
+        // 激活前失败（targetMutationStarted/activated 均为假）不再视为已部署。
+        remoteDeployed = Boolean(error.remoteState.activated) || Boolean(error.remoteState.targetMutationStarted);
         remoteOutcomeUncertain = error instanceof RemoteDeploymentUncertainError;
       }
       const cancelled = options.signal?.aborted || (error instanceof UserFacingError && error.code === 'cancelled');
@@ -700,6 +702,10 @@ export class DeploymentOrchestrator {
         // 跳过构建时产物目录就是要发布的内容，绝不暂存/清理（clean 策略会删掉它），
         // 也不做依赖暂存——后续没有安装和构建步骤。
         progress('backing-up-artifact', '跳过构建：保留现有产物目录，直接用于打包发布', 30);
+      } else if (!(await fileExists(path.join(projectDirectory, 'package.json')))) {
+        // 无 package.json 的静态项目没有安装/构建步骤：产物目录既是输入也是发布内容，
+        // 不暂存/清理（否则打包校验时目录已不存在），直接打包现有产物。
+        progress('backing-up-artifact', '未找到 package.json：现有产物目录将原样打包，不暂存也不清理', 30);
       } else {
         progress('backing-up-artifact', config.source.artifactPolicy === 'clean'
           ? '清理旧产物目录，避免不同分支产物混用'
@@ -912,4 +918,8 @@ function normalizeGitPath(value: string): string {
 
 function throwIfCancelled(signal: AbortSignal | undefined): void {
   if (signal?.aborted) throw new UserFacingError('cancelled', '操作已取消');
+}
+
+async function fileExists(filePath: string): Promise<boolean> {
+  return fs.stat(filePath).then((stat) => stat.isFile()).catch(() => false);
 }

@@ -36,5 +36,14 @@
 - 对比基准（2026-12-24 调整）：只认完整 40 位 commit SHA（统一小写）；`GitService.getCommitSummaries` 改 `%H` 返回完整 SHA（历史记录存完整 sha，UI 显示前 7 位）；非完整远端 SHA 判 invalidTarget，旧短 hash 检查点自动重置基线；发布成功后检查点优先取部署结果各环境回报的实际提交 SHA（`BranchMonitorDeployOutcome.environments[].commit`，全部目标成功且一致时），否则回退待发布提交；默认发布说明仍用 7 位短 sha。
 - 提示与任务栏（2026-12-24）：IPC `branch-monitor:check` 传 `{manual:true}`，手动检查对已「稍后」的同一待发布提交解除忽略并重新提示（不重复系统通知）；渲染层 onCheck `updateAvailable` 用 `getStatus` 补齐/同步待更新弹窗，手动检查后将该配置弹窗置顶。`TaskbarUpdateIndicator`：win32 `setOverlayIcon` 红色角标（内嵌 16x16 PNG data URL）+ 未聚焦 `flashFrame(true)`，聚焦只停闪烁保留角标；主进程按 `getStatus` 队列刷新（onNotify/onCheck/resolve/save/delete/启动），无可见待更新时清空。
 
+## 门禁与发版（2026-12-28 落地，v1.1.0）
+- lint 覆盖 `.ts/.tsx/.mjs`；typecheck = `tsc --noEmit` + `tsc -p tsconfig.scripts.json`（检查 `scripts/*.mjs`，allowJs/checkJs/NodeNext/allowImportingTsExtensions）；forge/webpack/vitest 配置纳入 tsconfig.json include。
+- `npm run test:coverage` 仅采集报告（`@vitest/coverage-v8`），不设阈值。
+- `tests/ipc-handlers.test.ts` 是 IPC 集成测试：mock electron 捕获 `ipcMain.handle`，覆盖全部通道注册、非法参数 `ipc-invalid-input`、不可信 sender `ipc-untrusted-sender`、损坏配置保存保护；用伪造 IpcMainInvokeEvent（sender id 需命中 BrowserWindow mock、URL=rendererEntry）。
+- 发版：`.github/workflows/release.yml` 由 `v*` tag 或 workflow_dispatch 触发的 Windows 任务，跑 verify:static → package:verify → make，校验 tag 与 package.json 版本一致后 `gh release create --draft` 上传三附件（已存在则 upload --clobber）；签名留手动。
+- 本地若 `out/` 旧产物被外部占用导致 package:verify 覆盖失败，可临时给 forge.config 加 `outDir` 验证后还原（不改提交内容）。
+
+- 远端监听检查点（2026-12-29）：`BranchMonitorService.recordManualDeployment(configId, perEnvResults)` 由 `deploy:start` 手动发布成功后调用；仅全部监听目标 env success 且 commit 完整一致时前移 checkpoint/清 pending+ignored 并追加 publishSuccess 检查记录；失败/rolledBack/缺 env/不一致不动。回滚（deploy:remote-rollback）不回退 checkpoint（防 autoDeploy 推回），失败/自动回滚不推进；force-push 删掉 checkpoint 提交仍走 diverged/invalidTarget。
+
 ## 用户偏好
 - 先方案确认再改代码；喜欢分条编号反馈；先读截图再改 UI。

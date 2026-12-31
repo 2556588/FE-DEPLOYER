@@ -86,6 +86,71 @@ describe('BuildService', () => {
     }
   });
 
+  it('cleans an existing output directory for a package-less static project under clean policy', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'fe-deployer-build-static-clean-'));
+    try {
+      const output = path.join(root, 'build');
+      await fs.mkdir(output, { recursive: true });
+      await fs.writeFile(path.join(output, 'old.txt'), 'old');
+      const preparation = await new BuildService().prepareArtifact(
+        {
+          directory: root,
+          packageManager: 'auto',
+          installDependencies: true,
+          install: { program: 'npm', args: ['ci'] },
+          build: { program: 'npm', args: ['run', 'build'] },
+          artifactDirectory: 'build',
+          requiredFiles: ['index.html'],
+        },
+        path.join(root, 'sessions'),
+        true,
+        undefined,
+        undefined,
+        'clean',
+      );
+
+      expect(preparation.hadOutput).toBe(true);
+      expect(preparation.backupDirectory).toBeUndefined();
+      expect(await fs.stat(output).catch(() => undefined)).toBeUndefined();
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('stages and restores an existing output directory for a package-less static project under preserve policy', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'fe-deployer-build-static-preserve-'));
+    try {
+      const output = path.join(root, 'build');
+      await fs.mkdir(output, { recursive: true });
+      await fs.writeFile(path.join(output, 'index.html'), 'original');
+      await fs.mkdir(path.join(root, 'sessions'), { recursive: true });
+      const service = new BuildService();
+      const preparation = await service.prepareArtifact(
+        {
+          directory: root,
+          packageManager: 'auto',
+          installDependencies: true,
+          install: { program: 'npm', args: ['ci'] },
+          build: { program: 'npm', args: ['run', 'build'] },
+          artifactDirectory: 'build',
+          requiredFiles: ['index.html'],
+        },
+        path.join(root, 'sessions'),
+        true,
+        undefined,
+        undefined,
+        'preserve',
+      );
+
+      expect(preparation.backupDirectory).toBeDefined();
+      expect(await fs.stat(output).catch(() => undefined)).toBeUndefined();
+      await service.restoreArtifact(preparation);
+      expect(await fs.readFile(path.join(output, 'index.html'), 'utf8')).toBe('original');
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
   it('accepts an unchanged selected source commit', async () => {
     const git = {
       getStatus: async () => ({

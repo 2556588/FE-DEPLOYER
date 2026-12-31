@@ -636,6 +636,38 @@ describe('App configuration state', () => {
     expect(within(dialog).getByText(/one · main · 2 条新提交/)).toBeInTheDocument();
   });
 
+  it('closes the update dialog when a manual deployment sync record arrives', async () => {
+    const one = publicConfig('one', 'C:/one');
+    one.source = { ...one.source, defaultRef: 'main' };
+    one.branchMonitor = { enabled: true, intervalMinutes: 5, autoDeploy: false };
+    installApi([one], async () => one);
+    const pending = monitorStatus('one', 'one', 'b'.repeat(40), { requireDeployConfirm: false });
+    vi.mocked(window.feDeployer.branchMonitor.getStatus).mockResolvedValueOnce([pending]).mockResolvedValue([]);
+    let checkListener: ((record: BranchMonitorCheckRecord) => void) | undefined;
+    vi.mocked(window.feDeployer.branchMonitor.onCheck).mockImplementation((listener) => {
+      checkListener = listener;
+      return () => undefined;
+    });
+    render(<App />);
+    expect(await screen.findByRole('dialog', { name: '远端分支更新' })).toBeInTheDocument();
+    await waitFor(() => expect(checkListener).toBeDefined());
+
+    await act(async () => {
+      checkListener?.({
+        checkedAt: '2026-12-29T06:58:50.000Z',
+        configId: 'one',
+        branch: 'main',
+        remoteCommit: 'b'.repeat(40),
+        checkpointCommit: 'a'.repeat(40),
+        outcome: 'publishSuccess',
+        commitCount: 2,
+        message: '手动发布成功：默认环境；监听检查点已同步',
+      });
+    });
+
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: '远端分支更新' })).not.toBeInTheDocument());
+  });
+
   it('shows target environments in the update dialog and navigates on notification click', async () => {
     const one = publicConfig('one', 'C:/one');
     const two = publicConfig('two', 'C:/two');
@@ -681,6 +713,115 @@ describe('App configuration state', () => {
     expect(window.feDeployer.config.load).not.toHaveBeenCalledWith('two');
     expect(screen.getByDisplayValue('C:/one-edited')).toBeInTheDocument();
     expect(screen.getByText(/未切换配置以免丢失编辑/)).toBeInTheDocument();
+  });
+
+  it('requires confirmation when any selected environment requires it and lists each target server', async () => {
+    const one = multiEnvironmentConfig();
+    one.server = { ...one.server, host: 'default.example.com', remotePath: '/srv/default' };
+    one.environments = [
+      { ...one.environments![0]!, deploymentOverrides: { requireDeployConfirm: true } },
+      one.environments![1]!,
+    ];
+    installApi([one], async () => one);
+
+    render(<App />);
+    await screen.findByDisplayValue('C:/multi');
+    fireEvent.click(screen.getByRole('button', { name: /默认环境/u }));
+    fireEvent.click(screen.getByLabelText('测试环境'));
+    fireEvent.click(screen.getByRole('button', { name: '开始构建并发布' }));
+
+    const dialog = await screen.findByRole('dialog', { name: '确认发布' });
+    expect(within(dialog).getByText(/以下目标环境已开启发布确认（测试环境）/)).toBeInTheDocument();
+    expect(within(dialog).getByText('默认环境 服务器')).toBeInTheDocument();
+    expect(within(dialog).getByText('default.example.com:22 · /srv/default')).toBeInTheDocument();
+    expect(within(dialog).getByText('测试环境 服务器')).toBeInTheDocument();
+    expect(within(dialog).getByText('192.0.2.10:22 · /srv/beta')).toBeInTheDocument();
+    expect(window.feDeployer.deploy.start).not.toHaveBeenCalled();
+  });
+
+  it('uses the selected environment downloadUrl for the APK QR dialog', async () => {
+    const base = multiEnvironmentConfig();
+    const one = {
+      ...base,
+      project: { ...base.project, type: 'reactNative' as const },
+      server: { ...base.server, host: 'default.example.com', downloadUrl: 'http://default.example.com/app.apk' },
+      environments: [
+        { ...base.environments![0]!, server: { ...base.environments![0]!.server, downloadUrl: 'http://192.0.2.10:8080/beta.apk' } },
+        base.environments![1]!,
+      ],
+    };
+    installApi([one], async () => one);
+    vi.mocked(window.feDeployer.deploy.start).mockResolvedValue({ sessionId: 's', releaseId: 'r', status: 'success', message: '发布成功' });
+
+    render(<App />);
+    await screen.findByDisplayValue('C:/multi');
+    fireEvent.change(screen.getByLabelText('发布环境'), { target: { value: 'env-beta' } });
+    fireEvent.click(screen.getByRole('button', { name: '开始构建并发布' }));
+
+    fireEvent.click(await screen.findByRole('button', { name: /APK 下载二维码/u }));
+    const dialog = await screen.findByRole('dialog', { name: 'APK 下载二维码' });
+    expect(within(dialog).getByText('http://192.0.2.10:8080/beta.apk')).toBeInTheDocument();
+    expect(within(dialog).queryByText('http://default.example.com/app.apk')).not.toBeInTheDocument();
+  });
+
+  it('shows app settings saved only after the save completes and surfaces failures', async () => {
+    const one = publicConfig('one', 'C:/one');
+    installApi([one], async () => one);
+    let resolveSave: ((value: Awaited<ReturnType<typeof window.feDeployer.appSettings.save>>) => void) | undefined;
+    vi.mocked(window.feDeployer.appSettings.save).mockImplementationOnce(() => new Promise((resolve) => { resolveSave = resolve; }));
+
+    render(<App />);
+    await screen.findByDisplayValue('C:/one');
+    fireEvent.click(screen.getByRole('button', { name: '管理配置' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: /应用设置/u }));
+    const dialog = await screen.findByRole('dialog', { name: '应用设置' });
+
+    fireEvent.click(within(dialog).getByRole('button', { name: '保存设置' }));
+    expect(within(dialog).queryByText('设置已保存')).not.toBeInTheDocument();
+    await act(async () => { resolveSave?.({ autoCheckUpdates: true }); });
+    expect(await within(dialog).findByText('设置已保存')).toBeInTheDocument();
+
+    vi.mocked(window.feDeployer.appSettings.save).mockRejectedValueOnce(new Error('磁盘只读'));
+    fireEvent.click(within(dialog).getByRole('button', { name: '保存设置' }));
+    expect(await within(dialog).findByText('磁盘只读')).toBeInTheDocument();
+    expect(within(dialog).queryByText('设置已保存')).not.toBeInTheDocument();
+  });
+
+  it('requires explicit confirmation before overwriting a corrupt config file', async () => {
+    const one = publicConfig('one', 'C:/one');
+    installApi([one], async () => one);
+    const saveMock = vi.mocked(window.feDeployer.config.save);
+    saveMock.mockRejectedValueOnce(new Error('[config-corrupt] 已保存的配置文件损坏或无法解析'));
+
+    render(<App />);
+    await screen.findByDisplayValue('C:/one');
+    fireEvent.click(screen.getByRole('button', { name: '保存配置' }));
+
+    const dialog = await screen.findByRole('dialog', { name: '覆盖损坏的配置？' });
+    expect(within(dialog).getByText(/先把原文件备份为 \.corrupt-<时间戳>\.bak/u)).toBeInTheDocument();
+    expect(saveMock).toHaveBeenCalledTimes(1);
+    expect(saveMock).toHaveBeenLastCalledWith(expect.not.objectContaining({ overwriteCorrupt: true }));
+
+    fireEvent.click(within(dialog).getByRole('button', { name: '确认覆盖' }));
+    await waitFor(() => expect(saveMock).toHaveBeenCalledTimes(2));
+    expect(saveMock).toHaveBeenLastCalledWith(expect.objectContaining({ overwriteCorrupt: true }));
+    expect(await screen.findByText(/损坏的原文件已备份为 \.corrupt-<时间戳>\.bak/u)).toBeInTheDocument();
+    expect(screen.queryByRole('dialog', { name: '覆盖损坏的配置？' })).not.toBeInTheDocument();
+  });
+
+  it('clears typed credentials when switching the authentication method', async () => {
+    const one = publicConfig('one', 'C:/one');
+    installApi([one], async () => one);
+
+    render(<App />);
+    await screen.findByDisplayValue('C:/one');
+    const passwordInput = screen.getByLabelText(/^SSH 密码/u);
+    fireEvent.change(passwordInput, { target: { value: 'secret' } });
+    expect(passwordInput).toHaveValue('secret');
+
+    fireEvent.change(screen.getByLabelText('认证方式'), { target: { value: 'privateKey' } });
+    fireEvent.change(screen.getByLabelText('认证方式'), { target: { value: 'password' } });
+    expect(screen.getByLabelText(/^SSH 密码/u)).toHaveValue('');
   });
 
   it('offers a downloaded update in a banner and installs only on explicit confirmation', async () => {

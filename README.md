@@ -22,7 +22,7 @@ npm test
 npm start
 ```
 
-提交前可运行 `npm run verify:static`，它会串行执行 lint、Node 24 类型检查、完整测试、远端 shell 语法/文件系统契约和 `git diff --check`；Windows 发布包再运行 `npm run package:verify`（Forge Windows 目录 + 真实 EXE smoke）。正式发布还要求 GitHub Actions 中的 Windows 门禁和 Ubuntu 远端脚本门禁均成功；签名与发布始终是独立的显式操作。
+提交前可运行 `npm run verify:static`，它会串行执行 lint（含 `.ts/.tsx/.mjs`）、Node 24 类型检查（含 `scripts/*.mjs`）、完整测试、远端 shell 语法/文件系统契约和 `git diff --check`；Windows 发布包再运行 `npm run package:verify`（Forge Windows 目录 + 真实 EXE smoke）。需要覆盖率报告时运行 `npm run test:coverage`（仅生成 `coverage/` 文本与 HTML 报告，不设阈值）。正式发布还要求 GitHub Actions 中的 Windows 门禁和 Ubuntu 远端脚本门禁均成功；签名与发布始终是独立的显式操作。
 
 生成桌面安装包/可分发目录：
 
@@ -42,9 +42,11 @@ npm run make
 ### 发布新版本（维护者）
 
 1. 把 `package.json` 的 `version` 升到新版本号（如 1.0.0 → 1.0.1），执行 `npm run make`。
-2. 在 GitHub 上创建 Release（如 tag `v1.0.1`），上传 `out/make/squirrel.windows/x64/` 中的两个附件：
+2. 在 GitHub 上创建 Release（如 tag `v1.1.0`），上传 `out/make/squirrel.windows/x64/` 中的三个附件：
    - `RELEASES`（文件名必须保持原样，无扩展名）
-   - `fe-deployer-<新版本>-full.nupkg`（delta nupkg 可选，仅加速下载）
+   - `fe-deployer-<新版本> Setup.exe`（Windows 安装程序）
+   - `fe_deployer-<新版本>-full.nupkg`（完整更新包，自动更新下载使用；delta nupkg 可选，仅加速下载）
+   - 也可以在推送 `v<版本>` 标签（或手动触发 Actions 的 Release Draft 工作流）后，由工作流自动完成静态门禁、打包与 `npm run make`，并把上述三个附件附加到一个**草稿** GitHub Release；检查无误后再手动发布该草稿。发布标签必须与 `package.json` 版本一致，否则工作流失败。
 3. `/releases/latest/download/<文件名>` 会自动指向最新 Release 的同名附件，因此 feed 地址固定不变，以后每次只需发布附件。
 
 版本号来自 `package.json`，`RELEASES` 中的版本必须高于本机安装版本才会触发更新。GitHub Release 附件走 CDN，需确保网络可达；私有仓库不可用（Squirrel 更新请求不带鉴权）。
@@ -150,7 +152,7 @@ npm run make
 
 发现更新后，默认弹出发布确认，说明预填上次成功发布之后的 Git 提交记录（短 SHA 和提交摘要）。可以修改说明、留空继续使用提交记录，或选择“稍后”保留更新待处理。也可开启“有更新时无需确认，自动构建并发布”；此模式仍遵循现有主机指纹、凭据、构建、健康检查和回滚规则。若启用“每次发布要求输入配置名称确认”，自动发布不可用，手动确认时仍需输入名称。
 
-首次启用只记录当前远端提交作为基线，不立即发布旧提交。发布失败或取消不会推进检查点，后续会重试。同一配置多环境时，监听目标使用共享目标分支，自动发布仅发送到默认环境。
+首次启用只记录当前远端提交作为基线，不立即发布旧提交。发布失败或取消不会推进检查点，后续会重试；主界面手动发布成功后，若所有监听目标环境均成功且实际部署提交一致，会自动把检查点同步到该提交并清除待发布提示（失败、已回滚或提交不一致时不推进检查点）。一键回滚到旧版本不会倒退监听检查点，避免自动发布立刻把版本推回去，之后远端出现的新提交仍会正常提示重试。同一配置多环境时，可在监听设置中勾选多个目标环境（默认环境以及共享目标分支一致的环境；覆盖了不同分支的环境不可勾选），发布时按配置顺序依次串行发布，失败后继续剩余环境，各环境使用各自已保存的发布说明与凭据；未勾选时使用默认环境。若任一目标环境开启“每次发布要求输入配置名称确认”，自动发布不可用且整体发布前会弹窗要求确认。
 
 每个配置保留最近 50 次检查结果，包含首次基线、无更新、发现更新、发布成功或失败、检查失败、项目忙时跳过和目标分支无效等结果。记录保存在应用本地用户数据目录的 `branch-monitor-state.json`，随应用重启保留；应用关闭期间不会生成检查记录。记录只保留简短错误摘要，不保存凭据或完整命令输出。删除配置时会一并清理对应的检查点和历史记录。
 
@@ -159,7 +161,7 @@ npm run make
 云效中建议建立一条 Codeup 流水线：
 
 1. 代码源选择 Codeup，配置凭据/服务连接，开启分支或标签触发。
-2. 构建节点选择和项目一致的 Node 版本，执行 `npm ci`（或 `pnpm install --frozen-lockfile`）及 `npm run build`。
+2. 构建节点选择和**目标前端项目**一致的 Node 版本，在目标前端项目目录执行 `npm ci`（或 `pnpm install --frozen-lockfile`）及该项目自身的构建命令（例如其 `package.json` 中的 `npm run build`；不是本工具仓库的构建命令）。
 3. 产物目录按项目填写 `build`、`dist` 等，流水线发布物只上传该目录。
 4. 部署节点使用云效主机组或 SSH 服务连接，服务器端执行校验、解压和切换；不要把密码写入脚本。
 5. 配置审批、发布窗口、失败通知、健康检查和回滚保留数。

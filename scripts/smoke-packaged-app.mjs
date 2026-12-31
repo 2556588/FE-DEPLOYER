@@ -86,12 +86,14 @@ function releaseChildHandles(child) {
   child.unref();
 }
 
+/** @returns {Promise<Error | undefined>} */
 async function terminateAfterTimeout(child) {
+  /** @type {Error | undefined} */
   let treeFailure;
   try {
     await terminateTree(child);
   } catch (error) {
-    treeFailure = error;
+    treeFailure = error instanceof Error ? error : new Error(String(error));
   }
 
   if (!hasExited(child) && !await terminateDirectChild(child)) releaseChildHandles(child);
@@ -114,7 +116,8 @@ async function smoke(options, userData) {
   let stdoutLineTooLong = false;
   let sawMarker = false;
   let timedOut = false;
-  let termination;
+  /** @type {Promise<Error | undefined>} */
+  let termination = Promise.resolve(undefined);
   let notifyTimeout;
   const timeoutReached = new Promise((resolve) => { notifyTimeout = resolve; });
   const closed = new Promise((resolve, reject) => {

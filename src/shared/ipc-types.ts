@@ -23,6 +23,8 @@ export interface SaveConfigRequest {
   credentials?: RuntimeCredentials;
   /** 本次输入凭据归属的环境 id（当前编辑环境）；缺省或 'default' 表示默认环境（顶层 server）。 */
   environmentId?: string;
+  /** 已存配置文件损坏时，用户明确确认覆盖后由主进程先备份 .corrupt-*.bak 再写入。 */
+  overwriteCorrupt?: boolean;
 }
 
 export interface DeployRequest {

@@ -5,7 +5,7 @@ import { GITHUB_RELEASES_FEED_URL } from '../../shared/update-types';
 export function AppSettingsModal({ settings, status, onSave, onCheck, onInstall, onClose }: {
   settings: AppSettings;
   status: UpdateStatus;
-  onSave: (settings: AppSettings) => void;
+  onSave: (settings: AppSettings) => Promise<void> | void;
   onCheck: () => void;
   onInstall: () => void;
   onClose: () => void;
@@ -34,7 +34,12 @@ export function AppSettingsModal({ settings, status, onSave, onCheck, onInstall,
         <span>启动后自动检查更新（延迟 30 秒，静默执行）</span>
       </label>
       <div className="action-row modal-actions">
-        <button type="button" className="button secondary" onClick={() => { onSave({ updateFeedUrl: feedUrl.trim() || undefined, autoCheckUpdates }); setMessage('设置已保存'); }}>
+        <button type="button" className="button secondary" onClick={() => {
+          setMessage('');
+          void Promise.resolve(onSave({ updateFeedUrl: feedUrl.trim() || undefined, autoCheckUpdates }))
+            .then(() => setMessage('设置已保存'))
+            .catch((error: unknown) => setMessage(error instanceof Error ? error.message : String(error)));
+        }}>
           保存设置
         </button>
         <button type="button" className="button secondary" disabled={!feedUrl.trim() || !status.supported || status.checking} onClick={() => { setMessage(''); onCheck(); }}>

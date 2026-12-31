@@ -110,11 +110,11 @@ export class BuildService {
         dependenciesMoved = true;
         throwIfCancelled(signal);
       }
-      if (hadOutput && artifactPolicy === 'clean' && hasPackageJson) {
+      if (hadOutput && artifactPolicy === 'clean') {
         onProgress?.(`清理旧产物目录：${outputDirectory}`);
         await removeTree(outputDirectory, onProgress);
         throwIfCancelled(signal);
-      } else if (hadOutput && hasPackageJson) {
+      } else if (hadOutput) {
         onProgress?.(`暂存产物目录：${outputDirectory}`);
         await crossDeviceRename(outputDirectory, backupDirectory, { signal, onProgress });
         artifactMoved = true;
@@ -288,11 +288,10 @@ export class BuildService {
   }
 
   async restoreArtifact(preparation: ArtifactPreparation, onProgress?: (message: string) => void): Promise<void> {
-    // Package-less static projects keep their existing artifact in place; it was never moved.
+    // A missing backup means the original output was never moved (hadOutput=false)
+    // or was already restored. Never move the current live output out of the way
+    // on a repeated compensation attempt.
     if (preparation.hadOutput && !preparation.backupDirectory) return;
-    // A missing backup means the original output was already restored (or was
-    // never moved). Never move the current live output out of the way on a
-    // repeated compensation attempt.
     if (preparation.backupDirectory && !(await exists(preparation.backupDirectory))) return;
     const generatedBackup = `${preparation.outputDirectory}.fe-deployer-generated-${Date.now()}`;
     if (await exists(preparation.outputDirectory)) {

@@ -546,16 +546,18 @@ printf 'FE_DEPLOYER_ROLLED_BACK\\n'`;
 export function buildRetentionScript(targetPath: string, releaseRootPath: string, keepReleases: number): string {
   const target = shellQuote(targetPath);
   const releaseRoot = shellQuote(releaseRootPath);
+  // 以 NUL/换行安全的方式遍历目录（不依赖 GNU find -printf），路径含空格也能正确保留与删除。
   return `
 release_root=${releaseRoot}
 if [ -d "$release_root" ]; then
   active=''
   if [ -L ${target} ]; then active=$(readlink ${target} || true); fi
-  count=0
-  for name in $(find "$release_root" -mindepth 1 -maxdepth 1 -type d -printf '%T@ %f\\n' 2>/dev/null | sort -nr | cut -d ' ' -f2-); do
-    count=$((count + 1))
-    if [ "$count" -le ${keepReleases} ] || [ "$release_root/$name" = "$active" ]; then continue; fi
-    rm -rf -- "$release_root/$name"
+  for entry in "$release_root"/*; do
+    if [ ! -d "$entry" ]; then continue; fi
+    mtime=$(stat -c %Y "$entry" 2>/dev/null || date -r "$entry" +%s 2>/dev/null || printf '0')
+    printf '%s\\t%s\\n' "$mtime" "$entry"
+  done | sort -nr | awk -F '\\t' -v keep=${keepReleases} -v active="$active" 'NR > keep && $2 != active { print $2 }' | while IFS= read -r stale; do
+    rm -rf -- "$stale"
   done
 fi`;
 }
@@ -600,7 +602,8 @@ if [ -d "$release_root" ] && [ -L "$target" ]; then
     printf '%s %s\\n' '${RELEASES_ACTIVE_MARKER}' "$(basename "$(readlink "$target")")"
   fi
   printf '%s\\n' '${RELEASES_ROWS_BEGIN}'
-  for release in $(find "$release_root" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort); do
+  for release in "$release_root"/*; do
+    if [ ! -d "$release" ]; then continue; fi
     name=$(basename "$release")
     mtime=$(stat -c %Y "$release" 2>/dev/null || date -r "$release" +%s 2>/dev/null || printf '0')
     sha=''
@@ -611,7 +614,8 @@ if [ -d "$release_root" ] && [ -L "$target" ]; then
 elif [ -d "$package_root" ]; then
   printf '%s %s\\n' '${RELEASES_MODE}' 'inplace'
   printf '%s\\n' '${RELEASES_ROWS_BEGIN}'
-  for package in $(find "$package_root" -mindepth 1 -maxdepth 1 -type f -name 'fe-deployer-*.tar.gz' 2>/dev/null | sort); do
+  for package in "$package_root"/fe-deployer-*.tar.gz; do
+    if [ ! -f "$package" ]; then continue; fi
     name=$(basename "$package" .tar.gz)
     mtime=$(stat -c %Y "$package" 2>/dev/null || date -r "$package" +%s 2>/dev/null || printf '0')
     sha=''

@@ -2,7 +2,13 @@
   "env": {
     "browser": true,
     "es6": true,
+    "es2022": true,
     "node": true
+  },
+  "parser": "@typescript-eslint/parser",
+  "parserOptions": {
+    "ecmaVersion": 2022,
+    "sourceType": "module"
   },
   "extends": [
     "eslint:recommended",
@@ -12,5 +18,14 @@
     "plugin:import/electron",
     "plugin:import/typescript"
   ],
-  "parser": "@typescript-eslint/parser"
+  "overrides": [
+    {
+      "files": ["scripts/**/*.mjs"],
+      "env": {
+        "browser": false,
+        "node": true,
+        "es2022": true
+      }
+    }
+  ]
 }

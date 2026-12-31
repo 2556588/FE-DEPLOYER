@@ -41,6 +41,13 @@ export interface BranchMonitorDeployOutcome {
   }>;
 }
 
+/** 手动发布流程（deploy:start）回传的单环境结果，用于在发布成功后同步监听检查点。 */
+export interface BranchMonitorManualDeployResult {
+  environmentId?: string;
+  status: string;
+  commit?: string;
+}
+
 export interface BranchMonitorNotificationEvent {
   kind: 'updateAvailable' | 'deploySuccess' | 'deployFailed';
   trigger: 'auto' | 'confirm';
@@ -410,6 +417,69 @@ export class BranchMonitorService {
     }
   }
 
+  /**
+   * 手动发布（主界面“发布”按钮走 deploy:start）成功后同步监听检查点：
+   * 仅当所有监听目标环境均在本次发布成功且实际部署提交一致（完整 40 位 SHA）时，
+   * 前移 checkpoint 并清除待发布/忽略状态，写入一条 publishSuccess 检查记录，
+   * 避免远端已发布但监听仍按旧检查点反复提示旧提交。
+   */
+  async recordManualDeployment(configId: string, results: BranchMonitorManualDeployResult[]): Promise<void> {
+    // 串行化：若后台检查正在进行，先等它结束，避免旧检查稍后覆盖本次同步。
+    const inFlight = this.inFlight.get(configId);
+    if (inFlight) await inFlight.catch(() => undefined);
+    await this.loadState();
+    const config = (await this.options.listConfigs()).find((item) => item.id === configId);
+    if (!config || (config.source.refType !== 'branch' || !config.source.defaultRef)) return;
+    const previousState = this.checkpoints.get(configId);
+    // 未启用监听且从未有过状态时无需记录；已有状态（曾启用过）则继续同步，避免重新开启后提示旧提交。
+    if (!config.branchMonitor.enabled && !previousState) return;
+    const selection = selectMonitorTargets(config);
+    if (!selection.targets.length || selection.invalid.length) return;
+    const targets = selection.targets;
+    const resultsByEnvironment = new Map<string, BranchMonitorManualDeployResult>();
+    for (const result of results) resultsByEnvironment.set(result.environmentId || DEFAULT_ENVIRONMENT_ID, result);
+    let deployedCommit: string | undefined;
+    for (const target of targets) {
+      const result = resultsByEnvironment.get(target.id);
+      if (!result || result.status !== 'success') return;
+      const commit = normalizeCommitHash(result.commit);
+      if (!commit) return;
+      if (deployedCommit && deployedCommit !== commit) return;
+      deployedCommit = commit;
+    }
+    if (!deployedCommit) return;
+    const identity = `${config.source.remote}\0${config.source.defaultRef}`;
+    const state: MonitorCheckpoint = previousState?.identity === identity
+      ? previousState
+      : { configId, identity, history: previousState?.history };
+    const alreadySynced = state.checkpointCommit === deployedCommit
+      && !state.pendingCommit
+      && !state.ignoredPromptCommit
+      && !state.lastError;
+    if (alreadySynced) return;
+    const previousCheckpoint = normalizeCommitHash(state.checkpointCommit) ?? state.checkpointCommit;
+    const pendingCommits = state.commits?.length ? capHistoryCommits(state.commits) : undefined;
+    const commitCount = state.commits?.length;
+    state.checkpointCommit = deployedCommit;
+    state.pendingCommit = undefined;
+    state.commits = undefined;
+    state.ignoredPromptCommit = undefined;
+    state.lastError = undefined;
+    state.lastCheckedAt = Date.now();
+    this.checkpoints.set(configId, state);
+    this.appendCheck(state, {
+      configId,
+      branch: config.source.defaultRef,
+      remoteCommit: deployedCommit,
+      checkpointCommit: previousCheckpoint,
+      outcome: 'publishSuccess',
+      ...(commitCount !== undefined ? { commitCount } : {}),
+      ...(pendingCommits ? { commits: pendingCommits } : {}),
+      message: `手动发布成功：${targetNames(targets)}；监听检查点已同步`,
+    });
+    await this.saveHistoryBestEffort();
+  }
+
   private async publish(
     config: StoredDeployConfig,
     state: MonitorCheckpoint,
@@ -509,15 +579,32 @@ export class BranchMonitorService {
     if (!this.loadPromise) {
       this.loadPromise = (async () => {
         try {
-          const records = JSON.parse(await fs.readFile(this.options.stateFile, 'utf8')) as MonitorCheckpoint[];
-          for (const record of records) {
-            if (!record || typeof record.configId !== 'string') continue;
-            if (record.history) record.history = record.history.slice(0, 50);
-            const checkpoint = normalizeCommitHash(record.checkpointCommit);
-            if (checkpoint) record.checkpointCommit = checkpoint;
-            record.pendingCommit = normalizeCommitHash(record.pendingCommit);
-            record.ignoredPromptCommit = normalizeCommitHash(record.ignoredPromptCommit);
-            this.checkpoints.set(record.configId, record);
+          const raw = await fs.readFile(this.options.stateFile, 'utf8');
+          let parsed: unknown;
+          try {
+            parsed = JSON.parse(raw) as unknown;
+            if (!Array.isArray(parsed)) throw new Error('branch-monitor state root is not an array');
+          } catch {
+            // 状态文件整份损坏：先备份现场再按首次运行重置，避免下次保存永久覆盖原文件。
+            await fs.copyFile(this.options.stateFile, `${this.options.stateFile}.corrupt-${Date.now()}.bak`).catch(() => undefined);
+            parsed = [];
+          }
+          for (const record of parsed as unknown[]) {
+            if (!record || typeof record !== 'object' || Array.isArray(record)) continue;
+            const checkpoint = record as MonitorCheckpoint;
+            if (typeof checkpoint.configId !== 'string' || !checkpoint.configId) continue;
+            if (Array.isArray(checkpoint.history)) {
+              checkpoint.history = checkpoint.history
+                .filter((item): item is BranchMonitorCheckRecord => Boolean(item) && typeof item === 'object' && typeof (item as BranchMonitorCheckRecord).outcome === 'string')
+                .slice(0, 50);
+            } else {
+              delete checkpoint.history;
+            }
+            const checkpointCommit = normalizeCommitHash(checkpoint.checkpointCommit);
+            if (checkpointCommit) checkpoint.checkpointCommit = checkpointCommit;
+            checkpoint.pendingCommit = normalizeCommitHash(checkpoint.pendingCommit);
+            checkpoint.ignoredPromptCommit = normalizeCommitHash(checkpoint.ignoredPromptCommit);
+            this.checkpoints.set(checkpoint.configId, checkpoint);
           }
         } catch { /* missing state file is a clean first run */ }
         this.loaded = true;

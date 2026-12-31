@@ -65,9 +65,11 @@ export class RecoveryService {
   /**
    * Clean up completed/recovered journal files and their associated session
    * directories. Orphaned session directories without a journal are also
-   * removed. This is safe to call on application startup.
+   * removed, including project-side `.fe-deployer-sessions` roots passed via
+   * extraSessionRoots (cross-drive projects keep sessions beside the project).
+   * This is safe to call on application startup.
    */
-  async cleanupStale(workDirectory: string): Promise<void> {
+  async cleanupStale(workDirectory: string, extraSessionRoots: string[] = []): Promise<void> {
     await this.ensureDirectory();
     const journalEntries = await fs.readdir(this.directory, { withFileTypes: true });
     const journalIds = new Set<string>();
@@ -93,18 +95,20 @@ export class RecoveryService {
       }
     }
 
-    // Clean up session directories.
-    try {
-      await fs.mkdir(workDirectory, { recursive: true });
-      const sessionEntries = await fs.readdir(workDirectory, { withFileTypes: true });
-      for (const entry of sessionEntries.filter((item) => item.isDirectory())) {
-        const sessionId = entry.name;
-        if (!journalIds.has(sessionId)) {
-          await removeTree(path.join(workDirectory, sessionId)).catch(() => undefined);
+    // Clean up orphaned session directories in every managed session root.
+    const roots = [...new Set([workDirectory, ...extraSessionRoots].filter(Boolean).map((root) => path.resolve(root)))];
+    for (const root of roots) {
+      try {
+        await fs.mkdir(root, { recursive: true });
+        const sessionEntries = await fs.readdir(root, { withFileTypes: true });
+        for (const entry of sessionEntries.filter((item) => item.isDirectory())) {
+          if (!journalIds.has(entry.name)) {
+            await removeTree(path.join(root, entry.name)).catch(() => undefined);
+          }
         }
+      } catch {
+        // A session root may not exist yet; that is fine.
       }
-    } catch {
-      // Work directory may not exist yet; that is fine.
     }
   }
 

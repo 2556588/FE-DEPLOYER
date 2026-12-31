@@ -114,6 +114,73 @@ describe('DeploymentHistoryService', () => {
     }
   });
 
+  it('skips malformed history entries while keeping valid records and redacting nested fields', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'fe-deployer-history-corrupt-entry-'));
+    try {
+      const filePath = path.join(root, 'history', 'deployments.json');
+      await fs.mkdir(path.dirname(filePath), { recursive: true });
+      await fs.writeFile(filePath, JSON.stringify([
+        {
+          sessionId: 'ok',
+          releaseId: 'rel-ok',
+          status: 'success',
+          message: 'password=topsecret',
+          recordedAt: '2026-01-02T00:00:00.000Z',
+          branch: 123,
+          artifact: 'broken',
+          events: 'not-an-array',
+          metrics: [],
+        },
+        null,
+        ['array-entry'],
+        { sessionId: 'bad-status', releaseId: 'rel-bad', status: 'mystery', message: 'x', recordedAt: '2026-01-03T00:00:00.000Z' },
+        { sessionId: 'missing-fields' },
+      ]), 'utf8');
+
+      const records = await new DeploymentHistoryService(filePath).list();
+
+      expect(records).toHaveLength(1);
+      expect(records[0]).toMatchObject({
+        sessionId: 'ok',
+        releaseId: 'rel-ok',
+        status: 'success',
+        branch: undefined,
+        artifact: undefined,
+        events: undefined,
+        metrics: undefined,
+      });
+      expect(records[0]!.message).toContain('password=<redacted>');
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('backs up a corrupt history file before resetting it and recovers on the next write', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'fe-deployer-history-corrupt-file-'));
+    try {
+      const filePath = path.join(root, 'deployments.json');
+      await fs.writeFile(filePath, '{broken json', 'utf8');
+      const service = new DeploymentHistoryService(filePath);
+
+      expect(await service.list()).toEqual([]);
+      const backupName = (await fs.readdir(root)).find((name) => name.startsWith('deployments.json.corrupt-') && name.endsWith('.bak'));
+      expect(backupName).toBeDefined();
+      expect(await fs.readFile(path.join(root, backupName!), 'utf8')).toBe('{broken json');
+
+      await service.record(result(1), new Date('2026-01-01T00:00:00.000Z'));
+      expect(await service.list()).toHaveLength(1);
+
+      const nonArrayPath = path.join(root, 'non-array.json');
+      await fs.writeFile(nonArrayPath, '{"not":"an array"}', 'utf8');
+      expect(await new DeploymentHistoryService(nonArrayPath).list()).toEqual([]);
+      const nonArrayBackup = (await fs.readdir(root)).find((name) => name.startsWith('non-array.json.corrupt-') && name.endsWith('.bak'));
+      expect(nonArrayBackup).toBeDefined();
+      expect(await fs.readFile(path.join(root, nonArrayBackup!), 'utf8')).toBe('{"not":"an array"}');
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
   it('expires records older than ninety days during a new write', async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'fe-deployer-history-'));
     try {

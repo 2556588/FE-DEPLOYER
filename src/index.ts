@@ -245,7 +245,18 @@ async function createWindow(): Promise<void> {
   // Clean up orphaned session directories and stale recovery journals from
   // previous runs. This reclaims disk space from node_modules backups that
   // were not removed due to crashes or Windows file-lock issues.
-  await recovery.cleanupStale(workDirectory).catch(() => undefined);
+  // 跨盘项目把会话目录放在项目所在磁盘旁的 `.fe-deployer-sessions`，同样需要按已保存配置补扫。
+  let projectSessionRoots: string[] = [];
+  try {
+    const summaries = await registry.list();
+    projectSessionRoots = summaries
+      .map((item) => item.projectDirectory.trim())
+      .filter(Boolean)
+      .map((directory) => path.join(path.dirname(path.resolve(directory)), '.fe-deployer-sessions'));
+  } catch {
+    projectSessionRoots = [];
+  }
+  await recovery.cleanupStale(workDirectory, projectSessionRoots).catch(() => undefined);
 
   if (!handlersRegistered) {
     registerIpcHandlers({

@@ -22,5 +22,14 @@
       "@main/*": ["src/main/*"]
     }
   },
-  "include": ["src/**/*", "tests/**/*"]
+  "include": [
+    "src/**/*",
+    "tests/**/*",
+    "forge.config.ts",
+    "webpack.main.config.ts",
+    "webpack.renderer.config.ts",
+    "webpack.rules.ts",
+    "webpack.plugins.ts",
+    "vitest.config.mts"
+  ]
 }

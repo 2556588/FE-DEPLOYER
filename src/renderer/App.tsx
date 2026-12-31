@@ -8,6 +8,7 @@ import {
   resolveNextjsOutputMode,
 } from '../shared/config-schema';
 import { DEFAULT_ENVIRONMENT_ID, listMonitorEnvironmentOptions } from '../shared/deploy-environments';
+import { CONFIG_CORRUPT_ERROR_PREFIX } from '../shared/errors';
 import type {
   ConfigSummary,
   DeployEnvironment,
@@ -66,6 +67,7 @@ type RollbackDialogState = {
 type ConfirmDialogState =
   | { mode: 'discard' }
   | { mode: 'switch'; nextId: string }
+  | { mode: 'overwrite-corrupt' }
   | { mode: 'delete'; configId: string; displayName: string }
   | { mode: 'discard-recovery'; sessionId: string; branchLabel: string };
 
@@ -475,6 +477,24 @@ export function App(): JSX.Element {
     if (deployEnvironmentOptions.length > 1 && deployTargetIds.length === deployEnvironmentOptions.length) return `全部环境（${deployTargetIds.length}）`;
     return deployTargetIds.map((id) => deployEnvironmentOptions.find((item) => item.id === id)?.name || id).join('、');
   }, [deployTargetIds, deployEnvironmentOptions]);
+  /** 本次目标环境的确认要求与目标服务器：任一目标环境开启 requireDeployConfirm 即需整体确认。 */
+  const deployConfirmTargets = useMemo(() => {
+    if (!config) return [];
+    return deployTargetIds.map((id) => {
+      const environment = id === DEFAULT_ENVIRONMENT_ID ? undefined : config.environments?.find((item) => item.id === id);
+      const deployment = environment?.deploymentOverrides
+        ? { ...config.deployment, ...environment.deploymentOverrides }
+        : config.deployment;
+      return {
+        id,
+        name: deployEnvironmentOptions.find((item) => item.id === id)?.name || id,
+        server: environment?.server ?? config.server,
+        requiresConfirm: Boolean(deployment.requireDeployConfirm),
+      };
+    });
+  }, [config, deployTargetIds, deployEnvironmentOptions]);
+  const deployConfirmRequired = deployConfirmTargets.some((item) => item.requiresConfirm);
+  const deployConfirmEnvironmentNames = deployConfirmTargets.filter((item) => item.requiresConfirm).map((item) => item.name);
 
   /** 勾选/取消一个发布环境；至少保留一个目标，最后一个不允许取消。 */
   const toggleDeployEnvironment = (environmentId: string): void => {
@@ -673,22 +693,37 @@ export function App(): JSX.Element {
     }
   };
 
-  const saveConfig = async (): Promise<void> => {
+  const saveConfig = async (options: { overwriteCorrupt?: boolean } = {}): Promise<void> => {
     if (!config) return;
     setBusy(true);
     try {
       // 凭据归属当前编辑环境：附加环境保存时带上 environmentId，避免密码写进默认环境。
-      const saved = await window.feDeployer.config.save({ config, credentials, environmentId: activeEnvironmentId !== DEFAULT_ENVIRONMENT_ID ? activeEnvironmentId : undefined });
+      const saved = await window.feDeployer.config.save({
+        config,
+        credentials,
+        environmentId: activeEnvironmentId !== DEFAULT_ENVIRONMENT_ID ? activeEnvironmentId : undefined,
+        ...(options.overwriteCorrupt ? { overwriteCorrupt: true } : {}),
+      });
       setConfig(saved);
       setSelectedId(saved.id);
       setCredentials({});
       setPendingFingerprint('');
       setTrustUnknownHost(false);
       setIsDirty(false);
+      setConfirmDialog(undefined);
       await refreshSummaries();
-      setNotice({ kind: 'success', text: '配置已保存；未保存的界面修改不会自动写入文件。' });
+      setNotice({ kind: 'success', text: options.overwriteCorrupt
+        ? '配置已保存；损坏的原文件已备份为 .corrupt-<时间戳>.bak。'
+        : '配置已保存；未保存的界面修改不会自动写入文件。' });
     } catch (error) {
-      setNotice({ kind: 'error', text: getErrorMessage(error) });
+      const message = getErrorMessage(error);
+      if (!options.overwriteCorrupt && message.includes(CONFIG_CORRUPT_ERROR_PREFIX)) {
+        // 已存配置损坏：不静默覆盖，弹确认框；确认后主进程先备份原文件再写入。
+        setConfirmDialog({ mode: 'overwrite-corrupt' });
+        setNotice({ kind: 'warning', text: message.replace(CONFIG_CORRUPT_ERROR_PREFIX, '') });
+      } else {
+        setNotice({ kind: 'error', text: message });
+      }
     } finally {
       setBusy(false);
     }
@@ -712,6 +747,10 @@ export function App(): JSX.Element {
   const submitConfirmDialog = async (): Promise<void> => {
     const dialog = confirmDialog;
     if (!dialog || busy) return;
+    if (dialog.mode === 'overwrite-corrupt') {
+      await saveConfig({ overwriteCorrupt: true });
+      return;
+    }
     setConfirmDialog(undefined);
     if (dialog.mode === 'discard') {
       try {
@@ -929,11 +968,11 @@ export function App(): JSX.Element {
     }
   };
 
-  /** 发布入口：当前环境开启 requireDeployConfirm 时先要求输入配置名称确认，每次发布都重新确认。 */
+  /** 发布入口：任一目标环境开启 requireDeployConfirm 时先要求输入配置名称确认，每次发布都重新确认。 */
   const startDeploy = (): void => {
     if (!config) return;
     setDeployEnvPickerOpen(false);
-    if (effectiveDeployment?.requireDeployConfirm) {
+    if (deployConfirmRequired) {
       setDeployConfirmDialog({ value: '' });
       return;
     }
@@ -1068,12 +1107,8 @@ export function App(): JSX.Element {
   };
 
   const saveAppSettings = async (settings: AppSettings): Promise<void> => {
-    try {
-      setAppSettings(await window.feDeployer.appSettings.save(settings));
-      setNotice({ kind: 'success', text: '应用设置已保存' });
-    } catch (error) {
-      setNotice({ kind: 'error', text: getErrorMessage(error) });
-    }
+    setAppSettings(await window.feDeployer.appSettings.save(settings));
+    setNotice({ kind: 'success', text: '应用设置已保存' });
   };
 
   const checkUpdate = async (): Promise<void> => {
@@ -1411,7 +1446,7 @@ export function App(): JSX.Element {
           </div>
           <div className="two-columns">
             <Field label="用户名"><input value={server.username} placeholder="deploy" onChange={(event) => updateActiveServer((current) => ({ ...current, username: event.target.value }))} /></Field>
-            <Field label="认证方式"><select value={auth.type} onChange={(event) => updateActiveServer((current) => ({ ...current, authentication: event.target.value === 'password' ? { type: 'password', savePassword: false, hasSavedCredential: false } : { type: 'privateKey', savePassword: false, hasSavedCredential: false } }))}><option value="password">密码</option><option value="privateKey">私钥</option></select></Field>
+            <Field label="认证方式"><select value={auth.type} onChange={(event) => { const type = event.target.value === 'password' ? 'password' : 'privateKey'; setCredentials({}); updateActiveServer((current) => ({ ...current, authentication: { type, savePassword: false, hasSavedCredential: false } })); }}><option value="password">密码</option><option value="privateKey">私钥</option></select></Field>
           </div>
           {auth.type === 'password' ? <div className="field-with-toggle">
             <Field label="SSH 密码" hint={auth.hasSavedCredential ? '已保存加密密码；留空表示沿用已保存密码' : '留空则只使用当前任务输入'}><div className="input-with-button"><input type={showPassword ? 'text' : 'password'} value={credentials.password || ''} autoComplete="off" onChange={(event) => setCredentials((previous) => ({ ...previous, password: event.target.value }))} /><button type="button" className="button secondary" aria-label={showPassword ? '隐藏密码' : '显示密码'} onClick={() => setShowPassword((v) => !v)}><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg></button></div></Field>
@@ -1457,7 +1492,7 @@ export function App(): JSX.Element {
       </main>
 
       <section className="bottom-grid">
-        <div className="card progress-card"><div className="card-heading"><div><span className="eyebrow">LIVE</span><h2>执行进度</h2></div>{lastDeploy?.status === 'success' && lastDeploy.configId === config.id && config.project.type === 'reactNative' && config.server.downloadUrl && <button className="button secondary" onClick={() => void openApkQr(config.server.downloadUrl!)}><Icon name="qr-code" size={13} />APK 下载二维码</button>}{progress && <span className="phase-label">{phaseLabel(progress.phase)}{progress.percent !== undefined ? ` · ${progress.percent}%` : ''}</span>}</div><div className="progress-track" role="progressbar" aria-label="发布进度" aria-valuemin={0} aria-valuemax={100} aria-valuenow={progress?.percent ?? 0}><div className={`progress-value${progress?.phase === 'completed' ? ' is-done' : ''}`} style={{ width: `${progress?.percent || 0}%` }} /></div><div className="log-window" ref={logWindowRef} role="log" aria-label="任务日志" onScroll={(event) => { const element = event.currentTarget; logStickBottomRef.current = element.scrollHeight - element.scrollTop - element.clientHeight < 32; }}>{logs.length ? logs.map((line, index) => {
+        <div className="card progress-card"><div className="card-heading"><div><span className="eyebrow">LIVE</span><h2>执行进度</h2></div>{lastDeploy?.status === 'success' && lastDeploy.configId === config.id && config.project.type === 'reactNative' && server.downloadUrl && <button className="button secondary" onClick={() => void openApkQr(server.downloadUrl!)}><Icon name="qr-code" size={13} />APK 下载二维码</button>}{progress && <span className="phase-label">{phaseLabel(progress.phase)}{progress.percent !== undefined ? ` · ${progress.percent}%` : ''}</span>}</div><div className="progress-track" role="progressbar" aria-label="发布进度" aria-valuemin={0} aria-valuemax={100} aria-valuenow={progress?.percent ?? 0}><div className={`progress-value${progress?.phase === 'completed' ? ' is-done' : ''}`} style={{ width: `${progress?.percent || 0}%` }} /></div><div className="log-window" ref={logWindowRef} role="log" aria-label="任务日志" onScroll={(event) => { const element = event.currentTarget; logStickBottomRef.current = element.scrollHeight - element.scrollTop - element.clientHeight < 32; }}>{logs.length ? logs.map((line, index) => {
           const info = parseLogLine(line);
           return <div className={`log-line${info.className}`} key={`${index}-${line}`}>{info.tag && <span className="log-tag">{info.tag}</span>}{info.message}</div>;
         }) : <div className="log-empty"><Icon name="terminal" size={20} /><span>任务日志会显示在这里</span></div>}</div></div>
@@ -1513,7 +1548,7 @@ export function App(): JSX.Element {
       {appSettingsOpen && appSettings && updateStatus && <AppSettingsModal
         settings={appSettings}
         status={updateStatus}
-        onSave={(settings) => void saveAppSettings(settings)}
+        onSave={(settings) => saveAppSettings(settings)}
         onCheck={() => void checkUpdate()}
         onInstall={() => void installUpdate()}
         onClose={() => setAppSettingsOpen(false)}
@@ -1526,13 +1561,15 @@ export function App(): JSX.Element {
           <div className="card-heading">
             <div><span className="eyebrow">CONFIRM</span><h2 id="deploy-confirm-dialog-title">确认发布</h2></div>
           </div>
-          <p className="modal-message">此配置已开启发布确认。请核对目标信息，并完整输入配置名称后才能执行发布。</p>
+          <p className="modal-message">以下目标环境已开启发布确认（{deployConfirmEnvironmentNames.join('、')}）。请核对目标信息，并完整输入配置名称后才能执行发布。</p>
           <ul className="deploy-confirm-list">
             <li><span>配置</span><strong>{config.displayName}</strong></li>
             <li><span>环境</span><strong>{deployTargetIds.map((id) => deployEnvironmentOptions.find((item) => item.id === id)?.name || id).join('、')}{deployTargetIds.length > 1 && '（按顺序依次发布；失败继续后续环境，说明与凭据按各环境已保存内容使用）'}</strong></li>
+            <li><span>需确认环境</span><strong>{deployConfirmEnvironmentNames.join('、')}</strong></li>
             <li><span>发布目标</span><strong>{source.refType === 'workspace' ? '当前工作区' : source.defaultRef || '当前分支'}</strong></li>
-            <li><span>服务器</span><strong>{server.host}:{server.port}</strong></li>
-            <li><span>远程目录</span><strong>{server.remotePath || '（未填写）'}</strong></li>
+            {deployConfirmTargets.map((item) => (
+              <li key={item.id}><span>{item.name} 服务器</span><strong>{item.server.host}:{item.server.port} · {item.server.remotePath || '（未填写远程目录）'}</strong></li>
+            ))}
           </ul>
           <form onSubmit={(event) => { event.preventDefault(); confirmDeploy(); }}>
             <div className="field modal-field">
@@ -1679,12 +1716,12 @@ export function App(): JSX.Element {
       {confirmDialog && <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget && !busy) setConfirmDialog(undefined); }} onKeyDown={(event) => { if (event.key === 'Escape' && !busy) setConfirmDialog(undefined); trapModalTab(event); }}>
         <div className="modal-card" role="dialog" aria-modal="true" aria-labelledby="confirm-dialog-title">
           <div className="card-heading">
-            <div><span className="eyebrow">{confirmDialog.mode === 'delete' ? 'DELETE CONFIG' : confirmDialog.mode === 'discard-recovery' ? 'DISCARD RECOVERY' : 'UNSAVED CHANGES'}</span><h2 id="confirm-dialog-title">{confirmDialog.mode === 'discard' ? '放弃临时修改？' : confirmDialog.mode === 'switch' ? '切换配置文件？' : confirmDialog.mode === 'discard-recovery' ? '清除恢复任务？' : '删除配置文件？'}</h2></div>
+            <div><span className="eyebrow">{confirmDialog.mode === 'delete' ? 'DELETE CONFIG' : confirmDialog.mode === 'discard-recovery' ? 'DISCARD RECOVERY' : confirmDialog.mode === 'overwrite-corrupt' ? 'OVERWRITE CONFIG' : 'UNSAVED CHANGES'}</span><h2 id="confirm-dialog-title">{confirmDialog.mode === 'discard' ? '放弃临时修改？' : confirmDialog.mode === 'switch' ? '切换配置文件？' : confirmDialog.mode === 'discard-recovery' ? '清除恢复任务？' : confirmDialog.mode === 'overwrite-corrupt' ? '覆盖损坏的配置？' : '删除配置文件？'}</h2></div>
           </div>
-          <p className="modal-message">{confirmDialog.mode === 'discard' ? '当前界面的修改尚未保存，确认重新读取配置文件吗？' : confirmDialog.mode === 'switch' ? '切换后会放弃当前界面的临时修改，确认继续吗？' : confirmDialog.mode === 'discard-recovery' ? `将删除“${confirmDialog.branchLabel}”的恢复日志和会话备份文件，本地分支与产物保持当前样子、不再自动恢复，确认清除吗？` : `配置“${confirmDialog.displayName}”及其本地配置文件将被删除，且无法通过本工具恢复，确认继续吗？`}</p>
+          <p className="modal-message">{confirmDialog.mode === 'discard' ? '当前界面的修改尚未保存，确认重新读取配置文件吗？' : confirmDialog.mode === 'switch' ? '切换后会放弃当前界面的临时修改，确认继续吗？' : confirmDialog.mode === 'discard-recovery' ? `将删除“${confirmDialog.branchLabel}”的恢复日志和会话备份文件，本地分支与产物保持当前样子、不再自动恢复，确认清除吗？` : confirmDialog.mode === 'overwrite-corrupt' ? '已保存的配置文件无法解析。确认覆盖会用当前界面内容写入，并先把原文件备份为 .corrupt-<时间戳>.bak，原文件不会被静默覆盖。' : `配置“${confirmDialog.displayName}”及其本地配置文件将被删除，且无法通过本工具恢复，确认继续吗？`}</p>
           <div className="action-row modal-actions">
             <button type="button" className="button secondary" disabled={busy} autoFocus onClick={() => setConfirmDialog(undefined)}>取消</button>
-            <button type="button" className={confirmDialog.mode === 'delete' || confirmDialog.mode === 'discard-recovery' ? 'button danger' : 'button primary'} disabled={busy} onClick={() => void submitConfirmDialog()}>{confirmDialog.mode === 'delete' ? '删除' : confirmDialog.mode === 'discard-recovery' ? '清除' : '确认'}</button>
+            <button type="button" className={confirmDialog.mode === 'delete' || confirmDialog.mode === 'discard-recovery' || confirmDialog.mode === 'overwrite-corrupt' ? 'button danger' : 'button primary'} disabled={busy} onClick={() => void submitConfirmDialog()}>{confirmDialog.mode === 'delete' ? '删除' : confirmDialog.mode === 'discard-recovery' ? '清除' : confirmDialog.mode === 'overwrite-corrupt' ? '确认覆盖' : '确认'}</button>
           </div>
         </div>
       </div>}

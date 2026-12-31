@@ -1,5 +1,7 @@
 # M2 Command, Git, and Source Identity Implementation Plan
 
+> **历史计划存档：** 本文只记录当时实施过程的计划与勾选进度，复选框不代表当前代码或需求现状；现状请以 README、CHANGELOG 以及当前源码与测试为准。
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Make every local command and Git operation fail explicitly when it fails, preserve cancellation semantics, and prove that the artifact was built from the selected source with the same external toolchain.

@@ -123,7 +123,12 @@ export const branchMonitorResolveArgsSchema = z.tuple([idSchema, z.enum(['publis
 export const duplicateArgsSchema = z.tuple([idSchema, z.string().max(256).optional()]);
 export const importArgsSchema = z.tuple([z.string().min(1).max(4096), idSchema.optional()]);
 export const importJsonArgsSchema = z.tuple([z.string().min(1).max(1024 * 1024), idSchema.optional()]);
-export const saveArgsSchema = z.tuple([z.object({ config: publicDeployConfigSchema, credentials: runtimeCredentialsSchema.optional(), environmentId: environmentIdSchema.optional() })]);
+export const saveArgsSchema = z.tuple([z.object({
+  config: publicDeployConfigSchema,
+  credentials: runtimeCredentialsSchema.optional(),
+  environmentId: environmentIdSchema.optional(),
+  overwriteCorrupt: z.boolean().optional(),
+})]);
 export const directoryArgsSchema = z.tuple([pathSchema]);
 export const remoteArgsSchema = z.tuple([pathSchema, z.string().max(256).optional()]);
 export const sshTestArgsSchema = z.tuple([

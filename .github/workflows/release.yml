@@ -1,0 +1,97 @@
+name: Release Draft
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '发布标签（形如 v1.1.0；留空则取 v<package.json version>）'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  windows-release:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci
+      - run: npm run verify:static
+      - run: npm run package:verify
+      - run: npm run make
+
+      - name: Resolve release tag and verify version
+        id: meta
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          DISPATCH_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          version="$(node -p "require('./package.json').version")"
+          if [ "$EVENT_NAME" = "push" ]; then
+            tag="$REF_NAME"
+          else
+            tag="$DISPATCH_TAG"
+          fi
+          if [ -z "$tag" ]; then tag="v${version}"; fi
+          if [ "$tag" != "v${version}" ]; then
+            echo "::error::发布标签 $tag 与 package.json 版本 v${version} 不一致"
+            exit 1
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+
+      - name: Verify Squirrel update assets
+        shell: bash
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          out="out/make/squirrel.windows/x64"
+          ls -la "$out"
+          test -f "$out/RELEASES"
+          test -f "$out/fe-deployer-${VERSION} Setup.exe"
+          test -f "$out/fe_deployer-${VERSION}-full.nupkg"
+
+      # 代码签名目前是独立、手动的发布步骤：未配置证书时不做签名。
+      # 后续接入签名时，在此处安装证书并给 Setup.exe / nupkg 签名，再创建 Release。
+
+      - name: Create draft GitHub Release with update assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          out="out/make/squirrel.windows/x64"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" \
+              "$out/RELEASES" \
+              "$out/fe-deployer-${VERSION} Setup.exe" \
+              "$out/fe_deployer-${VERSION}-full.nupkg" \
+              --clobber
+          else
+            gh release create "$TAG" \
+              "$out/RELEASES" \
+              "$out/fe-deployer-${VERSION} Setup.exe" \
+              "$out/fe_deployer-${VERSION}-full.nupkg" \
+              --draft \
+              --title "FE Deployer ${VERSION}" \
+              --target "$GITHUB_SHA"
+          fi

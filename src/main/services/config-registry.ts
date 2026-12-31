@@ -118,6 +118,23 @@ export class ConfigRegistry {
     return this.save(copy);
   }
 
+  /**
+   * 覆盖损坏/无法解析的配置前，把原文件原样复制为 .corrupt-<时间戳>.bak。
+   * 原文件不存在时返回 undefined（正常首次保存无需备份）。
+   */
+  async backupCorruptFile(idOrFilePath: string): Promise<string | undefined> {
+    const filePath = this.resolveConfigPath(idOrFilePath);
+    try {
+      await fs.access(filePath);
+    } catch (error) {
+      if (error && typeof error === 'object' && 'code' in error && (error as { code?: string }).code === 'ENOENT') return undefined;
+      throw error;
+    }
+    const backupPath = `${filePath}.corrupt-${Date.now()}.bak`;
+    await fs.copyFile(filePath, backupPath, fs.constants.COPYFILE_EXCL);
+    return backupPath;
+  }
+
   async delete(id: string): Promise<void> {
     const summaries = await this.list();
     if (summaries.length <= 1) throw new Error('至少保留一个配置文件，无法删除最后一个配置');

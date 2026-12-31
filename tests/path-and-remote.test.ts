@@ -11,6 +11,7 @@ import {
   buildFinalizeScript,
   buildInplaceExtractScript,
   buildInplaceRetentionScript,
+  buildListReleasesScript,
   buildMergeActivateScript,
   buildMergePrepareScript,
   buildPreflightScript,
@@ -68,8 +69,41 @@ describe('path validation and remote scripts', () => {
     const missingBackupRollback = buildRollbackScript('/home/mes-sass/mes.bc', '/home/mes-sass/.backup', '/tmp/a', '/tmp/a.sha256', undefined, undefined, true);
     expect(missingBackupRollback).toContain('REMOTE_BACKUP_MISSING');
     expect(buildRollbackScript('/home/mes-sass/mes.bc', '/home/mes-sass/.backup', '/tmp/a', '/tmp/a.sha256', undefined, '/home/mes-sass/.stage/release')).toContain("rm -rf -- '/home/mes-sass/.stage/release'");
-    expect(buildRetentionScript('/home/mes-sass/mes.bc', '/home/mes-sass/.mes.bc.fe-deployer-releases', 5)).toContain('count');
-    expect(buildRetentionScript('/home/mes-sass/mes.bc', '/home/mes-sass/.mes.bc.fe-deployer-releases', 5)).toContain('readlink');
+    expect(buildRetentionScript('/home/mes-sass/mes.bc', '/home/mes-sass/.mes.bc.fe-deployer-releases', 5)).toContain('stat -c %Y');
+    expect(buildRetentionScript('/home/mes-sass/mes.bc', '/home/mes-sass/.mes.bc.fe-deployer-releases', 5)).toContain('sort -nr');
+    expect(buildRetentionScript('/home/mes-sass/mes.bc', '/home/mes-sass/.mes.bc.fe-deployer-releases', 5)).not.toContain('$(find');
+    const listing = buildListReleasesScript({ targetPath: '/home/mes-sass/mes bc', controlRootPath: '/home/mes-sass/.mes bc.fe-deployer' });
+    expect(listing).not.toContain('$(find');
+    expect(listing).toContain('for package in "$package_root"/fe-deployer-*.tar.gz; do');
+  });
+
+  it('handles remote paths containing spaces in retention and release listing scripts', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'fe-deployer-space-path-'));
+    const shell = resolvePosixShell();
+    try {
+      const releaseRoot = path.join(root, 'release root');
+      for (const name of ['release one', 'release two', 'release three']) {
+        await fs.mkdir(path.join(releaseRoot, name), { recursive: true });
+      }
+      const seed = Date.now() / 1000 - 3600;
+      for (const [index, name] of ['release one', 'release two', 'release three'].entries()) {
+        await fs.utimes(path.join(releaseRoot, name), seed + index * 60, seed + index * 60);
+      }
+      await execFileAsync(shell, ['-c', buildRetentionScript('site dir', 'release root', 2)], { cwd: root });
+      expect(existsSync(path.join(releaseRoot, 'release one'))).toBe(false);
+      expect(existsSync(path.join(releaseRoot, 'release two'))).toBe(true);
+      expect(existsSync(path.join(releaseRoot, 'release three'))).toBe(true);
+
+      const controlRoot = path.join(root, 'control root');
+      await fs.mkdir(path.join(controlRoot, 'manifests'), { recursive: true });
+      await fs.mkdir(path.join(controlRoot, 'packages'), { recursive: true });
+      await fs.writeFile(path.join(controlRoot, 'packages', 'fe-deployer-sha256-abc-1764561601234.tar.gz'), 'x');
+      const listed = await execFileAsync(shell, ['-c', buildListReleasesScript({ targetPath: 'site dir', controlRootPath: 'control root' })], { cwd: root });
+      expect(listed.stdout).toContain('FE_DEPLOYER_MODE inplace');
+      expect(listed.stdout).toContain('fe-deployer-sha256-abc-1764561601234\t');
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
   });
 
   it('reports every missing remote capability before it mutates the target', async () => {

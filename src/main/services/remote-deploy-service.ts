@@ -189,7 +189,6 @@ export class RemoteDeployService {
     };
     if (options.deployment.strategy === 'merge') state.backupPath = backupPath;
     let releaseReused = false;
-    const targetMutationStarted = false;
     let lockAcquired = false;
     // 磁盘预检需求：上传包与解压内容会同时存在于同一文件系统，二者之和加 10% 余量。
     const extractedBytes = options.extractedSizeBytes && options.extractedSizeBytes > 0
@@ -257,7 +256,7 @@ export class RemoteDeployService {
       }
 
       if (inplace) {
-        const prepared = { ...state, releaseReused, targetMutationStarted, phase: 'prepared' as const };
+        const prepared = { ...state, releaseReused, phase: 'prepared' as const };
         await writeManifest(options.connection, manifestPath, manifestForPreparedState(prepared), options.signal);
         return prepared;
       }
@@ -278,19 +277,16 @@ export class RemoteDeployService {
       await writeManifest(options.connection, manifestPath, manifestForPreparedState(prepared), options.signal);
       return prepared;
     } catch (error) {
-      const cleanupPaths = inplace
-        ? targetMutationStarted
-          ? [uploadPackagePath, uploadChecksumPath]
-          : [uploadPackagePath, uploadChecksumPath, packagePath, checksumPath]
-        : [uploadPackagePath, uploadChecksumPath, packagePath, checksumPath];
+      // prepare 阶段只上传/校验/解压到 stage 或版本目录，绝不改动发布目录本身；
+      // 已开始的 inplace 叠加解压由 activate 负责标记并报告部分成功。
+      const cleanupPaths = [uploadPackagePath, uploadChecksumPath, packagePath, checksumPath];
       if (stagePath) cleanupPaths.push(stagePath);
       if (versioned && releasePath && !releaseReused) cleanupPaths.push(releasePath);
       if (lockAcquired) {
         await cleanupIncoming(options.connection, cleanupPaths, lockPath, lockOwner).catch(() => undefined);
       }
-      const failedState = { ...state, releaseReused, targetMutationStarted };
+      const failedState = { ...state, releaseReused };
       if (options.signal?.aborted) throw new RemoteDeploymentCancelledError(failedState);
-      if (inplace && targetMutationStarted) throw new RemoteInplaceDeploymentError(failedState, error);
       throw error;
     }
   }
@@ -571,6 +567,8 @@ export class RemoteDeployService {
         requiredFile: options.requiredFile || 'index.html',
         requiredFiles: options.requiredFiles,
       }), options.signal);
+      // 通道关闭时退出码未知：解压可能已部分生效，绝不能按失败/成功任一侧静默继续或改写指针。
+      if (result.code === null) this.throwRollbackUncertain();
       if (result.code !== 0) this.throwRollbackFailure(result);
       // 历史包名 = fe-deployer-<releaseId>-<时间戳>，manifest 按剥离时间戳后的 releaseId 记录。
       const manifestId = targetReleaseId.replace(/^fe-deployer-/u, '').replace(/-\d{13}$/u, '');
@@ -587,8 +585,13 @@ export class RemoteDeployService {
       requiredFile: options.requiredFile || 'index.html',
       requiredFiles: options.requiredFiles,
     }), options.signal);
+    if (result.code === null) this.throwRollbackUncertain();
     if (result.code !== 0) this.throwRollbackFailure(result);
     await this.writePointerFromManifest(connection, remotePath, targetReleaseId, options.signal);
+  }
+
+  private throwRollbackUncertain(): never {
+    throw new UserFacingError('rollback-uncertain', '远程回滚命令通道在切换过程中关闭，远端当前版本无法确认；未改写线上版本指针，请重新打开发布历史核对远端状态后再操作');
   }
 
   private throwRollbackFailure(result: { code: number | null; stdout: string; stderr: string }): never {

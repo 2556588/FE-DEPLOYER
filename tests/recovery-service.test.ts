@@ -28,6 +28,23 @@ describe('RecoveryService', () => {
     }
   });
 
+  it('removes orphaned session directories from extra project-side roots during cleanup', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'fe-deployer-recovery-extra-'));
+    const fallbackWorkDirectory = path.join(root, 'app-sessions');
+    const projectRoot = path.join(root, '.fe-deployer-sessions');
+    const orphanDirectory = path.join(projectRoot, 'orphan-session');
+    try {
+      await fs.mkdir(orphanDirectory, { recursive: true });
+      await fs.writeFile(path.join(orphanDirectory, 'archive.tar.gz'), 'temporary');
+
+      await new RecoveryService(path.join(root, 'journals')).cleanupStale(fallbackWorkDirectory, [projectRoot]);
+
+      expect(await fs.stat(orphanDirectory).catch(() => undefined)).toBeUndefined();
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
   it('removes a completed project-side session directory during stale cleanup', async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'fe-deployer-recovery-'));
     const journalDirectory = path.join(root, 'journals');

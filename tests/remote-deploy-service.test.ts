@@ -846,6 +846,30 @@ describe('RemoteDeployService remote releases & one-click rollback', () => {
     expect(execs.some((command) => command.includes('tar -xzf') && command.includes('.fe-deployer/packages/'))).toBe(true);
     expect(writes.some((path) => path.endsWith('manifests/current.json.part'))).toBe(true);
   });
+
+  it('treats an unknown rollback exit code as uncertain and never rewrites the current pointer', async () => {
+    const service = new RemoteDeployService();
+    const writes: string[] = [];
+    const execs: string[] = [];
+    const connection: SshConnection = {
+      fingerprint: 'SHA256:test',
+      exec: async (command) => {
+        execs.push(command);
+        return { code: null, stdout: '', stderr: '' };
+      },
+      upload: async () => undefined,
+      writeFile: async (path) => { writes.push(path); },
+      close: () => undefined,
+    };
+
+    await expect(service.rollbackToRelease(connection, '/srv/app', 'rel-old', { kind: 'release' }))
+      .rejects.toMatchObject({ code: 'rollback-uncertain', message: expect.stringContaining('未改写线上版本指针') });
+    await expect(service.rollbackToRelease(connection, '/srv/app', `fe-deployer-sha256-${'d'.repeat(64)}-1764561601234`, { kind: 'package' }))
+      .rejects.toMatchObject({ code: 'rollback-uncertain' });
+
+    expect(execs).toHaveLength(2);
+    expect(writes).toEqual([]);
+  });
 });
 
 describe('RemoteDeployService cleanup command assembly', () => {
