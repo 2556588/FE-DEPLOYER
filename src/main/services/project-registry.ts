@@ -74,12 +74,11 @@ export class ProjectRegistry {
       }
       const existing = state.status === 'ok' ? state.projects : [];
       const now = new Date().toISOString();
+      // upsert 语义：id 存在则更新，不存在则按调用方给的 id 原样创建（脱敏包导入场景）。
       const previous = input.id ? existing.find((item) => item.id === input.id) : undefined;
-      if (input.id && !previous) {
-        throw new UserFacingError('project-not-found', `项目不存在或已被删除：${input.id}`);
-      }
 
       let devCommands: StoredDevCommandPreset[];
+      const placeholderEnvKeys: Array<{ presetId: string; keys: string[] }> = [];
       if (input.devCommands !== undefined) {
         const seenIds = new Set<string>();
         devCommands = input.devCommands.map((preset) => {
@@ -88,6 +87,8 @@ export class ProjectRegistry {
           seenIds.add(id);
           if (!preset.program.trim()) throw new UserFacingError('project-invalid', `开发命令「${preset.label || id}」缺少 program`);
           const carried = previous?.devCommands.find((item) => item.id === id)?.encryptedEnv;
+          const envKeys = (preset.envKeys ?? []).map((key) => key.trim()).filter(Boolean);
+          if (!carried && envKeys.length) placeholderEnvKeys.push({ presetId: id, keys: envKeys });
           return {
             id,
             label: preset.label.trim() || preset.program.trim(),
@@ -102,6 +103,14 @@ export class ProjectRegistry {
         });
       } else {
         devCommands = previous?.devCommands.map((preset) => ({ ...preset })) ?? [];
+      }
+      // 导入/模板场景：为键名生成空值密文占位（绝不落明文），接收方补填后经 envUpdates 覆盖。
+      for (const { presetId, keys } of placeholderEnvKeys) {
+        const preset = devCommands.find((item) => item.id === presetId);
+        if (!preset) continue;
+        const encrypted: Record<string, string> = {};
+        for (const key of keys) encrypted[key] = await this.deps.secrets.encrypt('');
+        preset.encryptedEnv = encrypted;
       }
 
       if (envUpdates) {
@@ -122,7 +131,7 @@ export class ProjectRegistry {
         ?? (directory ? path.basename(directory) : '未命名项目');
       const record: StoredProjectRecord = {
         schemaVersion: PROJECTS_SCHEMA_VERSION,
-        id: previous?.id ?? this.createUniqueId(name || 'project'),
+        id: previous?.id ?? input.id ?? this.createUniqueId(name || 'project'),
         name,
         directory,
         tags: input.tags !== undefined ? input.tags.map((tag) => tag.trim()).filter(Boolean) : previous?.tags ?? [],

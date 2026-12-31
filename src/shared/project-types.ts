@@ -63,6 +63,8 @@ export interface DevCommandPresetInput {
   label: string;
   program: string;
   args?: string[];
+  /** 仅键名；为新建预设预留待填写环境变量（值以空字符串密文占位）。 */
+  envKeys?: string[];
   expectedPort?: number;
   openUrl?: string;
   source: 'script' | 'custom';

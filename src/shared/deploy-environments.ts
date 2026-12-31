@@ -86,12 +86,14 @@ export function validateEnvironmentDefinitions(config: StoredDeployConfig): void
   const seenIds = new Set<string>();
   const seenNames = new Set<string>();
   const endpoints = new Map<string, string>();
-  endpoints.set(endpointKey(config.server), '默认环境');
+  // host 为空 = 待补全状态（导入副本/新建中），无法发布也不构成覆盖风险，跳过端点重复检查。
+  if (config.server.host.trim()) endpoints.set(endpointKey(config.server), '默认环境');
   for (const environment of environments) {
     if (seenIds.has(environment.id)) throw new UserFacingError('environment-duplicate', `环境 id「${environment.id}」重复，请保存前修正`);
     seenIds.add(environment.id);
     if (seenNames.has(environment.name)) throw new UserFacingError('environment-duplicate', `环境名称「${environment.name}」重复，请保存前修正`);
     seenNames.add(environment.name);
+    if (!environment.server.host.trim()) continue;
     const key = endpointKey(environment.server);
     const owner = endpoints.get(key);
     if (owner) {

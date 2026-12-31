@@ -54,10 +54,8 @@ export class VaultService {
       }
       const existing = state.status === 'ok' ? state.entries : [];
       const now = new Date().toISOString();
+      // upsert 语义：id 存在则更新，不存在则按调用方给的 id 原样创建（脱敏包导入场景）。
       const previous = input.id ? existing.find((item) => item.id === input.id) : undefined;
-      if (input.id && !previous) {
-        throw new UserFacingError('vault-not-found', `条目不存在或已被删除：${input.id}`);
-      }
 
       const entry = await this.normalizeEntry(input, previous, now);
       const entries = [...existing.filter((item) => item.id !== entry.id), entry];
@@ -178,7 +176,7 @@ export class VaultService {
       throw new UserFacingError('vault-invalid', '项目级条目必须指定 projectId');
     }
     const base = {
-      id: previous?.id ?? randomUUID().slice(0, 8),
+      id: previous?.id ?? input.id ?? randomUUID().slice(0, 8),
       scope,
       projectId,
       group: input.group?.trim() || undefined,
@@ -229,12 +227,10 @@ export class VaultService {
         if (!resolvedProgram) throw new UserFacingError('vault-invalid', '命令条目必须提供 program');
         const args = input.args !== undefined ? [...input.args] : previous?.kind === 'command' ? previous.args : [];
         const cwdScope = input.cwdScope === 'custom' ? 'custom' : 'project';
+        // customCwd 属个人路径，导出时被剥离；导入副本允许缺省（界面按「待补全」提示），执行时再拦截。
         const customCwd = cwdScope === 'custom'
           ? (input.customCwd?.trim() || (previous?.kind === 'command' ? previous.customCwd : undefined) || undefined)
           : undefined;
-        if (cwdScope === 'custom' && !customCwd) {
-          throw new UserFacingError('vault-invalid', 'cwdScope 为 custom 时必须提供 customCwd');
-        }
         return { ...base, kind: 'command', program: resolvedProgram, args, cwdScope, customCwd };
       }
       case 'snippet': {
