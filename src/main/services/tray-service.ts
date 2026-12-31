@@ -17,6 +17,14 @@ export interface TrayMenuTemplate {
 export interface TrayActions {
   showMainWindow(): void;
   quit(): void;
+  /** 托盘菜单「停止全部托管服务」；未提供时不显示该菜单项。 */
+  stopAllDevServers?: () => void;
+}
+
+/** 托盘状态摘要：tooltip 与菜单动态展示运行中的托管服务与待发布更新数。 */
+export interface TrayStatus {
+  runningServers: number;
+  pendingUpdates: number;
 }
 
 export interface TrayLike<Icon, Menu> {
@@ -47,6 +55,7 @@ export class TrayService<Icon = unknown, Menu = unknown> {
   private normalIcon: Icon | undefined;
   private alertIcon: Icon | undefined;
   private alertEnabled = false;
+  private status: TrayStatus | undefined;
 
   constructor(private readonly options: TrayServiceOptions<Icon, Menu>) {}
 
@@ -57,11 +66,8 @@ export class TrayService<Icon = unknown, Menu = unknown> {
       const icon = this.options.createIcon();
       const alertIcon = this.options.createAlertIcon();
       const tray = this.options.createTray(icon);
-      tray.setToolTip(TRAY_TOOLTIP);
-      tray.setContextMenu(this.options.createMenu([
-        { label: '打开主窗口', click: () => this.options.actions.showMainWindow() },
-        { label: '退出', click: () => this.options.actions.quit() },
-      ]));
+      tray.setToolTip(this.tooltipText());
+      tray.setContextMenu(this.options.createMenu(this.buildMenu()));
       tray.on('click', () => this.options.actions.showMainWindow());
       tray.on('double-click', () => this.options.actions.showMainWindow());
       this.tray = tray;
@@ -76,6 +82,44 @@ export class TrayService<Icon = unknown, Menu = unknown> {
       this.alertEnabled = false;
       return false;
     }
+  }
+
+  /** 刷新状态摘要（tooltip 与菜单）；未创建托盘时仅记录，create 后生效。 */
+  updateStatus(status: TrayStatus): void {
+    this.status = { ...status };
+    const tray = this.tray;
+    if (!tray) return;
+    try {
+      tray.setToolTip(this.tooltipText());
+    } catch {
+      /* tooltip 刷新失败不影响发布 */
+    }
+    try {
+      tray.setContextMenu(this.options.createMenu(this.buildMenu()));
+    } catch {
+      /* 菜单刷新失败不影响发布 */
+    }
+  }
+
+  private tooltipText(): string {
+    const status = this.status;
+    if (!status || (status.runningServers <= 0 && status.pendingUpdates <= 0)) return TRAY_TOOLTIP;
+    const parts: string[] = [];
+    if (status.runningServers > 0) parts.push(`托管服务 ${status.runningServers} 个运行中`);
+    if (status.pendingUpdates > 0) parts.push(`待发布更新 ${status.pendingUpdates} 条`);
+    return `${TRAY_TOOLTIP}\n${parts.join(' · ')}`;
+  }
+
+  private buildMenu(): TrayMenuTemplate[] {
+    const template: TrayMenuTemplate[] = [
+      { label: '打开主窗口', click: () => this.options.actions.showMainWindow() },
+    ];
+    const runningServers = this.status?.runningServers ?? 0;
+    if (runningServers > 0 && this.options.actions.stopAllDevServers) {
+      template.push({ label: `停止全部托管服务（${runningServers}）`, click: () => this.options.actions.stopAllDevServers?.() });
+    }
+    template.push({ label: '退出', click: () => this.options.actions.quit() });
+    return template;
   }
 
   /** 切换红点角标；未创建托盘或状态未变化时是空操作，切换失败只吞掉错误。 */

@@ -77,12 +77,21 @@ function assertSafeExcludePath(value: string): void {
   }
 }
 
+/** 发布前置必填字段检查：缺失时报告字段路径（发布触发前拦截，待补全状态不可发布）。 */
+export function incompleteDeployFields(config: Pick<StoredDeployConfig, 'project' | 'server'>): string[] {
+  const missing: string[] = [];
+  if (!config.project.directory.trim()) missing.push('project.directory');
+  if (!config.server.host.trim()) missing.push('server.host');
+  if (!config.server.username.trim()) missing.push('server.username');
+  if (!config.server.remotePath.trim()) missing.push('server.remotePath');
+  return missing;
+}
+
 /**
  * 环境定义的结构校验：id/name 唯一，host+port+remotePath 不得完全相同
  * （完全相同会导致两个环境发布互相覆盖且 current 指针串台）。保存配置时调用。
  */
-export function validateEnvironmentDefinitions(config: StoredDeployConfig): void {
-  const environments = config.environments ?? [];
+export function validateEnvironmentDefinitions(config: StoredDeployConfig): void {  const environments = config.environments ?? [];
   const seenIds = new Set<string>();
   const seenNames = new Set<string>();
   const endpoints = new Map<string, string>();

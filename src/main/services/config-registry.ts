@@ -8,7 +8,7 @@ import {
   parseDeployConfig,
   safeParseDeployConfig,
 } from '../../shared/config-schema';
-import { normalizeAndValidateBranchMonitor, validateEnvironmentDefinitions } from '../../shared/deploy-environments';
+import { incompleteDeployFields, normalizeAndValidateBranchMonitor, validateEnvironmentDefinitions } from '../../shared/deploy-environments';
 import { UserFacingError } from '../../shared/errors';
 import type {
   ConfigSummary,
@@ -220,11 +220,7 @@ export class ConfigRegistry {
     validationErrors: string[],
     warnings: string[],
   ): ConfigSummary {
-    const incompleteFields: string[] = [];
-    if (!config.project.directory.trim()) incompleteFields.push('project.directory');
-    if (!config.server.host.trim()) incompleteFields.push('server.host');
-    if (!config.server.username.trim()) incompleteFields.push('server.username');
-    if (!config.server.remotePath.trim()) incompleteFields.push('server.remotePath');
+    const incompleteFields = incompleteDeployFields(config);
     const auth = config.server.authentication;
     const pendingCredential = auth.type === 'password' ? !auth.encryptedPassword : !auth.encryptedPrivateKey;
     return {

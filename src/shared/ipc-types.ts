@@ -15,6 +15,11 @@ import type {
 } from './config-types';
 import type { DashboardOverview, DashboardRemoteRefreshResult } from './dashboard-types';
 import type { TaskQueueEntry } from './task-queue-types';
+import type { DevServerInstance, StartDevServerRequest } from './dev-server-types';
+import type { ListeningPortInfo, LauncherId, LauncherInfo } from './module-types';
+import type { PublicProjectRecord, ProjectRecordInput, DevCommandEnvUpdates, ProjectSaveOptions, ProjectSuggestion, ScanCandidate } from './project-types';
+import type { PublicVaultEntry, VaultEntryInput, VaultSaveOptions } from './vault-types';
+import type { BundleExportOptions, BundleExportSummary, BundleImportOptions, BundleImportPreview, BundleImportResult, BundlePayload } from './bundle-types';
 import type {
   AppSettings,
   AppSettingsInput,
@@ -50,6 +55,10 @@ export interface DeployRequest {
    * 直接校验并打包项目里现有的构建产物发布；仅在本次任务生效，不写入配置。
    */
   skipBuild?: boolean;
+  /** 工作台冲突门禁：同目录托管 Dev Server 运行中时，忽略冲突强制继续。 */
+  forceIgnoreDevServer?: boolean;
+  /** 工作台冲突门禁：先停止冲突的托管服务再发布。 */
+  stopConflictingDevServers?: boolean;
 }
 
 /** deploy:start 的返回：多环境发布时额外携带逐环境结果。 */
@@ -57,6 +66,14 @@ export type DeployStartResult = import('./config-types').DeploymentResult & {
   /** 多环境发布（environmentIds 传入多个环境）时的逐环境发布结果；单环境发布无此字段。 */
   environmentResults?: import('./config-types').DeploymentResult[];
 };
+
+/** deploy:start 的冲突响应：项目目录存在运行中的托管 Dev Server，等待用户选择处理方式。 */
+export interface DeployConflictResponse {
+  status: 'conflict';
+  conflicts: DevServerInstance[];
+}
+
+export type DeployStartOutcome = DeployStartResult | DeployConflictResponse;
 
 export interface FeDeployerApi {
   branchMonitor: {
@@ -100,7 +117,7 @@ export interface FeDeployerApi {
     }>;
   };
   deploy: {
-    start(request: DeployRequest): Promise<DeployStartResult>;
+    start(request: DeployRequest): Promise<DeployStartOutcome>;
     cancel(): Promise<void>;
     onProgress(listener: (progress: import('./config-types').DeployProgress) => void): () => void;
     /** 发布内容预览：只读远端 current 指针并做本地 git log 对比。 */
@@ -142,5 +159,57 @@ export interface FeDeployerApi {
     check(): Promise<UpdateStatus>;
     install(): Promise<{ ok: boolean; message: string }>;
     onStatus(listener: (status: UpdateStatus) => void): () => void;
+  };
+  projects: {
+    list(): Promise<PublicProjectRecord[]>;
+    get(id: string): Promise<PublicProjectRecord>;
+    save(input: ProjectRecordInput, envUpdates?: DevCommandEnvUpdates, options?: ProjectSaveOptions): Promise<PublicProjectRecord>;
+    delete(id: string): Promise<void>;
+    findByDirectory(directory: string): Promise<PublicProjectRecord | undefined>;
+    /** 显式解密某预设的环境变量（用户点击复制/临时显示时调用）。 */
+    revealEnv(projectId: string, presetId: string): Promise<Record<string, string>>;
+    discoverScripts(directory: string): Promise<string[]>;
+    /** 一键从现有发布配置生成纳管建议（按目录归并）。 */
+    suggestFromDeployConfigs(): Promise<ProjectSuggestion[]>;
+    /** 按设置的扫描根目录发现候选项目。 */
+    scanRoots(): Promise<ScanCandidate[]>;
+  };
+  devServer: {
+    list(): Promise<DevServerInstance[]>;
+    /** 启动托管服务；presetId+projectId 时由主进程解密注入环境变量。 */
+    start(request: Omit<StartDevServerRequest, 'env'>): Promise<DevServerInstance>;
+    stop(id: string): Promise<void>;
+    restart(id: string): Promise<DevServerInstance>;
+    logs(id: string): Promise<string[]>;
+  };
+  ports: {
+    list(): Promise<ListeningPortInfo[]>;
+    kill(pid: number): Promise<{ ok: boolean; message?: string }>;
+  };
+  vault: {
+    list(): Promise<PublicVaultEntry[]>;
+    save(entry: VaultEntryInput, options?: VaultSaveOptions): Promise<PublicVaultEntry>;
+    delete(id: string): Promise<void>;
+    /** 显式解密凭据（用户点击临时显示时调用）。 */
+    revealSecret(id: string): Promise<{ secret?: string; fields?: Record<string, string> }>;
+    /** 复制密文到剪贴板并按设置启动自动清空守卫。 */
+    copySecret(id: string): Promise<{ ok: boolean; clearedAfterSeconds?: number; message?: string }>;
+    /** 结构化命令经确认预览后在可见外部终端执行（confirmed 必须为 true）。 */
+    runCommand(request: { entryId: string; projectId?: string; confirmed: true }): Promise<{ ok: boolean; cwd?: string; message?: string }>;
+  };
+  bundle: {
+    previewExport(options: BundleExportOptions): Promise<{ payload: BundlePayload; summary: BundleExportSummary }>;
+    export(options: BundleExportOptions, target: { directory: string }): Promise<{ filePath: string; summary: BundleExportSummary }>;
+    previewImport(filePath: string): Promise<BundleImportPreview>;
+    import(filePath: string, options: BundleImportOptions): Promise<BundleImportResult>;
+  };
+  workbench: {
+    launchers(): Promise<LauncherInfo[]>;
+    openInLauncher(launcherId: LauncherId, targetPath: string, customPath?: string): Promise<void>;
+    /** 经 http/https 白名单校验后用系统默认浏览器打开。 */
+    openExternalUrl(url: string): Promise<void>;
+    hotkeyStatus(): Promise<{ accelerator?: string; registered: boolean }>;
+    /** 全局快捷键/面板入口触发时主进程要求打开 Ctrl+K 命令面板。 */
+    onOpenPalette(listener: () => void): () => void;
   };
 }

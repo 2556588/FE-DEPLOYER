@@ -171,6 +171,10 @@ export const deployStartArgsSchema = z.tuple([
     /** 多环境发布：各环境各自的发布说明。 */
     releaseNotesByEnvironment: z.record(environmentIdSchema, z.string().max(4096)).optional(),
     skipBuild: z.boolean().optional(),
+    /** 工作台冲突门禁：同目录托管 Dev Server 运行中时，强制继续（忽略冲突）。 */
+    forceIgnoreDevServer: z.boolean().optional(),
+    /** 工作台冲突门禁：先停止冲突的托管服务再发布。 */
+    stopConflictingDevServers: z.boolean().optional(),
   }),
 ]);
 export const defaultPathArgsSchema = z.tuple([pathSchema.optional()]);

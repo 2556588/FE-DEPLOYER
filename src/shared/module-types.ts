@@ -15,3 +15,20 @@ export interface WorkbenchModuleDescriptor {
   /** 侧边栏排序权重（小者靠前）。 */
   order: number;
 }
+
+/** 本机 TCP 监听端口（netstat -ano -p TCP 解析结果）。 */
+export interface ListeningPortInfo {
+  /** 本地监听地址（原样保留 netstat 输出，如 `0.0.0.0`、`[::]`）。 */
+  address: string;
+  port: number;
+  /** 监听进程 PID；解析失败时不会出现在结果里。 */
+  pid: number;
+}
+
+/** 外部启动器探测结果（平台适配层返回，渲染层经 IPC 使用）。 */
+export interface LauncherInfo {
+  id: LauncherId;
+  available: boolean;
+  /** 探测到的可执行文件路径；不可用时缺省。 */
+  path?: string;
+}

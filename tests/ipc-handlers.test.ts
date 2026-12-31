@@ -6,9 +6,20 @@ import { DEFAULT_CONFIG } from '../src/shared/config-schema';
 import { CONFIG_CORRUPT_ERROR_PREFIX } from '../src/shared/errors';
 import type { PublicDeployConfig, RuntimeCredentials, StoredDeployConfig } from '../src/shared/config-types';
 import { ConfigRegistry } from '../src/main/services/config-registry';
+import { ProjectRegistry } from '../src/main/services/project-registry';
+import { VaultService } from '../src/main/services/vault-service';
+import { BundleService } from '../src/main/services/bundle-service';
 import { MemorySecretStorage } from '../src/main/services/secret-storage';
 import { registerIpcHandlers, resolveCredentials } from '../src/main/ipc/handlers';
 import type { IpcDependencies } from '../src/main/ipc/handlers';
+import type { PublicProjectRecord } from '../src/shared/project-types';
+import type { PublicVaultEntry } from '../src/shared/vault-types';
+import type { BundleImportPreview, BundleImportResult, BundleExportSummary } from '../src/shared/bundle-types';
+import type { DevServerInstance } from '../src/shared/dev-server-types';
+
+function invokeTyped<T>(channel: string, ...args: unknown[]): Promise<T> {
+  return invoke(channel, ...args) as Promise<T>;
+}
 
 const harness = vi.hoisted(() => ({
   handlers: new Map<string, (event: IpcMainInvokeEvent, ...args: unknown[]) => Promise<unknown>>(),
@@ -269,8 +280,8 @@ describe('IPC 发布/保存通道', () => {
 describe('IPC 通道注册与参数校验', () => {
   it('注册全部预期通道且不重复注册', () => {
     register({});
-    expect(harness.registered).toHaveLength(36);
-    expect([...new Set(harness.registered)]).toHaveLength(36);
+    expect(harness.registered).toHaveLength(66);
+    expect([...new Set(harness.registered)]).toHaveLength(66);
     expect([...harness.handlers.keys()].sort()).toEqual([
       'app-settings:get',
       'app-settings:save',
@@ -278,6 +289,10 @@ describe('IPC 通道注册与参数校验', () => {
       'branch-monitor:history',
       'branch-monitor:resolve',
       'branch-monitor:status',
+      'bundle:export',
+      'bundle:import',
+      'bundle:preview-export',
+      'bundle:preview-import',
       'config:create',
       'config:delete',
       'config:duplicate',
@@ -294,12 +309,28 @@ describe('IPC 通道注册与参数校验', () => {
       'deploy:remote-rollback',
       'deploy:start',
       'deploy:version-diff',
+      'dev-server:list',
+      'dev-server:logs',
+      'dev-server:restart',
+      'dev-server:start',
+      'dev-server:stop',
       'dialog:choose-directory',
       'dialog:choose-file',
       'git:refs',
       'git:status',
       'history:list',
+      'ports:kill',
+      'ports:list',
       'project:inspect',
+      'projects:delete',
+      'projects:discover-scripts',
+      'projects:find-by-directory',
+      'projects:get',
+      'projects:list',
+      'projects:reveal-env',
+      'projects:save',
+      'projects:scan',
+      'projects:suggest',
       'recovery:discard',
       'recovery:list',
       'recovery:restore',
@@ -308,6 +339,16 @@ describe('IPC 通道注册与参数校验', () => {
       'update:check',
       'update:get-status',
       'update:install',
+      'vault:copy-secret',
+      'vault:delete',
+      'vault:list',
+      'vault:reveal-secret',
+      'vault:run-command',
+      'vault:save',
+      'workbench:hotkey-status',
+      'workbench:launchers',
+      'workbench:open-in-launcher',
+      'workbench:open-url',
     ]);
   });
 
@@ -411,5 +452,182 @@ describe('IPC 通道注册与参数校验', () => {
     await invoke('app-settings:save', { autoCheckUpdates: false, closeToTray: false, launchAtLogin: true });
     expect(onCloseToTrayChanged).toHaveBeenCalledWith(false);
     expect(applyLaunchAtLogin).toHaveBeenCalledWith(true);
+  });
+
+  it('app-settings:save 保存后触发全局快捷键重注册回调', async () => {
+    const onGlobalHotkeyChanged = vi.fn();
+    register({ onGlobalHotkeyChanged });
+    await invoke('app-settings:save', { autoCheckUpdates: true, closeToTray: true, launchAtLogin: false, globalHotkey: 'Alt+Space' });
+    expect(onGlobalHotkeyChanged).toHaveBeenCalledWith('Alt+Space');
+    await invoke('app-settings:save', { autoCheckUpdates: true, closeToTray: true, launchAtLogin: false });
+    expect(onGlobalHotkeyChanged).toHaveBeenLastCalledWith(undefined);
+  });
+});
+
+describe('工作台通道（projects / dev-server / ports / vault / bundle / workbench）', () => {
+  it('projects:save 走注册中心加密落盘，公共视图只回键名', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'fe-deployer-wb-projects-'));
+    try {
+      const filePath = path.join(root, 'projects.json');
+      const projects = new ProjectRegistry({ filePath, secrets: new MemorySecretStorage() });
+      register({ projects, registry: new ConfigRegistry({ directory: path.join(root, 'configs') }) });
+
+      const saved = await invokeTyped<PublicProjectRecord>('projects:save', { name: 'demo', directory: 'C:/x', devCommands: [{ label: 'dev', program: 'npm.cmd', args: ['run', 'dev'], source: 'script' }] });
+      expect(saved).toMatchObject({ name: 'demo', pendingDirectory: false });
+      const preset = saved.devCommands[0]!;
+      const updated = await invokeTyped<PublicProjectRecord>('projects:save', { id: saved.id, name: 'demo', devCommands: [{ id: preset.id, label: 'dev', program: 'npm.cmd', args: ['run', 'dev'], source: 'script' }] }, { [preset.id]: { TOKEN: 'plain-wb-token' } });
+      expect(updated.devCommands[0]!.envKeys).toEqual(['TOKEN']);
+      expect(JSON.stringify(updated)).not.toContain('plain-wb-token');
+      expect(await fs.readFile(filePath, 'utf8')).not.toContain('plain-wb-token');
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('projects:delete 联动把项目名下 Vault 条目迁移到全局作用域', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'fe-deployer-wb-unlink-'));
+    try {
+      const projects = new ProjectRegistry({ filePath: path.join(root, 'projects.json'), secrets: new MemorySecretStorage() });
+      const vault = new VaultService({ filePath: path.join(root, 'vault.json'), secrets: new MemorySecretStorage() });
+      register({ projects, vault, registry: new ConfigRegistry({ directory: path.join(root, 'configs') }) });
+
+      const project = await invokeTyped<PublicProjectRecord>('projects:save', { name: 'demo', directory: 'C:/x' });
+      await invoke('vault:save', { kind: 'link', scope: 'project', projectId: project.id, title: '环境入口', url: 'https://example.com' });
+      await invoke('projects:delete', project.id);
+      const entries = await invokeTyped<PublicVaultEntry[]>('vault:list');
+      expect(entries).toHaveLength(1);
+      expect(entries[0]).toMatchObject({ scope: 'global' });
+      // 持久化后 projectId 键被 JSON 丢弃，运行时读取为 undefined
+      expect('projectId' in (entries[0] ?? {})).toBe(false);
+      expect((entries[0] as { projectId?: string } | undefined)?.projectId).toBeUndefined();
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('config:delete 联动解除各项目的发布配置引用', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'fe-deployer-wb-config-'));
+    try {
+      const registry = new ConfigRegistry({ directory: path.join(root, 'configs') });
+      const created = await registry.create('Demo');
+      const projects = new ProjectRegistry({ filePath: path.join(root, 'projects.json'), secrets: new MemorySecretStorage() });
+      const project = await projects.save({ name: 'demo', directory: 'C:/x', deployConfigIds: [created.id] });
+      register({ registry, projects, secretStorage: new MemorySecretStorage() });
+
+      await invoke('config:delete', created.id);
+      const listed = await invokeTyped<PublicProjectRecord[]>('projects:list');
+      expect(listed.find((item) => item.id === project.id)?.deployConfigIds).toEqual([]);
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('deploy:start 在托管 Dev Server 运行时返回冲突响应，选择停止后继续发布', async () => {
+    const storage = new MemorySecretStorage();
+    const stored = storedConfig();
+    const registry = { load: vi.fn(async () => stored) } as unknown as ConfigRegistry;
+    const conflicts = [{ id: 'dev1', label: 'dev', status: 'running', directory: 'C:/projects/demo' }];
+    const devServer = {
+      findConflictsForDirectory: vi.fn(() => conflicts),
+      stopForDirectory: vi.fn(async () => undefined),
+    };
+    const execute = vi.fn(async () => ({
+      sessionId: 'session-1', releaseId: 'release-1', status: 'success', message: '发布完成',
+      configId: 'demo', configName: 'Demo', commit: 'c'.repeat(40),
+    }));
+    register({
+      registry,
+      secretStorage: storage,
+      orchestrator: { execute } as unknown as IpcDependencies['orchestrator'],
+      devServer: devServer as unknown as IpcDependencies['devServer'],
+    });
+    const publicConfig = publicConfigOf(stored);
+
+    const conflictOutcome = await invokeTyped<{ status: string; conflicts: DevServerInstance[] }>('deploy:start', { config: publicConfig });
+    expect(conflictOutcome).toMatchObject({ status: 'conflict' });
+    expect(conflictOutcome.conflicts).toHaveLength(1);
+    expect(execute).not.toHaveBeenCalled();
+
+    await expect(invoke('deploy:start', { config: publicConfig, forceIgnoreDevServer: true })).resolves.toMatchObject({ status: 'success' });
+    expect(devServer.stopForDirectory).not.toHaveBeenCalled();
+
+    await expect(invoke('deploy:start', { config: publicConfig, stopConflictingDevServers: true })).resolves.toMatchObject({ status: 'success' });
+    expect(devServer.stopForDirectory).toHaveBeenCalledWith('C:/projects/demo');
+  });
+
+  it('deploy:start 拦截缺项配置（待补全状态不可发布）', async () => {
+    register({});
+    const incomplete = publicConfigOf(storedConfig({ project: { ...structuredClone(DEFAULT_CONFIG).project, directory: '' } }));
+    await expect(invoke('deploy:start', { config: incomplete })).rejects.toMatchObject({ code: 'config-incomplete' });
+  });
+
+  it('vault:save 密文落盘、vault:run-command 强制确认并在可见终端执行', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'fe-deployer-wb-vault-'));
+    try {
+      const projects = new ProjectRegistry({ filePath: path.join(root, 'projects.json'), secrets: new MemorySecretStorage() });
+      const project = await projects.save({ name: 'demo', directory: 'C:/projects/demo' });
+      const vault = new VaultService({ filePath: path.join(root, 'vault.json'), secrets: new MemorySecretStorage() });
+      const openCommandInTerminal = vi.fn(async () => undefined);
+      const platform = { openCommandInTerminal } as unknown as IpcDependencies['platform'];
+      register({ projects, vault, platform, registry: new ConfigRegistry({ directory: path.join(root, 'configs') }) });
+
+      const credential = await invokeTyped<PublicVaultEntry>('vault:save', { kind: 'credential', scope: 'global', title: '账号', username: 'u', secret: 'vault-plain-secret' });
+      expect(JSON.stringify(credential)).not.toContain('vault-plain-secret');
+      expect(await invoke('vault:reveal-secret', credential.id)).toEqual({ secret: 'vault-plain-secret', fields: undefined });
+
+      const command = await invokeTyped<PublicVaultEntry>('vault:save', { kind: 'command', scope: 'project', projectId: project.id, title: 'dev', program: 'npm.cmd', args: ['run', 'dev'], cwdScope: 'project' });
+      // 未携带 confirmed=true → schema 直接拒绝
+      await expect(invoke('vault:run-command', { entryId: command.id })).rejects.toMatchObject({ code: 'ipc-invalid-input' });
+      await expect(invoke('vault:run-command', { entryId: command.id, confirmed: false })).rejects.toMatchObject({ code: 'ipc-invalid-input' });
+
+      await expect(invoke('vault:run-command', { entryId: command.id, confirmed: true })).resolves.toMatchObject({ ok: true, cwd: 'C:/projects/demo' });
+      expect(openCommandInTerminal).toHaveBeenCalledWith('C:/projects/demo', { program: 'npm.cmd', args: ['run', 'dev'] }, 'windowsTerminal');
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('ports 与 workbench 通道委托平台适配层并执行 URL 白名单校验', async () => {
+    const listListeningPorts = vi.fn(async () => [{ address: '0.0.0.0', port: 8080, pid: 5 }]);
+    const killProcessTree = vi.fn(async () => ({ ok: true }));
+    const openInLauncher = vi.fn(async () => undefined);
+    const openExternalUrl = vi.fn(async () => undefined);
+    const detectLaunchers = vi.fn(async () => [{ id: 'vscode', available: true, path: 'C:/code.exe' }]);
+    register({ platform: { listListeningPorts, killProcessTree, openInLauncher, openExternalUrl, detectLaunchers } as unknown as IpcDependencies['platform'] });
+
+    await expect(invoke('ports:list')).resolves.toEqual([{ address: '0.0.0.0', port: 8080, pid: 5 }]);
+    await invoke('ports:kill', 5);
+    expect(killProcessTree).toHaveBeenCalledWith(5);
+    await expect(invoke('workbench:launchers')).resolves.toEqual([{ id: 'vscode', available: true, path: 'C:/code.exe' }]);
+    await invoke('workbench:open-in-launcher', 'vscode', 'C:/proj');
+    expect(openInLauncher).toHaveBeenCalledWith('vscode', 'C:/proj', undefined);
+    // URL 白名单校验在 Win32Adapter 内实现（win32-adapter.test.ts 已覆盖），此处仅验证通道委托
+    await invoke('workbench:open-url', 'https://example.com');
+    expect(openExternalUrl).toHaveBeenCalledWith('https://example.com');
+  });
+
+  it('bundle:export 写出脱敏包且 bundle:import 能读回', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'fe-deployer-wb-bundle-'));
+    try {
+      const configs = new ConfigRegistry({ directory: path.join(root, 'configs') });
+      const projects = new ProjectRegistry({ filePath: path.join(root, 'projects.json'), secrets: new MemorySecretStorage() });
+      const vault = new VaultService({ filePath: path.join(root, 'vault.json'), secrets: new MemorySecretStorage() });
+      const bundle = new BundleService({ projects, vault, configs });
+      register({ registry: configs, projects, vault, bundle, secretStorage: new MemorySecretStorage() });
+
+      const project = await invokeTyped<PublicProjectRecord>('projects:save', { name: 'demo', directory: 'C:/x', deployConfigIds: [] });
+      await invoke('vault:save', { kind: 'credential', scope: 'project', projectId: project.id, title: '账号', username: 'u', secret: 'bundle-plain-secret' });
+      const exportRoot = path.join(root, 'out');
+      const exported = await invokeTyped<{ filePath: string; summary: BundleExportSummary }>('bundle:export', { scope: 'all', includeServerInfo: false }, { directory: exportRoot });
+      expect(exported.summary.projects).toBe(1);
+      expect(await fs.readFile(exported.filePath, 'utf8')).not.toContain('bundle-plain-secret');
+
+      const preview = await invokeTyped<BundleImportPreview>('bundle:preview-import', exported.filePath);
+      expect(preview.conflicts).toEqual({ projects: 1, deployConfigs: 0, vaultEntries: 1 });
+      const imported = await invokeTyped<BundleImportResult>('bundle:import', exported.filePath, { conflictStrategy: 'duplicate' });
+      expect(imported.imported).toEqual({ projects: 1, deployConfigs: 0, vaultEntries: 1 });
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
   });
 });

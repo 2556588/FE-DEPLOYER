@@ -3,44 +3,9 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { resolveSpawnInvocation, terminateProcessTree } from './command-runner';
 import { UserFacingError } from '../../shared/errors';
+import type { DevServerInstance, DevServerLogEvent, DevServerStatus, StartDevServerRequest } from '../../shared/dev-server-types';
 
-export type DevServerStatus = 'starting' | 'running' | 'stopping' | 'stopped' | 'failed';
-
-export interface StartDevServerRequest {
-  /** 运行目录（绝对路径）。 */
-  directory: string;
-  program: string;
-  args?: string[];
-  /** 明文环境变量；仅在启动子进程时注入，不落盘不回传渲染层。 */
-  env?: Record<string, string>;
-  label?: string;
-  projectId?: string;
-  presetId?: string;
-}
-
-export interface DevServerInstance {
-  id: string;
-  projectId?: string;
-  presetId?: string;
-  label: string;
-  directory: string;
-  program: string;
-  args: string[];
-  status: DevServerStatus;
-  pid?: number;
-  /** 从输出中自动识别的监听地址与端口。 */
-  detectedUrl?: string;
-  detectedPort?: number;
-  startedAt: string;
-  stoppedAt?: string;
-  exitCode?: number | null;
-  error?: string;
-}
-
-export interface DevServerLogEvent {
-  instanceId: string;
-  lines: string[];
-}
+export type { DevServerInstance, DevServerLogEvent, DevServerStatus, StartDevServerRequest };
 
 export interface DevServerManagerDeps {
   spawnFn?: typeof spawn;
@@ -299,7 +264,10 @@ export class DevServerManager {
   }
 }
 
-/** 剥离 ANSI 转义序列（CSI 与简单两类）。 */
+/** 剥离 ANSI 转义序列（CSI 与简单两类）；匹配 ESC 控制字符属本功能的必要用途。 */
+// eslint-disable-next-line no-control-regex -- ANSI 转义序列本身以 ESC 控制字符开头，必须匹配它
+const ANSI_ESCAPE_PATTERN = new RegExp('\\x1b(?:[@-Z\\\\-_]|\\[[0-9;?]*[ -/]*[@-~])', 'gu');
+
 export function stripAnsi(value: string): string {
-  return value.replace(/\x1b(?:[@-Z\\-_]|\[[0-9;?]*[ -/]*[@-~])/gu, '');
+  return value.replace(ANSI_ESCAPE_PATTERN, '');
 }

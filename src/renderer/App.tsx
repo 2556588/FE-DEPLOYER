@@ -1149,7 +1149,7 @@ export function App(): JSX.Element {
       // 多环境时其余环境使用各自已保存凭据。说明来源选定后，所有勾选环境用同一份（可改后的）说明。
       const useSyncedNotes = notesSourceId !== '';
       const syncedNotesValue = syncedNotes.trim();
-      const result = await window.feDeployer.deploy.start({
+      const outcome = await window.feDeployer.deploy.start({
         config,
         credentials,
         trustUnknownHost,
@@ -1165,6 +1165,15 @@ export function App(): JSX.Element {
           : undefined,
         skipBuild: skipBuild && usesCurrentWorkspace ? true : undefined,
       });
+      // 工作台冲突门禁：项目目录存在运行中的托管服务时不进入发布，等待用户选择处理方式。
+      if (outcome.status === 'conflict') {
+        setNotice({
+          kind: 'warning',
+          text: `项目目录有 ${outcome.conflicts.length} 个托管服务正在运行（${outcome.conflicts.map((item) => item.label).join('、')}）：可先在项目中心停止服务，再重新发布。`,
+        });
+        return;
+      }
+      const result = outcome;
       setLastDeploy({ ...result, configId: config.id });
       setNotice({
         kind: result.status === 'success' ? 'success' : result.status === 'cancelled' ? 'warning' : 'error',

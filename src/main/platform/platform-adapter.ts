@@ -1,21 +1,6 @@
-import type { LauncherId } from '../../shared/module-types';
+import type { LauncherId, LauncherInfo, ListeningPortInfo } from '../../shared/module-types';
 
-export type { LauncherId };
-
-export interface ListeningPortInfo {
-  /** 本地监听地址（原样保留 netstat 输出，如 `0.0.0.0`、`[::]`）。 */
-  address: string;
-  port: number;
-  /** 监听进程 PID；解析失败时不会出现在结果里。 */
-  pid: number;
-}
-
-export interface LauncherInfo {
-  id: LauncherId;
-  available: boolean;
-  /** 探测到的可执行文件路径；不可用时缺省。 */
-  path?: string;
-}
+export type { LauncherId, LauncherInfo, ListeningPortInfo };
 
 export interface TerminalCommandSpec {
   program: string;

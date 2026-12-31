@@ -36,7 +36,7 @@ function buildOptions(
   fake: FakeTray,
   overrides: {
     createTray?: () => FakeTray;
-    actions?: { showMainWindow?: () => void; quit?: () => void };
+    actions?: { showMainWindow?: () => void; quit?: () => void; stopAllDevServers?: () => void };
   } = {},
 ) {
   return {
@@ -47,6 +47,7 @@ function buildOptions(
     actions: {
       showMainWindow: overrides.actions?.showMainWindow ?? vi.fn(),
       quit: overrides.actions?.quit ?? vi.fn(),
+      stopAllDevServers: overrides.actions?.stopAllDevServers,
     },
   };
 }
@@ -153,5 +154,45 @@ describe('TrayService', () => {
     expect(service.create()).toBe(true);
     expect(() => service.setAlert(true)).not.toThrow();
     expect(() => service.setAlert(false)).not.toThrow();
+  });
+
+  it('refreshes tooltip and menu with running server and pending update counts', () => {
+    const fake = createFakeTray();
+    const stopAll = vi.fn();
+    const service = new TrayService(buildOptions(fake, { actions: { stopAllDevServers: stopAll } }));
+    service.create();
+    expect(fake.menus.at(-1)!.map((item) => item.label)).toEqual(['打开主窗口', '退出']);
+
+    service.updateStatus({ runningServers: 2, pendingUpdates: 1 });
+    expect(fake.tooltips.at(-1)).toContain('托管服务 2 个运行中');
+    expect(fake.tooltips.at(-1)).toContain('待发布更新 1 条');
+    const menu = fake.menus.at(-1)!;
+    expect(menu.map((item) => item.label)).toEqual(['打开主窗口', '停止全部托管服务（2）', '退出']);
+    menu[1]!.click();
+    expect(stopAll).toHaveBeenCalledTimes(1);
+
+    // 归零后菜单恢复基础两项、tooltip 回到默认文案。
+    service.updateStatus({ runningServers: 0, pendingUpdates: 0 });
+    expect(fake.menus.at(-1)!.map((item) => item.label)).toEqual(['打开主窗口', '退出']);
+    expect(fake.tooltips.at(-1)).toBe('FE Deployer — 前端构建发布台');
+  });
+
+  it('records status before create and applies it once the tray exists', () => {
+    const fake = createFakeTray();
+    const service = new TrayService(buildOptions(fake, { actions: { stopAllDevServers: vi.fn() } }));
+    expect(() => service.updateStatus({ runningServers: 1, pendingUpdates: 0 })).not.toThrow();
+    expect(fake.tooltips).toHaveLength(0);
+    service.create();
+    expect(fake.tooltips[0]).toContain('托管服务 1 个运行中');
+    expect(fake.menus[0]!.map((item) => item.label)).toContain('停止全部托管服务（1）');
+  });
+
+  it('keeps the base menu when the stop-all action is not provided', () => {
+    const fake = createFakeTray();
+    const service = new TrayService(buildOptions(fake));
+    service.create();
+    service.updateStatus({ runningServers: 3, pendingUpdates: 2 });
+    expect(fake.menus.at(-1)!.map((item) => item.label)).toEqual(['打开主窗口', '退出']);
+    expect(fake.tooltips.at(-1)).toContain('托管服务 3 个运行中');
   });
 });

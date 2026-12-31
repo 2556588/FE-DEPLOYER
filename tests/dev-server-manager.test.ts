@@ -82,7 +82,7 @@ describe('DevServerManager', () => {
 
     // 字节上限 200_000：超长行保留最新的
     const heavy = makeFakeChild();
-    const spawnHeavy = ((...args: unknown[]) => heavy as unknown as ChildProcess) as unknown as typeof import('node:child_process').spawn;
+    const spawnHeavy = (() => heavy as unknown as ChildProcess) as unknown as typeof import('node:child_process').spawn;
     const heavyManager = new DevServerManager({ spawnFn: spawnHeavy });
     const heavyInstance = await heavyManager.start({ directory: 'D:\\heavy', program: 'node.exe', args: [] });
     heavy.stdout.emit('data', Buffer.from(Array.from({ length: 100 }, (_, index) => `x`.repeat(3072) + `-line-${index}`).join('\n') + '\n'));

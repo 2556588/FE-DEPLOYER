@@ -14,7 +14,7 @@ import type {
 } from '../../shared/config-types';
 import type { DeployRequest, DeployStartResult, SaveConfigRequest } from '../../shared/ipc-types';
 import type { AppSettingsInput } from '../../shared/update-types';
-import { listEnvironments, resolveEnvironment } from '../../shared/deploy-environments';
+import { listEnvironments, resolveEnvironment, incompleteDeployFields } from '../../shared/deploy-environments';
 import { CONFIG_CORRUPT_ERROR_PREFIX, errorMessage, UserFacingError } from '../../shared/errors';
 import { ConfigRegistry } from '../services/config-registry';
 import { removeTree } from '../services/build-service';
@@ -32,6 +32,16 @@ import { UpdateService } from '../services/update-service';
 import { BranchMonitorService } from '../services/branch-monitor-service';
 import { DashboardService } from '../services/dashboard-service';
 import { TaskQueueService } from '../services/task-queue-service';
+import { ProjectRegistry } from '../services/project-registry';
+import { VaultService } from '../services/vault-service';
+import { BundleService } from '../services/bundle-service';
+import { DevServerManager } from '../services/dev-server-manager';
+import { ClipboardGuard } from '../services/clipboard-guard';
+import { HotkeyManager } from '../hotkey-manager';
+import { Win32Adapter } from '../platform/win32-adapter';
+import { registerProjectHandlers } from './project-handlers';
+import { registerVaultHandlers } from './vault-handlers';
+import { registerBundleHandlers } from './bundle-handlers';
 
 import type { DashboardRemoteRefreshResult } from '../../shared/dashboard-types';
 import type { TaskQueueEntry } from '../../shared/task-queue-types';
@@ -84,6 +94,16 @@ export interface IpcDependencies {
   applyLaunchAtLogin?: (enabled: boolean) => void;
   /** 托盘驻留开关变化后同步窗口关闭行为（由主进程注入）。 */
   onCloseToTrayChanged?: (enabled: boolean) => void;
+  /** 工作台扩展服务（可选，测试环境可缺省）。 */
+  projects?: ProjectRegistry;
+  vault?: VaultService;
+  bundle?: BundleService;
+  devServer?: DevServerManager;
+  platform?: Win32Adapter;
+  clipboardGuard?: ClipboardGuard;
+  hotkey?: HotkeyManager;
+  /** 全局快捷键设置变化后重新注册（由主进程注入）。 */
+  onGlobalHotkeyChanged?: (accelerator: string | undefined) => void;
   rendererEntry: string;
 }
 
@@ -106,6 +126,24 @@ export function registerIpcHandlers(dependencies: IpcDependencies): void {
 
   handle('task-queue:list', noArgsSchema, () => dependencies.taskQueue?.list() ?? []);
   handle('config:list', noArgsSchema, () => dependencies.registry.list());
+  // 工作台扩展通道：项目中心 / 托管服务 / 端口 / 凭证库 / 导出包 / 快捷键
+  registerProjectHandlers(handle, {
+    configs: dependencies.registry,
+    projects: dependencies.projects,
+    vault: dependencies.vault,
+    devServer: dependencies.devServer,
+    platform: dependencies.platform,
+    appSettings: dependencies.appSettings,
+    hotkey: dependencies.hotkey,
+  });
+  registerVaultHandlers(handle, {
+    vault: dependencies.vault,
+    projects: dependencies.projects,
+    clipboardGuard: dependencies.clipboardGuard,
+    platform: dependencies.platform,
+    appSettings: dependencies.appSettings,
+  });
+  registerBundleHandlers(handle, { bundle: dependencies.bundle });
   handle('branch-monitor:status', noArgsSchema, () => dependencies.branchMonitor?.getStatus() ?? []);
   handle('branch-monitor:history', idArgsSchema, async (args) => dependencies.branchMonitor?.getHistory(args[0] as string) ?? []);
   handle('branch-monitor:check', idArgsSchema, async (args) => dependencies.branchMonitor?.checkNow(args[0] as string, { manual: true }));
@@ -131,6 +169,8 @@ export function registerIpcHandlers(dependencies: IpcDependencies): void {
     const id = args[0] as string;
     await dependencies.registry.delete(id);
     await dependencies.branchMonitor?.removeConfig(id).catch(() => undefined);
+    // 工作台联动：删除发布配置时解除各项目的关联引用。
+    await dependencies.projects?.unlinkDeployConfig(id).catch(() => undefined);
     await dependencies.refreshUpdateIndicator?.();
   });
   handle('config:import', importArgsSchema, async (args) => dependencies.registry.toPublic(await dependencies.registry.importFile(args[0] as string, args[1] as string | undefined)));
@@ -181,6 +221,19 @@ export function registerIpcHandlers(dependencies: IpcDependencies): void {
   handle('deploy:start', deployStartArgsSchema, async (args) => {
     const request = args[0] as DeployRequest;
     if (activeController) throw new UserFacingError('deploy-active', '已有发布任务正在执行');
+    // 工作台门禁 1：待补全配置（缺目录/主机/账号/远端路径）直接拦截。
+    const incomplete = incompleteDeployFields(request.config);
+    if (incomplete.length) {
+      throw new UserFacingError('config-incomplete', `配置缺少必填字段（${incomplete.join('、')}），请补全后再发布`);
+    }
+    // 工作台门禁 2：同目录/父子目录有托管 Dev Server 运行时，先让用户选择处理方式。
+    const devServerConflicts = dependencies.devServer?.findConflictsForDirectory(request.config.project.directory) ?? [];
+    if (devServerConflicts.length && !request.forceIgnoreDevServer && !request.stopConflictingDevServers) {
+      return { status: 'conflict', conflicts: devServerConflicts };
+    }
+    if (devServerConflicts.length && request.stopConflictingDevServers) {
+      await dependencies.devServer?.stopForDirectory(request.config.project.directory);
+    }
     const controller = new AbortController();
     activeController = controller;
     let queueEntry: TaskQueueEntry | undefined;
@@ -387,13 +440,17 @@ export function registerIpcHandlers(dependencies: IpcDependencies): void {
     const settings = dependencies.appSettings
       ? await dependencies.appSettings.save(input)
       : {
+        ...DEFAULT_APP_SETTINGS,
         updateFeedUrl: input.updateFeedUrl?.trim() || undefined,
         autoCheckUpdates: input.autoCheckUpdates ?? true,
         closeToTray: input.closeToTray ?? true,
         launchAtLogin: input.launchAtLogin ?? false,
+        globalHotkey: input.globalHotkey?.trim() || undefined,
       };
     dependencies.onCloseToTrayChanged?.(settings.closeToTray);
     dependencies.applyLaunchAtLogin?.(settings.launchAtLogin);
+    // 全局快捷键变化后由主进程重新注册（注册失败不崩启动）。
+    dependencies.onGlobalHotkeyChanged?.(settings.globalHotkey);
     await dependencies.updateService?.refreshSettings();
     return settings;
   });

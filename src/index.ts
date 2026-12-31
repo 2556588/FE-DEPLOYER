@@ -1,4 +1,4 @@
-import { app, autoUpdater, BrowserWindow, Menu, Notification, Tray, nativeImage } from 'electron';
+import { app, autoUpdater, BrowserWindow, dialog, Menu, Notification, Tray, nativeImage } from 'electron';
 import type { MenuItemConstructorOptions, NativeImage } from 'electron';
 import started from 'electron-squirrel-startup';
 import path from 'node:path';
@@ -23,6 +23,13 @@ import { TaskQueueService } from './main/services/task-queue-service';
 import { TaskbarUpdateIndicator, UPDATE_OVERLAY_ICON_DATA_URL } from './main/services/taskbar-update-indicator';
 import { TrayService, TRAY_ALERT_ICON_DATA_URL, TRAY_ICON_DATA_URL } from './main/services/tray-service';
 import { ElectronSecretStorage } from './main/services/secret-storage';
+import { ProjectRegistry } from './main/services/project-registry';
+import { VaultService } from './main/services/vault-service';
+import { BundleService } from './main/services/bundle-service';
+import { DevServerManager } from './main/services/dev-server-manager';
+import { ClipboardGuard } from './main/services/clipboard-guard';
+import { HotkeyManager } from './main/hotkey-manager';
+import { Win32Adapter } from './main/platform/win32-adapter';
 import { DEFAULT_ENVIRONMENT_ID, listEnvironments, resolveEnvironment } from './shared/deploy-environments';
 import { errorMessage } from './shared/errors';
 import type { DeploymentResult, RuntimeCredentials, StoredDeployConfig } from './shared/config-types';
@@ -43,6 +50,7 @@ if (process.platform === 'win32') app.setAppUserModelId(process.execPath);
 
 let handlersRegistered = false;
 let branchMonitorService: BranchMonitorService | undefined;
+let devServerManagerService: DevServerManager | undefined;
 let taskbarUpdateIndicator: TaskbarUpdateIndicator<NativeImage> | undefined;
 let trayService: TrayService<NativeImage> | undefined;
 // 全局任务面板：记录手动/监听发布的运行与结果；变化即向渲染层广播最新列表。
@@ -59,6 +67,33 @@ function revealMainWindow(): void {
   if (window.isMinimized()) window.restore();
   window.show();
   window.focus();
+}
+
+/** 托盘退出前的确认：仍有发布任务或托管服务运行时弹窗确认，避免误退中断任务/遗留孤儿进程。 */
+function confirmAndQuit(): void {
+  void (async () => {
+    const runningServers = devServerManagerService?.list().filter((item) => item.status === 'running' || item.status === 'starting').length ?? 0;
+    const activeDeploy = taskQueueService.list().some((item) => item.status === 'running');
+    if (runningServers > 0 || activeDeploy) {
+      const details: string[] = [];
+      if (activeDeploy) details.push('有发布任务正在执行，退出可能中断构建/上传');
+      if (runningServers > 0) details.push(`有 ${runningServers} 个托管 Dev Server 正在运行，退出将停止全部服务`);
+      const { response } = await dialog.showMessageBox({
+        type: 'warning',
+        title: '确认退出',
+        message: '仍有任务进行中，确定要退出吗？',
+        detail: `${details.join('；')}。`,
+        buttons: ['停止服务并退出', '取消'],
+        defaultId: 1,
+        cancelId: 1,
+        noLink: true,
+      });
+      if (response !== 0) return;
+    }
+    quitting = true;
+    void devServerManagerService?.stopAll().catch(() => undefined);
+    app.quit();
+  })();
 }
 
 const MONITOR_DEPLOY_STATUS_LABEL: Record<DeploymentResult['status'], string> = {
@@ -140,6 +175,31 @@ async function createWindow(): Promise<void> {
   const inspector = new ProjectInspector(git);
   const orchestrator = new DeploymentOrchestrator({ recovery, workDirectory, git, ssh, history, resourceLocks: defaultResourceLockService });
   const secretStorage = new ElectronSecretStorage();
+  // 工作台扩展服务：项目中心 / 凭证库 / 导出包 / 托管 Dev Server / 剪贴板守卫 / 平台适配 / 全局快捷键
+  const projectsRegistry = new ProjectRegistry({
+    filePath: path.join(app.getPath('userData'), 'projects.json'),
+    secrets: secretStorage,
+  });
+  const vaultService = new VaultService({
+    filePath: path.join(app.getPath('userData'), 'vault.json'),
+    secrets: secretStorage,
+  });
+  const bundleService = new BundleService({ projects: projectsRegistry, vault: vaultService, configs: registry });
+  const devServerManager = new DevServerManager();
+  devServerManagerService = devServerManager;
+  const clipboardGuard = new ClipboardGuard();
+  const platformAdapter = new Win32Adapter();
+  const hotkeyManager = new HotkeyManager();
+  /** 全局快捷键触发：唤起主窗口并通知渲染层打开 Ctrl+K 命令面板。 */
+  const applyGlobalHotkey = (accelerator: string | undefined): void => {
+    void hotkeyManager.register(accelerator ?? '', () => {
+      revealMainWindow();
+      for (const window of BrowserWindow.getAllWindows()) window.webContents.send('workbench:open-palette');
+    }).then((result) => {
+      if (!result.registered && result.error) console.warn(`[workbench] ${result.error}`);
+    }).catch(() => undefined);
+  };
+  applyGlobalHotkey(settings.globalHotkey);
   const resolveStoredCredentials = async (
     authentication: StoredDeployConfig['server']['authentication'],
   ): Promise<RuntimeCredentials | undefined> => {
@@ -272,6 +332,8 @@ async function createWindow(): Promise<void> {
       void refreshTaskbarIndicator({ flash: event.kind === 'updateAvailable' });
     },
     isProjectBusy: (config) => defaultResourceLockService.isLocked(`project:${path.resolve(config.project.directory)}`),
+    // 托管 Dev Server 运行中：仍 fetch 并提示新提交，仅暂缓自动发布等待人工确认。
+    canAutoDeploy: (config) => !devServerManager.hasRunningForDirectory(config.project.directory),
   });
   branchMonitorService = branchMonitor;
   // 发布总览：本地聚合 + 按需串行读取各环境远端 current 指针（只读，不跳过主机指纹确认）。
@@ -309,6 +371,11 @@ async function createWindow(): Promise<void> {
               else taskbarIndicator.clear();
               // 托盘红点与任务栏角标同步：有待发布更新时叠加红点。
               trayService?.setAlert(statuses.length > 0);
+              // 托盘 tooltip/菜单同步：托管服务运行数 + 待发布更新数。
+              trayService?.updateStatus({
+                runningServers: devServerManager.list().filter((item) => item.status === 'running' || item.status === 'starting').length,
+                pendingUpdates: statuses.length,
+              });
             } catch {
               // 任务栏提示读取失败不影响监听检查与发布
             }
@@ -353,7 +420,15 @@ async function createWindow(): Promise<void> {
       branchMonitor,
       dashboard,
       taskQueue: taskQueueService,
+      projects: projectsRegistry,
+      vault: vaultService,
+      bundle: bundleService,
+      devServer: devServerManager,
+      platform: platformAdapter,
+      clipboardGuard,
+      hotkey: hotkeyManager,
       refreshUpdateIndicator: () => refreshTaskbarIndicator({ flash: false }),
+      onGlobalHotkeyChanged: (accelerator) => applyGlobalHotkey(accelerator),
       applyLaunchAtLogin,
       onCloseToTrayChanged: (enabled) => { closeToTray = enabled && !smokeMode; },
       rendererEntry: MAIN_WINDOW_WEBPACK_ENTRY,
@@ -393,6 +468,8 @@ async function createWindow(): Promise<void> {
   });
   await loadRendererEntry(mainWindow, MAIN_WINDOW_WEBPACK_ENTRY);
   branchMonitor.start();
+  // 托管服务状态变化即同步托盘 tooltip/菜单（与任务栏角标刷新同循环）。
+  devServerManager.onUpdate(() => { void refreshTaskbarIndicator({ flash: false }); });
   // 托盘只创建一次（activate 重建窗口时复用）；smoke 模式不驻留托盘。
   if (!trayService) {
     trayService = new TrayService<NativeImage>({
@@ -402,7 +479,8 @@ async function createWindow(): Promise<void> {
       createMenu: (template) => Menu.buildFromTemplate(template as MenuItemConstructorOptions[]),
       actions: {
         showMainWindow: revealMainWindow,
-        quit: () => { quitting = true; app.quit(); },
+        stopAllDevServers: () => { void devServerManager.stopAll(); },
+        quit: () => { void confirmAndQuit(); },
       },
     });
   }
@@ -430,6 +508,8 @@ if (!ownsSingleInstance) {
     quitting = true;
     branchMonitorService?.stop();
     trayService?.destroy();
+    // 兜底清理：确保托管 Dev Server 不遗留孤儿进程。
+    void devServerManagerService?.stopAll().catch(() => undefined);
   });
 
   app.on('activate', () => {

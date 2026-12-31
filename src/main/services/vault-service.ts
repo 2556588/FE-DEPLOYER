@@ -7,7 +7,6 @@ import type { SecretStorageAdapter } from './secret-storage';
 import {
   VAULT_SCHEMA_VERSION,
   type PublicVaultEntry,
-  type StoredCredentialVaultEntry,
   type StoredVaultEntry,
   type VaultEntryInput,
   type VaultSaveOptions,
