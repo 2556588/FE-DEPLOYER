@@ -1232,7 +1232,8 @@ describe('工作台壳层（侧边栏 / 空态 / 健康徽章 / 冲突弹窗）'
     expect(screen.getByRole('button', { name: '导入脱敏包' })).toBeInTheDocument();
     const sidebar = screen.getByRole('complementary', { name: '工作台导航' });
     expect(within(sidebar).getByRole('button', { name: /发布中心/ })).toBeEnabled();
-    expect(within(sidebar).getByRole('button', { name: /项目中心/ })).toBeDisabled();
+    expect(within(sidebar).getByRole('button', { name: /项目中心/ })).toBeEnabled();
+    expect(within(sidebar).getByRole('button', { name: /环境与片段/ })).toBeEnabled();
     // 挂载不再自动创建第一个配置
     expect(window.feDeployer.config.create).not.toHaveBeenCalled();
   });

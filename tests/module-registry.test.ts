@@ -1,13 +1,13 @@
 import { WORKBENCH_MODULES, visibleModules, isModuleEnabled } from '../src/renderer/module-registry';
 
 describe('module registry', () => {
-  it('registers the deploy module as available and projects/vault as placeholders', () => {
+  it('registers all three workbench modules as available after Task 8', () => {
     const byId = Object.fromEntries(WORKBENCH_MODULES.map((module) => [module.id, module]));
     expect(byId.deploy?.available).toBe(true);
     expect(byId.deploy?.title).toBe('发布中心');
-    expect(byId.projects?.available).toBe(false);
+    expect(byId.projects?.available).toBe(true);
     expect(byId.projects?.title).toBe('项目中心');
-    expect(byId.vault?.available).toBe(false);
+    expect(byId.vault?.available).toBe(true);
     expect(byId.vault?.title).toBe('环境与片段');
   });
 

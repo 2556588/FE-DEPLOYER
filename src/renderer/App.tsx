@@ -35,6 +35,8 @@ import { CommandPalette, type CommandItem } from './components/CommandPalette';
 import { BundleModal, type BundleModalTab } from './components/BundleModal';
 import { DeployConflictModal } from './components/DeployConflictModal';
 import { visibleModules } from './module-registry';
+import ProjectsView from './modules/projects';
+import VaultView from './modules/vault';
 import { useTheme } from './hooks/useTheme';
 import type { ThemePreference } from '../shared/module-types';
 import type { DevServerInstance } from '../shared/dev-server-types';
@@ -157,7 +159,7 @@ export function App(): JSX.Element {
   const [appSettings, setAppSettings] = useState<AppSettings | undefined>();
   const [updateStatus, setUpdateStatus] = useState<UpdateStatus | undefined>();
   /** 视图切换：workspace = 当前配置工作台；overview = 多配置发布总览。 */
-  const [view, setView] = useState<'workspace' | 'overview'>('workspace');
+  const [view, setView] = useState<'workspace' | 'overview' | 'projects' | 'vault'>('workspace');
   const [dashboardOverview, setDashboardOverview] = useState<DashboardOverview | undefined>();
   const [dashboardLoading, setDashboardLoading] = useState(false);
   const [dashboardRefreshing, setDashboardRefreshing] = useState(false);
@@ -166,7 +168,7 @@ export function App(): JSX.Element {
   const [taskQueueEntries, setTaskQueueEntries] = useState<TaskQueueEntry[]>([]);
   const [taskQueueOpen, setTaskQueueOpen] = useState(false);
   // 总览视图实时刷新：监听/发布事件防抖后静默重载本地聚合；viewRef 供事件回调读取最新视图。
-  const viewRef = useRef<'workspace' | 'overview'>('workspace');
+  const viewRef = useRef<'workspace' | 'overview' | 'projects' | 'vault'>('workspace');
   const dashboardReloadTimer = useRef<number | undefined>(undefined);
   const [branchUpdates, setBranchUpdates] = useState<BranchMonitorStatus[]>([]);
   const branchUpdatesRef = useRef<BranchMonitorStatus[]>([]);
@@ -1388,7 +1390,7 @@ export function App(): JSX.Element {
       </div>
       <div className="workbench-nav-group">工作空间</div>
       {visibleModules(appSettings?.enabledModules).map((module) => (
-        <button key={module.id} type="button" className={`workbench-nav-item${module.id === 'deploy' ? ' active' : ''}`} disabled={!module.available} title={module.available ? module.description : `${module.description}（即将提供）`} onClick={() => { if (view === 'overview') setView('workspace'); }}>
+        <button key={module.id} type="button" className={`workbench-nav-item${(module.id === 'deploy' && (view === 'workspace' || view === 'overview')) || view === module.id ? ' active' : ''}`} disabled={!module.available} title={module.description} onClick={() => { setView((module.id === 'deploy' ? 'workspace' : module.id) as typeof view); }}>
           <Icon name={module.id === 'deploy' ? 'send' : module.id === 'projects' ? 'folder' : 'shield'} size={14} />
           <span>{module.title}</span>
           {!module.available && <span className="workbench-nav-soon">即将提供</span>}
@@ -1618,7 +1620,9 @@ export function App(): JSX.Element {
         </section>
       </div>}
 
-      <main className={view === 'overview' ? 'content-grid view-hidden' : 'content-grid'}>
+      {view === 'projects' && <ProjectsView onOpenConfig={(configId) => { setView('workspace'); void loadConfig(configId, true); }} onNotice={(kind, text) => setNotice({ kind, text })} />}
+      {view === 'vault' && <VaultView onNotice={(kind, text) => setNotice({ kind, text })} />}
+      <main className={view === 'workspace' ? 'content-grid' : 'content-grid view-hidden'}>
         <section className="card project-card">
           <SectionTitle number="01" title="项目与构建" subtitle="支持 Web 静态站点、Next.js standalone 与 React Native（APK）；默认切换当前项目分支后再构建。" icon="folder" />
           <Field label="项目目录" hint="可以是 React、Vue、Angular、Vite、Next.js、React Native 或静态项目">
@@ -1828,15 +1832,15 @@ export function App(): JSX.Element {
         </section>
       </main>
 
-      <section className="bottom-grid">
+      {view === 'workspace' && <section className="bottom-grid">
         <div className="card progress-card"><div className="card-heading"><div><span className="eyebrow">LIVE</span><h2>执行进度</h2></div>{lastDeploy?.status === 'success' && lastDeploy.configId === config.id && config.project.type === 'reactNative' && server.downloadUrl && <button className="button secondary" onClick={() => void openApkQr(server.downloadUrl!)}><Icon name="qr-code" size={13} />APK 下载二维码</button>}{lastDeploy?.status === 'partialSuccess' && lastDeploy.strategy === 'inplace' && lastDeploy.configId === config.id && <button className="button secondary" title="本次发布健康检查失败且原地解压无法自动回滚；打开回滚弹窗恢复保留的发布包" onClick={() => void openRollbackDialog()}><Icon name="refresh" size={13} />回滚到保留的发布包</button>}{progress && <span className="phase-label">{phaseLabel(progress.phase)}{progress.percent !== undefined ? ` · ${progress.percent}%` : ''}</span>}</div><div className="progress-track" role="progressbar" aria-label="发布进度" aria-valuemin={0} aria-valuemax={100} aria-valuenow={progress?.percent ?? 0}><div className={`progress-value${progress?.phase === 'completed' ? ' is-done' : ''}`} style={{ width: `${progress?.percent || 0}%` }} /></div><div className="log-window" ref={logWindowRef} role="log" aria-label="任务日志" onScroll={(event) => { const element = event.currentTarget; logStickBottomRef.current = element.scrollHeight - element.scrollTop - element.clientHeight < 32; }}>{logs.length ? logs.map((line, index) => {
           const info = parseLogLine(line);
           return <div className={`log-line${info.className}`} key={`${index}-${line}`}>{info.tag && <span className="log-tag">{info.tag}</span>}{info.message}</div>;
         }) : <div className="log-empty"><Icon name="terminal" size={20} /><span>任务日志会显示在这里</span></div>}</div></div>
         <div className="card checklist-card"><div className="card-heading"><div><span className="eyebrow">SAFE FLOW</span><h2>发布检查点</h2></div></div><ChecklistItem ok={Boolean(config.project.directory)} text="项目目录已配置" /><ChecklistItem ok={Boolean(config.project.artifactDirectory)} text="产物目录已配置" /><ChecklistItem ok={inspection.isGitRepository || source.defaultRef === '' || source.refType === 'workspace'} text="分支模式可执行" /><ChecklistItem ok={Boolean(server.host && server.username && server.remotePath)} text={`SSH 目标已配置${activeEnvironment ? `（${activeEnvironment.name}）` : ''}`} /><ChecklistItem ok={Boolean(server.hostFingerprint) || trustUnknownHost} text="主机指纹已确认" /></div>
-      </section>
+      </section>}
 
-      <div className="sticky-execution-bar">
+      {view === 'workspace' && <div className="sticky-execution-bar">
         <div className="stage-stepper">
           {[{ label: '构建' }, { label: '上传' }, { label: '部署' }, { label: '检查' }].map((stage, index) => {
             const stageNum = index + 1;
@@ -1880,7 +1884,7 @@ export function App(): JSX.Element {
           </label>}
           <button className="button primary" disabled={busy} onClick={() => startDeploy()}><Icon name="send" size={14} />{deploying ? '任务执行中…' : skipBuildActive ? '跳过构建并发布' : '开始构建并发布'}</button>
         </div>
-      </div>
+      </div>}
 
       {appSettingsOpen && appSettings && updateStatus && <AppSettingsModal
         settings={appSettings}

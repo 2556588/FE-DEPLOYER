@@ -3022,3 +3022,100 @@ textarea {
 [data-theme='dark'] .log-window {
   background: rgba(8, 10, 22, .6);
 }
+
+/* ============================================================
+   19. 项目中心 / 环境与片段 模块视图
+   ============================================================ */
+
+.projects-view, .vault-view {
+  padding: 18px 22px 26px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  max-width: 1240px;
+  margin: 0 auto;
+}
+
+.projects-toolbar {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.projects-toolbar h2 { margin: 2px 0 4px; font-size: 19px; }
+.projects-subtitle { margin: 0; color: var(--gray-7); font-size: 12px; }
+
+.projects-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(420px, 1fr));
+  gap: 14px;
+}
+
+.project-card-item { display: flex; flex-direction: column; gap: 10px; }
+.project-card-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.project-card-head h3 { margin: 0 0 2px; font-size: 15px; }
+.project-directory { color: var(--gray-6); font-size: 11.5px; overflow-wrap: anywhere; }
+.project-badges { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+
+.project-config-chips { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.config-chip { font-size: 11.5px; padding: 4px 10px; }
+
+.dev-command-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 0;
+  border-top: 1px dashed var(--surface-border);
+  flex-wrap: wrap;
+}
+.dev-command-label { font-weight: 600; font-size: 12px; min-width: 64px; }
+.dev-command-line { font-family: var(--font-mono); font-size: 11.5px; color: var(--gray-7); overflow-wrap: anywhere; }
+
+.project-detail {
+  border-top: 1px solid var(--surface-border);
+  padding-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.project-detail-section { display: flex; flex-direction: column; gap: 6px; }
+.project-vault-list { list-style: none; margin: 0; padding: 0; font-size: 12px; color: var(--gray-7); display: flex; flex-direction: column; gap: 4px; }
+
+.dev-command-edit-row { display: grid; grid-template-columns: 110px 1fr 1fr auto; gap: 6px; margin-bottom: 6px; }
+
+.ports-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.ports-table th, .ports-table td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--surface-border); }
+
+.log-drawer .log-window { height: 320px; }
+
+.vault-entry-body { display: flex; flex-direction: column; gap: 6px; font-size: 12px; color: var(--gray-7); }
+.vault-entry-body code { font-family: var(--font-mono); font-size: 11.5px; overflow-wrap: anywhere; }
+.vault-credential { display: flex; flex-direction: column; gap: 4px; }
+.vault-mask { letter-spacing: 3px; font-weight: 700; }
+.vault-plain { color: var(--gray-8); }
+.vault-snippet {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  background: var(--field-bg);
+  border: 1px solid var(--surface-border);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  white-space: pre-wrap;
+  max-height: 220px;
+  overflow: auto;
+}
+
+.kbd-hint {
+  margin-left: 6px;
+  padding: 1px 6px;
+  border-radius: 6px;
+  border: 1px solid var(--surface-border);
+  background: var(--field-bg);
+  font-size: 10px;
+  color: var(--gray-6);
+}
+
+.settings-divider { height: 1px; background: var(--surface-border); margin: 8px 0; }
