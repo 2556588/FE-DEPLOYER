@@ -1,7 +1,7 @@
 {
   "name": "fe-deployer",
   "productName": "fe-deployer",
-  "version": "1.1.0",
+  "version": "2.0.0",
   "description": "A safe, configurable desktop tool for building and deploying static frontend projects",
   "main": ".webpack/main",
   "private": true,
